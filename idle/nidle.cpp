@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 #include <poll.h>
+#include <sys/signalfd.h>
 #include <spawn.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -45,7 +46,10 @@ void lock(bool wait) {
     sigemptyset(&def);
     sigaddset(&def, SIGCHLD);  // we ignore SIGCHLD to auto-reap; nlock must not inherit that
     posix_spawnattr_setsigdefault(&a, &def);
-    posix_spawnattr_setflags(&a, POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSID);
+    sigset_t none;
+    sigemptyset(&none);  // nor our blocked game-mode signals
+    posix_spawnattr_setsigmask(&a, &none);
+    posix_spawnattr_setflags(&a, POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGMASK);
     std::string path = cfg.locker;
     char* argv[] = {path.data(), nullptr};
     std::vector<char*> envp;
@@ -96,10 +100,11 @@ int main() {
     // idle.lock_minutes / idle.lock_on_sleep come from theme.conf (nsettings > Lock & idle) and follow it live
     load_theme();
     ext_idle_notification_v1 *idle = nullptr, *screen = nullptr;
+    bool paused = false;  // game mode (nbar): SIGUSR1 pauses lock / screen-off, SIGUSR2 resumes
     auto arm = [&](ext_idle_notification_v1*& n, int minutes, const ext_idle_notification_v1_listener* lis) {
         if (n) ext_idle_notification_v1_destroy(n);
         n = nullptr;
-        if (minutes <= 0) return;  // never
+        if (minutes <= 0 || paused) return;  // never / game mode
         n = ext_idle_notifier_v1_get_idle_notification(notifier, uint32_t(minutes) * 60000, seat);
         ext_idle_notification_v1_add_listener(n, lis, nullptr);
     };
@@ -108,6 +113,12 @@ int main() {
     arm_idle();
     arm_screen();
     int theme_fd = watch_theme();
+    sigset_t ss;
+    sigemptyset(&ss);
+    sigaddset(&ss, SIGUSR1);
+    sigaddset(&ss, SIGUSR2);
+    sigprocmask(SIG_BLOCK, &ss, nullptr);
+    int sig_fd = signalfd(-1, &ss, SFD_CLOEXEC);
 
     std::unique_ptr<sdbus::IConnection> bus;
     std::unique_ptr<sdbus::IProxy> mgr, session;
@@ -142,8 +153,8 @@ int main() {
         while (wl_display_prepare_read(dpy) != 0) wl_display_dispatch_pending(dpy);
         wl_display_flush(dpy);
         auto pd = bus ? bus->getEventLoopPollData() : sdbus::IConnection::PollData{-1, 0, {}, -1};
-        pollfd fds[4] = {{wl_display_get_fd(dpy), POLLIN, 0}, {pd.fd, pd.events, 0}, {pd.eventFd, POLLIN, 0}, {theme_fd, POLLIN, 0}};
-        if (poll(fds, 4, bus ? pd.getPollTimeout() : -1) < 0) {
+        pollfd fds[5] = {{wl_display_get_fd(dpy), POLLIN, 0}, {pd.fd, pd.events, 0}, {pd.eventFd, POLLIN, 0}, {theme_fd, POLLIN, 0}, {sig_fd, POLLIN, 0}};
+        if (poll(fds, 5, bus ? pd.getPollTimeout() : -1) < 0) {
             wl_display_cancel_read(dpy);
             if (errno == EINTR) continue;
             break;
@@ -153,6 +164,12 @@ int main() {
         if (fds[0].revents & (POLLERR | POLLHUP)) break;
         wl_display_dispatch_pending(dpy);
         if (fds[2].revents & POLLIN) { uint64_t v; (void)!read(pd.eventFd, &v, sizeof v); }
+        signalfd_siginfo si;
+        if ((fds[4].revents & POLLIN) && read(sig_fd, &si, sizeof si) == sizeof si) {
+            paused = si.ssi_signo == SIGUSR1;
+            arm_idle();  // paused: drops both timers; resumed: starts them fresh
+            arm_screen();
+        }
         if ((fds[3].revents & POLLIN) && theme_changed(theme_fd)) {
             int old_min = theme.idle_lock_min, old_screen = theme.idle_screen_off_min;
             bool old_sleep = theme.lock_on_sleep;

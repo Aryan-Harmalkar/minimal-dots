@@ -158,6 +158,8 @@ Album art is cached in `~/.cache/nbar/art`. New secured networks ask for the pas
   prev/play/next; right click: next), network opens a Wi-Fi popup (on/off, tap a network to switch or connect,
   trash icon forgets a saved network, Network settings), volume mutes,
   power mode cycles. Scroll on volume or brightness: ±5%.
+- Game mode (Mod+Shift+G or the 󰊴 item): Do Not Disturb on, `cfg.game_profile` power profile, nidle's idle lock
+  and screen-off paused (SIGUSR1 / SIGUSR2), bar hidden; turning it off restores what was set before.
 - System monitor: CPU % and RAM % (warn colour from 85 %); click for CPU / RAM meters, CPU and GPU temperature
   (hwmon chips in `cfg.temp_sensors`; the NVIDIA GPU is never read, that would wake it) and the top 5 processes.
   Processes and temperatures are read only while the popup is open.

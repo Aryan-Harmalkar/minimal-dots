@@ -2,6 +2,7 @@
 // one poll loop (PulseAudio's mainloop drives every fd), redraws only on change.
 //   SIGUSR1  hide / show          SIGUSR2  cycle style (fixed, floating, minimal)
 //   SIGRTMIN+1  brightness changed: show the OSD (sent by the brightness keys)
+//   SIGRTMIN+2  game mode on / off (Mod+Shift+G)
 #include <cairo.h>
 #include <curl/curl.h>
 #include <pango/pangocairo.h>
@@ -75,6 +76,7 @@ struct Strings {
     std::string bell = "󰂚", bell_dnd = "󰂛", notif_title = "Notifications", dnd_label = "Do not disturb";
     std::string no_notifs = "No notifications", clear_all = "󰎟  Clear all", now = "now", minutes = "m", hours = "h", days = "d";
     std::string charging = "󰂄";
+    std::string game = "󰊴", game_on = "Game mode on", game_off = "Game mode off";
     std::string cpu = "󰻠", mem = "󰍛", temp = "󰔏", sys_title = "System", procs_title = "Processes";
     std::string mem_fmt = "%.1f / %.1f GB", temp_fmt = "%s %d°C", temp_sep = "  ·  ", proc_cpu_fmt = "%.1f%%";
     std::string bat_title = "Battery low", bat_body = "%d%% left, plug in the charger", bat_icon = "battery-caution";
@@ -144,6 +146,8 @@ struct Config {
     int bat_low = 15;                // % shown in warn colour
     std::vector<int> bat_warn = {20, 10, 5};  // notify at each; the last also keeps a warning on screen until plugged in
     int bat_sticky_from = 10;        // notifications at or below this stay until dismissed
+    std::string idle_daemon = "nidle";  // paused (SIGUSR1) / resumed (SIGUSR2) by game mode
+    std::string game_profile = "performance";
     int bat_suspend = 3;             // suspend at this % while discharging, 0 = never
     int bri_min = 1;                 // % floor so the screen never goes black
     std::string settings_cmd = "nm-connection-editor";
@@ -181,6 +185,8 @@ bool dnd_on = false;
 std::string power, net_type, net_name, speed, data_day, data_month, clock_text;
 int vol = -1, bat = -1, bri = -1;
 bool muted = false, charging = false, wifi_on = false;
+bool game = false;  // game mode (Mod+Shift+G)
+void game_toggle();
 bool dirty = true;
 
 template <class T> void set(T& a, const T& b) { if (a != b) { a = b; dirty = true; } }
@@ -216,7 +222,7 @@ pa_mainloop_api* api;
 struct Buf { wl_buffer* b = nullptr; void* data = nullptr; size_t size = 0; int w = 0, h = 0; bool busy = false; };
 Buf bufs[2], pbufs[2], obufs[2];
 
-enum Osd { OSD_VOL, OSD_BRI, OSD_BAT };
+enum Osd { OSD_VOL, OSD_BRI, OSD_BAT, OSD_GAME };
 void show_osd(Osd kind);
 
 void buf_free(Buf& b) {
@@ -1439,7 +1445,7 @@ void dbus_init() {
 }
 
 // ── drawing ──────────────────────────────────────────────────────────────────
-enum Act { NONE, WS, MUSIC, VOL, BRI, NET, NOTIF, POWER, REC, BT, CLOCK, SYS };
+enum Act { NONE, WS, MUSIC, VOL, BRI, NET, NOTIF, POWER, REC, BT, CLOCK, SYS, GAME };
 struct Seg { std::string text; Act act = NONE; uint64_t arg = 0; bool dot = false, on = false; uint32_t c = 0; int maxw = 0, w = 0;
             int drop = 0;          // > 0: may be hidden when the bar is too narrow, highest first
             std::string compact;   // shorter text used before anything is hidden
@@ -1523,6 +1529,7 @@ void build(std::vector<Group>& left, std::vector<Group>& center, std::vector<Gro
         if (notif_count > 0) b += " " + std::to_string(notif_count);
         sys.push_back({.text = dnd_on ? col(pal.muted, b) : b, .act = NOTIF});
     }
+    if (bar_shows("game")) sys.push_back({.text = col(game ? pal.accent : pal.muted, txt.game), .act = GAME});
     if (!power.empty() && bar_shows("power")) {
         std::string p = power == "power-saver" ? txt.saver : power == "performance" ? col(pal.accent, txt.turbo) : txt.balanced;
         std::string icon = power == "power-saver" ? first_word(txt.saver) : power == "performance" ? col(pal.accent, first_word(txt.turbo)) : first_word(txt.balanced);
@@ -2251,6 +2258,7 @@ void bar_click(uint32_t button, uint32_t serial) {
     case BT: open_popup(P_BT, *h, serial); break;
     case CLOCK: open_popup(P_CAL, *h, serial); break;
     case SYS: open_popup(P_SYS, *h, serial); break;
+    case GAME: game_toggle(); break;
     case VOL: if (button == BTN_RIGHT) volume_mute(); else open_popup(P_AUDIO, *h, serial); break;
     case POWER: power_cycle(); break;
     case REC: if (rec_pid > 0) kill(rec_pid, SIGUSR1); break;  // nshot stops the recorder (and kills it if it hangs)
@@ -2383,7 +2391,7 @@ const zwlr_layer_surface_v1_listener olsurf_lis = {
 };
 
 void show_osd(Osd kind) {
-    if (!lsh || (kind == OSD_VOL ? vol : kind == OSD_BRI ? bri : bat) < 0) return;
+    if (!lsh || (kind == OSD_VOL ? vol : kind == OSD_BRI ? bri : kind == OSD_BAT ? bat : 0) < 0) return;
     osd_kind = kind;
     odirty = true;
     if (!osurf) {  // overlay layer: visible over fullscreen apps too
@@ -2432,6 +2440,26 @@ void draw_osd() {
     cairo_set_line_width(cr, lw);
     cairo_stroke(cr);
 
+    if (osd_kind == OSD_GAME) {
+        PangoLayout* G = pango_cairo_create_layout(cr);
+        set_font(G, cfg.osd_text_pt);
+        auto [tw, th] = layout(G, game ? txt.game_on : txt.game_off);
+        set_font(G, cfg.osd_icon_pt);
+        auto [iw, ih] = layout(G, txt.game);
+        double x = (OW - iw - cfg.osd_gap - tw) / 2.0;
+        show(cr, G, x, (OH - ih) / 2.0, game ? pal.accent : pal.muted);
+        set_font(G, cfg.osd_text_pt);
+        layout(G, game ? txt.game_on : txt.game_off);
+        show(cr, G, x + iw + cfg.osd_gap, (OH - th) / 2.0, pal.text);
+        g_object_unref(G);
+        cairo_destroy(cr);
+        cairo_surface_destroy(cs);
+        wl_surface_attach(osurf, b->b, 0, 0);
+        wl_surface_damage_buffer(osurf, 0, 0, OBW, OBH);
+        wl_surface_commit(osurf);
+        b->busy = true;
+        return;
+    }
     bool is_vol = osd_kind == OSD_VOL, is_bat = osd_kind == OSD_BAT, off = is_vol && muted;
     int value = is_vol ? vol : is_bat ? bat : bri;
     PangoLayout* L = pango_cairo_create_layout(cr);
@@ -2460,6 +2488,45 @@ void draw_osd() {
     b->busy = true;
 }
 
+// Signals every process named `name` (we only know our daemons by name).
+void signal_named(const std::string& name, int sig) {
+    std::error_code ec;
+    for (auto& e : std::filesystem::directory_iterator("/proc", ec)) {
+        int pid = atoi(e.path().filename().c_str());
+        if (pid > 0 && read_line(e.path() / "comm") == name) kill(pid, sig);
+    }
+}
+
+// Game mode: Do Not Disturb, game power profile, no idle lock / screen-off, bar hidden; off restores what was before.
+bool game_prev_dnd, game_prev_hidden;
+std::string game_prev_power;
+
+void set_profile(const std::string& p) {
+    if (!ppd || p.empty() || p == power) return;
+    try { ppd->setProperty("ActiveProfile").onInterface(PPD).toValue(p); }
+    catch (const sdbus::Error& e) { fprintf(stderr, "nbar: power profile: %s\n", e.what()); }
+}
+
+void game_toggle() {
+    game = !game;
+    if (game) {
+        game_prev_dnd = dnd_on;
+        game_prev_power = power;
+        game_prev_hidden = hidden;
+        if (!dnd_on) notif_call("SetDnd", true);
+        set_profile(cfg.game_profile);
+        signal_named(cfg.idle_daemon, SIGUSR1);
+        if (!hidden) { hidden = true; destroy_surface(); }
+    } else {
+        if (!game_prev_dnd && dnd_on) notif_call("SetDnd", false);
+        set_profile(game_prev_power);
+        signal_named(cfg.idle_daemon, SIGUSR2);
+        if (!game_prev_hidden && hidden) { hidden = false; create_surface(); }
+    }
+    show_osd(OSD_GAME);
+    dirty = true;
+}
+
 void signal_cb(pa_mainloop_api*, pa_io_event*, int fd, pa_io_event_flags_t, void*) {
     signalfd_siginfo si;
     if (read(fd, &si, sizeof si) != sizeof si) return;
@@ -2477,7 +2544,8 @@ void signal_cb(pa_mainloop_api*, pa_io_event*, int fd, pa_io_event_flags_t, void
         if (int(si.ssi_signo) == SIGRTMIN + 1) {  // brightness keys: re-read now and show the OSD
             if (bl_max > 0) set(bri, int(atoi(read_line(bl_dir + "/brightness").c_str()) * 100.0 / bl_max + 0.5));
             show_osd(OSD_BRI);
-        } else pa_mainloop_quit(ml, 0);
+        } else if (int(si.ssi_signo) == SIGRTMIN + 2) game_toggle();
+        else pa_mainloop_quit(ml, 0);
     }
 }
 
@@ -2554,7 +2622,7 @@ int main(int argc, char** argv) {
     signal(SIGCHLD, SIG_IGN);  // auto-reap spawned apps
     sigset_t ss;
     sigemptyset(&ss);
-    for (int s : {SIGUSR1, SIGUSR2, SIGTERM, SIGINT, SIGHUP, SIGRTMIN + 1}) sigaddset(&ss, s);
+    for (int s : {SIGUSR1, SIGUSR2, SIGTERM, SIGINT, SIGHUP, SIGRTMIN + 1, SIGRTMIN + 2}) sigaddset(&ss, s);
     sigprocmask(SIG_BLOCK, &ss, nullptr);
     int sfd = signalfd(-1, &ss, SFD_CLOEXEC);
 
@@ -2594,6 +2662,7 @@ int main(int argc, char** argv) {
     api->io_new(api, art_efd, PA_IO_EVENT_INPUT, art_done_cb, nullptr);
     load_usage();
     dbus_init();
+    signal_named(cfg.idle_daemon, SIGUSR2);  // a bar that died in game mode must not leave the idle lock paused
     pulse_connect();
     tick_misc();
     tick_net();
