@@ -52,7 +52,7 @@ struct Theme {
 };
 inline Theme theme;
 
-inline const char* bar_modules[] = {"workspaces", "music", "clock", "speed", "data", "volume", "brightness",
+inline const char* bar_modules[] = {"workspaces", "music", "clock", "speed", "data", "sysmon", "volume", "brightness",
                                     "network", "bluetooth", "notifications", "power", "battery"};
 inline bool bar_shows(const std::string& m) { auto it = theme.bar_show.find(m); return it == theme.bar_show.end() || it->second; }
 

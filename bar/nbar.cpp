@@ -75,6 +75,8 @@ struct Strings {
     std::string bell = "󰂚", bell_dnd = "󰂛", notif_title = "Notifications", dnd_label = "Do not disturb";
     std::string no_notifs = "No notifications", clear_all = "󰎟  Clear all", now = "now", minutes = "m", hours = "h", days = "d";
     std::string charging = "󰂄";
+    std::string cpu = "󰻠", mem = "󰍛", temp = "󰔏", sys_title = "System", procs_title = "Processes";
+    std::string mem_fmt = "%.1f / %.1f GB", temp_fmt = "%s %d°C", temp_sep = "  ·  ", proc_cpu_fmt = "%.1f%%";
     std::string bat_title = "Battery low", bat_body = "%d%% left, plug in the charger", bat_icon = "battery-caution";
     std::vector<std::string> battery = {"󰁺", "󰁻", "󰁼", "󰁽", "󰁾", "󰁿", "󰂀", "󰂁", "󰂂", "󰁹"};  // low to full
     std::vector<std::string> signal = {"󰤯", "󰤟", "󰤢", "󰤥", "󰤨"};                          // weak to strong
@@ -113,6 +115,11 @@ struct Config {
     int switch_w = 34, switch_h = 18, switch_inset = 3;
     int notif_w = 340, notif_rows = 5, notif_row_h = 46;
     int bt_w = 320, bt_rows = 6;
+    int sys_w = 320, sys_procs = 5, sys_label_w = 28;
+    std::string mem_col_sample = "1000.0M";  // widest memory text, sizes that column
+    double sys_hot = 0.85;  // meters above this fraction turn warn colour
+    // hwmon chips read for the popup, by name (not the NVIDIA GPU: reading it would wake it up)
+    std::vector<std::pair<std::string, std::string>> temp_sensors = {{"k10temp", "CPU"}, {"coretemp", "CPU"}, {"zenpower", "CPU"}, {"amdgpu", "GPU"}};
     int audio_w = 340, audio_header_h = 26, audio_max_devices = 5, audio_max_apps = 6;
     int cal_cell = 36, cal_today_r = 14;  // day cell, highlight radius
     int week_start = 1;                   // 0 Sunday, 1 Monday
@@ -194,7 +201,7 @@ double S = 1;  // ui scale from the theme (bar, popups, OSD)
 bool configured, hidden, pending_draw;
 Style style = FIXED;
 
-enum Pop { P_NONE, P_MUSIC, P_WIFI, P_NOTIF, P_BT, P_AUDIO, P_CAL };
+enum Pop { P_NONE, P_MUSIC, P_WIFI, P_NOTIF, P_BT, P_AUDIO, P_CAL, P_SYS };
 wl_surface* psurf;
 xdg_surface* pxs;
 xdg_popup* ppop;
@@ -520,6 +527,100 @@ void check_battery() {
     static int shown = -1;
     if (bat_alarm && bat != shown) { shown = bat; show_osd(OSD_BAT); }  // keep its percentage current
     if (cfg.bat_suspend > 0 && bat <= cfg.bat_suspend && !bat_slept) { bat_slept = true; bat_suspend_now(); }
+}
+
+// ── system monitor (/proc, /sys) ─────────────────────────────────────────────
+int cpu_pct = -1, mem_pct = -1;
+uint64_t mem_used_kb, mem_total_kb, cpu_prev_total, cpu_prev_idle, cpu_delta;  // cpu_delta: jiffies of all CPUs per tick
+struct Proc {
+    std::string name;
+    double cpu;      // % of the whole machine
+    uint64_t rss_kb;
+    bool operator==(const Proc&) const = default;
+};
+std::vector<Proc> procs;
+std::map<int, uint64_t> proc_prev;  // pid -> cpu ticks at the last read
+std::vector<std::pair<std::string, int>> temps;
+
+// One /proc/<pid>/stat line; the name may hold spaces and ')'.
+bool parse_stat(const std::string& line, std::string& name, uint64_t& ticks, uint64_t& rss_pages) {
+    size_t l = line.find('('), r = line.rfind(')');
+    if (l == std::string::npos || r == std::string::npos || r < l) return false;
+    name = line.substr(l + 1, r - l - 1);
+    std::istringstream f(line.substr(r + 1));
+    std::vector<std::string> t;  // t[0] is field 3 (state)
+    for (std::string x; t.size() < 22 && f >> x;) t.push_back(x);
+    if (t.size() < 22) return false;
+    ticks = strtoull(t[11].c_str(), nullptr, 10) + strtoull(t[12].c_str(), nullptr, 10);  // utime + stime
+    rss_pages = strtoull(t[21].c_str(), nullptr, 10);
+    return true;
+}
+
+void read_procs() {
+    std::vector<Proc> v;
+    std::map<int, uint64_t> now;
+    uint64_t page_kb = sysconf(_SC_PAGESIZE) / 1024;
+    std::error_code ec;
+    for (auto& e : std::filesystem::directory_iterator("/proc", ec)) {
+        int pid = atoi(e.path().filename().c_str());
+        std::string name;
+        uint64_t ticks, rss;
+        if (pid <= 0 || !parse_stat(read_line(e.path() / "stat"), name, ticks, rss)) continue;
+        now[pid] = ticks;
+        auto it = proc_prev.find(pid);
+        double c = it != proc_prev.end() && cpu_delta && ticks >= it->second ? 100.0 * (ticks - it->second) / cpu_delta : 0;
+        v.push_back({name, c, rss * page_kb});
+    }
+    proc_prev.swap(now);
+    std::sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.cpu != b.cpu ? a.cpu > b.cpu : a.rss_kb > b.rss_kb; });
+    if (v.size() > size_t(cfg.sys_procs)) v.resize(cfg.sys_procs);
+    set(procs, v);
+}
+
+void read_temps() {
+    std::vector<std::pair<std::string, int>> v;
+    std::error_code ec;
+    for (auto& [chip, label] : cfg.temp_sensors) {
+        bool have = false;
+        for (auto& t : v) have = have || t.first == label;
+        if (have) continue;
+        for (auto& e : std::filesystem::directory_iterator("/sys/class/hwmon", ec))
+            if (read_line(e.path() / "name") == chip) {
+                std::string t = read_line(e.path() / "temp1_input");
+                if (!t.empty()) v.push_back({label, atoi(t.c_str()) / 1000});
+                break;
+            }
+    }
+    set(temps, v);
+}
+
+void tick_sys() {
+    std::ifstream st("/proc/stat");
+    std::string name;
+    uint64_t f[8] = {}, total = 0;
+    st >> name;
+    for (auto& x : f) { st >> x; total += x; }
+    uint64_t idle = f[3] + f[4];  // idle + iowait
+    if (cpu_prev_total && total > cpu_prev_total) {
+        cpu_delta = total - cpu_prev_total;
+        set(cpu_pct, int(std::lround(100.0 * (cpu_delta - (idle - cpu_prev_idle)) / cpu_delta)));
+    }
+    cpu_prev_total = total;
+    cpu_prev_idle = idle;
+    std::ifstream mi("/proc/meminfo");
+    uint64_t avail = 0;
+    for (std::string k; mi >> k;) {
+        uint64_t n;
+        mi >> n;
+        mi.ignore(64, '\n');
+        if (k == "MemTotal:") mem_total_kb = n;
+        else if (k == "MemAvailable:") { avail = n; break; }
+    }
+    if (mem_total_kb) {
+        set(mem_used_kb, mem_total_kb - std::min(avail, mem_total_kb));
+        set(mem_pct, int(std::lround(100.0 * mem_used_kb / mem_total_kb)));
+    }
+    if (pop == P_SYS) { read_procs(); read_temps(); }
 }
 
 void tick_misc() {
@@ -1338,7 +1439,7 @@ void dbus_init() {
 }
 
 // ── drawing ──────────────────────────────────────────────────────────────────
-enum Act { NONE, WS, MUSIC, VOL, BRI, NET, NOTIF, POWER, REC, BT, CLOCK };
+enum Act { NONE, WS, MUSIC, VOL, BRI, NET, NOTIF, POWER, REC, BT, CLOCK, SYS };
 struct Seg { std::string text; Act act = NONE; uint64_t arg = 0; bool dot = false, on = false; uint32_t c = 0; int maxw = 0, w = 0;
             int drop = 0;          // > 0: may be hidden when the bar is too narrow, highest first
             std::string compact;   // shorter text used before anything is hidden
@@ -1392,6 +1493,11 @@ void build(std::vector<Group>& left, std::vector<Group>& center, std::vector<Gro
         net.push_back({.text = col(pal.muted, txt.today) + " " + data_day + "  " + col(pal.muted, txt.month) + " " + data_month, .drop = 2,
                        .compact = fmt_short(usage.day) + col(pal.muted, txt.short_sep) + fmt_short(usage.mon)});
     if (!net.empty()) right.push_back(net);
+    if (cpu_pct >= 0 && bar_shows("sysmon")) {
+        auto pct = [](int v) { std::string t = std::to_string(v) + "%"; return v >= cfg.sys_hot * 100 ? col(pal.warn, t) : t; };
+        right.push_back({{.text = col(pal.muted, txt.cpu) + " " + pct(cpu_pct) + "  " + col(pal.muted, txt.mem) + " " + pct(mem_pct),
+                          .act = SYS, .drop = 1, .compact = pct(cpu_pct) + " " + pct(mem_pct)}});
+    }
 
     Group av;
     if (vol >= 0 && bar_shows("volume"))
@@ -1536,6 +1642,7 @@ int popup_height(Pop p) {
                line_h(cfg.small_pt) + cfg.gap_times + cfg.btn;
     if (p == P_NOTIF) return cfg.popup_pad + 2 * cfg.row_h + cfg.notif_rows * cfg.notif_row_h + 2 * cfg.line_w;
     if (p == P_BT) return cfg.popup_pad + (cfg.bt_rows + 2) * cfg.row_h + 2 * cfg.line_w;  // header + devices + footer
+    if (p == P_SYS) return cfg.popup_pad + (5 + cfg.sys_procs) * cfg.row_h + cfg.line_w;  // title, cpu, ram, temps, header, processes
     if (p == P_CAL) return 2 * cfg.popup_pad + 2 * cfg.row_h + 6 * cfg.cal_cell;  // title, weekdays, 6 weeks
     if (p == P_AUDIO) {  // follows the lists: sections are header + devices + volume row
         int devs = std::min<int>(sinks.size(), cfg.audio_max_devices) + std::min<int>(sources.size(), cfg.audio_max_devices);
@@ -1828,6 +1935,69 @@ void draw_cal(cairo_t* cr, PangoLayout* L) {
     }
 }
 
+void draw_sys(cairo_t* cr, PangoLayout* L) {
+    int p = cfg.popup_pad, rh = cfg.row_h;
+    double y = p / 2.0;
+    set_font(L, cfg.popup_pt, true);
+    auto [tw, th] = layout(L, txt.sys_title);
+    show(cr, L, p, y + (rh - th) / 2.0, pal.text);
+    y += rh;
+    auto meter = [&](const std::string& icon, double frac, const std::string& value) {
+        set_font(L, cfg.popup_pt);
+        auto [iw, ih] = layout(L, icon);
+        show(cr, L, p, y + (rh - ih) / 2.0, pal.muted);
+        auto [vw, vh] = layout(L, value);
+        show(cr, L, PW - p - vw, y + (rh - vh) / 2.0, pal.text);
+        double x0 = p + cfg.sys_label_w, x1 = PW - p - vw - cfg.icon_gap, cy = y + rh / 2.0, r = cfg.vol_track_h / 2.0;
+        frac = std::clamp(frac, 0.0, 1.0);
+        round_rect(cr, x0, cy - r, x1 - x0, cfg.vol_track_h, r);
+        rgb(cr, pal.border);
+        cairo_fill(cr);
+        round_rect(cr, x0, cy - r, std::max(2 * r, (x1 - x0) * frac), cfg.vol_track_h, r);
+        rgb(cr, frac >= cfg.sys_hot ? pal.warn : pal.accent);
+        cairo_fill(cr);
+        y += rh;
+    };
+    meter(txt.cpu, std::max(cpu_pct, 0) / 100.0, std::to_string(std::max(cpu_pct, 0)) + "%");
+    char m[48];
+    snprintf(m, sizeof m, txt.mem_fmt.c_str(), mem_used_kb / 1048576.0, mem_total_kb / 1048576.0);
+    meter(txt.mem, mem_total_kb ? double(mem_used_kb) / mem_total_kb : 0, m);
+    std::string t;
+    for (auto& [label, c] : temps) {
+        char b[48];
+        snprintf(b, sizeof b, txt.temp_fmt.c_str(), label.c_str(), c);
+        t += (t.empty() ? "" : txt.temp_sep) + b;
+    }
+    set_font(L, cfg.popup_pt);
+    auto [iw, ih] = layout(L, txt.temp);
+    show(cr, L, p, y + (rh - ih) / 2.0, pal.muted);
+    auto [ttw, tth] = layout(L, esc(t));
+    show(cr, L, p + cfg.sys_label_w, y + (rh - tth) / 2.0, pal.text);
+    y += rh;
+    rgb(cr, pal.border);
+    cairo_rectangle(cr, p, y, PW - 2 * p, cfg.line_w);
+    cairo_fill(cr);
+    y += cfg.line_w;
+    set_font(L, cfg.small_pt, true);
+    auto [hw, hh] = layout(L, txt.procs_title);
+    show(cr, L, p, y + (rh - hh) / 2.0, pal.muted);
+    y += rh;
+    set_font(L, cfg.popup_pt);
+    int mem_col = layout(L, cfg.mem_col_sample).first + cfg.icon_gap;
+    for (auto& pr : procs) {
+        auto [mw, mh] = layout(L, fmt_short(pr.rss_kb * 1024));
+        show(cr, L, PW - p - mw, y + (rh - mh) / 2.0, pal.muted);
+        char c[16];
+        snprintf(c, sizeof c, txt.proc_cpu_fmt.c_str(), pr.cpu);
+        auto [cw, ch] = layout(L, c);
+        double cx = PW - p - mem_col - cw;
+        show(cr, L, cx, y + (rh - ch) / 2.0, pal.text);
+        auto [nw, nh] = layout(L, esc(pr.name), int(cx - p - cfg.icon_gap));
+        show(cr, L, p, y + (rh - nh) / 2.0, pal.text);
+        y += rh;
+    }
+}
+
 void draw_bt(cairo_t* cr, PangoLayout* L) {
     int p = cfg.popup_pad, rh = cfg.row_h;
     double y = p / 2.0;
@@ -1944,6 +2114,7 @@ void draw_popup() {
     else if (pop == P_BT) draw_bt(cr, L);
     else if (pop == P_AUDIO) draw_audio(cr, L);
     else if (pop == P_CAL) draw_cal(cr, L);
+    else if (pop == P_SYS) draw_sys(cr, L);
     else draw_wifi(cr, L);
     g_object_unref(L);
     cairo_destroy(cr);
@@ -2003,7 +2174,7 @@ void open_popup(Pop kind, const Hit& h, uint32_t serial) {
     close_popup();
     if (same || !wm || !lsurf) return;  // tapping the same module again closes it
     pop = kind;
-    PW = kind == P_MUSIC ? cfg.music_w : kind == P_NOTIF ? cfg.notif_w : kind == P_BT ? cfg.bt_w : kind == P_AUDIO ? cfg.audio_w : kind == P_CAL ? 2 * cfg.popup_pad + 7 * cfg.cal_cell : cfg.wifi_w;
+    PW = kind == P_MUSIC ? cfg.music_w : kind == P_NOTIF ? cfg.notif_w : kind == P_BT ? cfg.bt_w : kind == P_AUDIO ? cfg.audio_w : kind == P_CAL ? 2 * cfg.popup_pad + 7 * cfg.cal_cell : kind == P_SYS ? cfg.sys_w : cfg.wifi_w;
     popup_anchor = h;
     PH = popup_height(kind);
     PBW = int(PW * S);
@@ -2023,6 +2194,7 @@ void open_popup(Pop kind, const Hit& h, uint32_t serial) {
     else if (kind == P_BT) { read_bt(); bt_scan(true); }
     else if (kind == P_AUDIO) refresh_audio();
     else if (kind == P_CAL) cal_offset = 0;
+    else if (kind == P_SYS) { proc_prev.clear(); tick_sys(); read_procs(); read_temps(); }
     else { read_pos(); ensure_art(); }
     dirty = true;
 }
@@ -2078,6 +2250,7 @@ void bar_click(uint32_t button, uint32_t serial) {
     case NOTIF: open_popup(P_NOTIF, *h, serial); break;
     case BT: open_popup(P_BT, *h, serial); break;
     case CLOCK: open_popup(P_CAL, *h, serial); break;
+    case SYS: open_popup(P_SYS, *h, serial); break;
     case VOL: if (button == BTN_RIGHT) volume_mute(); else open_popup(P_AUDIO, *h, serial); break;
     case POWER: power_cycle(); break;
     case REC: if (rec_pid > 0) kill(rec_pid, SIGUSR1); break;  // nshot stops the recorder (and kills it if it hangs)
@@ -2311,6 +2484,7 @@ void signal_cb(pa_mainloop_api*, pa_io_event*, int fd, pa_io_event_flags_t, void
 void tick_cb(pa_mainloop_api* a, pa_time_event* e, const timeval*, void*) {
     tick_misc();
     tick_net();
+    if (bar_shows("sysmon") || pop == P_SYS) tick_sys();
     if (bt_stale) read_bt();  // signals arrived faster than bt_reread_ms
     if (pop == P_MUSIC) read_pos();  // MPRIS never signals Position, so poll it only while visible
     timeval tv;
@@ -2346,6 +2520,10 @@ void selftest() {
     assert(fmt_bytes(1610612736) == "1.500 GB" && fmt_speed(1536) == "2 KB/s");
     assert(fmt_short(512) == "512B" && fmt_short(2048) == "2K" && fmt_short(3u << 20) == "3.0M" && fmt_short(1610612736) == "1.50G");
     assert(first_word("󰌪 saver") == "󰌪" && first_word("x") == "x");
+    std::string pn;
+    uint64_t pt, pr;
+    assert(parse_stat("42 (Web (x) Content) S 1 2 3 4 5 6 7 8 9 10 100 50 0 0 20 0 1 0 99 123456 777 18446744073709551615", pn, pt, pr));
+    assert(pn == "Web (x) Content" && pt == 150 && pr == 777 && !parse_stat("garbage", pn, pt, pr));
     assert(bat_level(80) == -1 && bat_level(20) == 0 && bat_level(11) == 0 && bat_level(10) == 1 && bat_level(5) == 2 && bat_level(1) == 2);
     assert(first_cell(2026, 11, 1) == 6 && first_cell(2026, 11, 0) == 0);  // 1 Nov 2026 is a Sunday
     assert(first_cell(2026, 12, 1) == 1 && month_days(2026, 2) == 28 && month_days(2028, 2) == 29 && month_days(2026, 12) == 31);

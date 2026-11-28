@@ -82,7 +82,7 @@ struct Strings {
     std::string bar_card = "Style", bar_style = "Bar style", items_card = "Items";
     std::string styles[3] = {"Fixed", "Floating", "Minimal"};
     const char* style_keys[3] = {"fixed", "floating", "minimal"};
-    std::string modules[MODULE_COUNT] = {"Workspaces", "Music", "Clock", "Network speed", "Data usage", "Volume",
+    std::string modules[MODULE_COUNT] = {"Workspaces", "Music", "Clock", "Network speed", "Data usage", "System monitor", "Volume",
                                          "Brightness", "Network", "Bluetooth", "Notifications", "Power mode", "Battery"};
     // wallpaper
     std::string wall_card = "Current wallpaper", change_wall = "Change…", no_wall = "No wallpaper set";

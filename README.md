@@ -158,6 +158,9 @@ Album art is cached in `~/.cache/nbar/art`. New secured networks ask for the pas
   prev/play/next; right click: next), network opens a Wi-Fi popup (on/off, tap a network to switch or connect,
   trash icon forgets a saved network, Network settings), volume mutes,
   power mode cycles. Scroll on volume or brightness: ±5%.
+- System monitor: CPU % and RAM % (warn colour from 85 %); click for CPU / RAM meters, CPU and GPU temperature
+  (hwmon chips in `cfg.temp_sensors`; the NVIDIA GPU is never read, that would wake it) and the top 5 processes.
+  Processes and temperatures are read only while the popup is open.
 - Low battery (discharging): notification at 20 %, 10 % and 5 % (from 10 % they stay until dismissed); at 5 % a red
   warning also stays on screen until you plug in; at 3 % it suspends (locked first by nidle). `cfg.bat_warn`,
   `cfg.bat_suspend` (0 = never).
