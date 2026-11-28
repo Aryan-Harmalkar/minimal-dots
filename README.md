@@ -62,6 +62,9 @@ Build: `cd settings && make && make test && make install`. Needs gio, sdbus-c++,
   colours and displays to `~/.config/niri/niri-dots-theme.kdl` (included by `config.kdl`) and reloads niri;
   `nsettings apply` does the same by hand.
 
+Keyboard backlight (Settings > Keyboard): brightness levels for any `*kbd_backlight` LED through logind; with asusd
+also effect, colour, speed and when it is lit (awake / asleep / boot / shutdown), found through asusd's object manager.
+
 ## nkeys
 
 - Mod+Slash: every shortcut from the `binds` block of niri's config.kdl, read each time it opens. Sections come from
@@ -180,7 +183,8 @@ Album art is cached in `~/.cache/nbar/art`. New secured networks ask for the pas
   `$XDG_STATE_HOME/niri-dots/screentime/`.
 - Side panel: move the pointer into the top-right corner (or Mod+Shift+C). Clock, quick tiles (Wi-Fi and Bluetooth
   with › for their lists, Do Not Disturb, Stay awake = idle inhibitor, game mode, power profile; Sound, Calendar, System,
-  Screen time open the bar's popups beside it), network speed and data, volume and brightness sliders, now playing, recent notifications, battery / CPU / RAM / screen time. Closes when the pointer leaves, on
+  Screen time open the bar's popups beside it), network speed and data, sliders for screen brightness, keyboard backlight (when
+  the laptop has one) and volume, now playing, recent notifications, battery / CPU / RAM / screen time. Closes when the pointer leaves, on
   Esc or the key again. Settings > Side panel: hot corner, width, notifications shown,
   and a switch for every tile and section (`panel.*` in theme.conf).
 - Game mode (Mod+Shift+G or the 󰊴 item): what it does is set in Settings > Game mode (power profile, Do Not

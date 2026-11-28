@@ -16,6 +16,7 @@
 #include "font.hpp"
 #include "theme.hpp"
 #include "battery.hpp"
+#include "kbd.hpp"
 #include "xdg-shell-client-protocol.h"
 #define namespace namespace_  // the generated header uses a C++ keyword as a parameter name
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
@@ -81,6 +82,7 @@ struct Strings {
     std::string charging = "󰂄", plugged = "󰚥";  // plugged: on the charger but not charging (held at the limit)
     // side panel
     std::string panel_time_fmt = "%H:%M", panel_date_fmt = "%A, %d %B", panel_settings = "󰒓", panel_power = "󰐥", more = "󰅂";
+    std::string kbd = "󰌌";
     std::string t_sound = "Sound", s_sound = "Outputs & apps", t_cal = "Calendar", cal_fmt = "%a, %d %b", t_sys = "System",
                 sys_fmt = "CPU %d%% · RAM %d%%", t_time = "Screen time", i_cal = "󰃭", p_net = "Network";
     std::string t_wifi = "Wi-Fi", t_bt = "Bluetooth", t_dnd = "Do Not Disturb", t_awake = "Stay awake", t_game = "Game mode", t_power = "Power";
@@ -137,6 +139,7 @@ struct Config {
     double panel_min_w = 360, panel_max_w = 520;
     int panel_gap = 10, panel_radius = 20, panel_pad = 18, panel_header_h = 64, panel_btn_r = 17, panel_btn_gap = 44;
     int tile_h = 58, tile_gap = 10, tile_radius = 16, tile_icon_r = 16, tile_more_w = 26, card_radius = 16;
+    int slider_value_w = 62;  // room right of a panel slider for "100%"
     int slider_row_h = 44, slider_knob = 8, media_h = 76, panel_art = 52, notif_card_h = 62, notif_icon_r = 13, footer_h = 54;
     int panel_anim_ms = 180, panel_leave_ms = 350, corner_px = 2;
     double panel_time_pt = 22, panel_card_alpha = 0.6, panel_bg_alpha = 0.97;
@@ -534,6 +537,8 @@ void tick_net() {
 
 // ── battery, backlight, clock ────────────────────────────────────────────────
 std::string bat_dir, bl_dir, bl_name;
+std::string kbd_dir, kbd_name;  // keyboard backlight, empty = none
+int kbd_max, kbd_level;
 pid_t rec_pid;
 std::string rec_text;  // "mm:ss" while nshot records, empty otherwise
 int bl_max;
@@ -803,6 +808,7 @@ void tick_misc() {
         if (logged != d) { logged = d; log_health_today(read_battery()); }
     }
     if (bl_max > 0) set(bri, int(atoi(read_line(bl_dir + "/brightness").c_str()) * 100.0 / bl_max + 0.5));
+    if (kbd_max > 0) set(kbd_level, kbd_read(kbd_dir, "brightness"));
     std::istringstream rec(read_line(runtime_dir() + "/" + cfg.rec_file));
     long start = 0;
     rec_pid = 0;
@@ -2459,10 +2465,12 @@ void open_popup(Pop kind, const Hit& h, uint32_t serial, bool from_panel = false
 
 // ── side panel ───────────────────────────────────────────────────────────────
 enum NAct { NA_WIFI, NA_WIFI_MORE, NA_BT, NA_BT_MORE, NA_DND, NA_AWAKE, NA_GAME, NA_POWER, NA_VOL, NA_BRI, NA_PREV, NA_PLAY, NA_NEXT,
-            NA_CLEAR, NA_SETTINGS, NA_POWERMENU, NA_SOUND, NA_CAL, NA_SYS, NA_TIME };
+            NA_CLEAR, NA_SETTINGS, NA_POWERMENU, NA_SOUND, NA_CAL, NA_SYS, NA_TIME, NA_KBD };
 struct NHit { double x0, y0, x1, y1; NAct act; };
 std::vector<NHit> nhits;
-struct { bool on = false, bri = false; double x0 = 0, x1 = 1; } ndrag;  // slider being dragged
+enum Slider { SL_BRI, SL_KBD, SL_VOL };
+struct { bool on = false; Slider kind = SL_VOL; double x0 = 0, x1 = 1; } ndrag;  // slider being dragged
+
 bool awake;                     // "Stay awake": nidle's idle lock / screen-off paused
 int64_t panel_t0;               // open time, for the slide-in
 pa_time_event* panel_timer;     // close after the pointer left
@@ -2688,15 +2696,21 @@ void draw_panel() {
     }
 
     // sliders
-    int rows = !panel_shows("sliders") ? 0 : bl_max > 0 ? 2 : 1;
+    std::vector<Slider> sl;  // screen, keyboard (when the laptop has one), sound
+    if (panel_shows("sliders")) {
+        if (bl_max > 0) sl.push_back(SL_BRI);
+        if (kbd_max > 0) sl.push_back(SL_KBD);
+        sl.push_back(SL_VOL);
+    }
+    int rows = sl.size();
     if (rows) {
     card(p, y, w, rows * cfg.slider_row_h + 8, cfg.card_radius, pal.background, cfg.panel_card_alpha);
     for (int i = 0; i < rows; i++) {
-        bool is_vol = i == 0;
-        int v = std::max(0, is_vol ? vol : bri);
+        bool is_vol = sl[i] == SL_VOL;
+        int v = std::max(0, is_vol ? vol : sl[i] == SL_BRI ? bri : kbd_level * 100 / std::max(1, kbd_max));
         bool off = is_vol && muted;
-        double cy = y + 4 + cfg.slider_row_h / 2.0 + i * cfg.slider_row_h, x0 = p + 44, x1 = p + w - 50, r = cfg.vol_track_h / 2.0;
-        text(is_vol ? (muted ? txt.osd_muted : txt.vol) : txt.bri, cfg.title_pt, false, p + 22, cy, off ? pal.muted : pal.text, 1);
+        double cy = y + 4 + cfg.slider_row_h / 2.0 + i * cfg.slider_row_h, x0 = p + 44, x1 = p + w - cfg.slider_value_w, r = cfg.vol_track_h / 2.0;
+        text(is_vol ? (muted ? txt.osd_muted : txt.vol) : sl[i] == SL_BRI ? txt.bri : txt.kbd, cfg.title_pt, false, p + 22, cy, off ? pal.muted : pal.text, 1);
         round_rect(cr, x0, cy - r, x1 - x0, cfg.vol_track_h, r);
         rgb(cr, pal.border);
         cairo_fill(cr);
@@ -2705,7 +2719,7 @@ void draw_panel() {
         cairo_fill(cr);
         circle(x0 + (x1 - x0) * std::min(v, 100) / 100.0, cy, cfg.slider_knob, pal.text, 1);
         text(std::to_string(v) + "%", cfg.small_pt, false, p + w - 14, cy, pal.muted, 2);
-        nhits.push_back({x0 - cfg.slider_knob, cy - cfg.slider_row_h / 2.0, x1 + cfg.slider_knob, cy + cfg.slider_row_h / 2.0, is_vol ? NA_VOL : NA_BRI});
+        nhits.push_back({x0 - cfg.slider_knob, cy - cfg.slider_row_h / 2.0, x1 + cfg.slider_knob, cy + cfg.slider_row_h / 2.0, is_vol ? NA_VOL : sl[i] == SL_BRI ? NA_BRI : NA_KBD});
     }
     y += rows * cfg.slider_row_h + 8 + cfg.tile_gap + 2;
     }
@@ -2801,7 +2815,13 @@ void draw_panel() {
 void panel_drag(double x) {
     if (!ndrag.on) return;
     int v = int(std::lround(std::clamp((x - ndrag.x0) / (ndrag.x1 - ndrag.x0), 0.0, 1.0) * 100));
-    if (ndrag.bri) bri_set(v); else vol_set(v);
+    if (ndrag.kind == SL_BRI) bri_set(v);
+    else if (ndrag.kind == SL_VOL) vol_set(v);
+    else if (login && kbd_max > 0) {  // keyboard: snap to its levels
+        int lv = int(std::lround(v * kbd_max / 100.0));
+        try { login->callMethod("SetBrightness").onInterface("org.freedesktop.login1.Session").withArguments(std::string("leds"), kbd_name, uint32_t(lv)); set(kbd_level, lv); }
+        catch (const sdbus::Error& e) { fprintf(stderr, "nbar: keyboard light: %s\n", e.what()); }
+    }
 }
 
 void panel_click(double x, double y, uint32_t serial) {
@@ -2831,7 +2851,8 @@ void panel_click(double x, double y, uint32_t serial) {
             break;
         case NA_VOL:
         case NA_BRI:
-            ndrag = {true, h.act == NA_BRI, h.x0 + cfg.slider_knob, h.x1 - cfg.slider_knob};
+        case NA_KBD:
+            ndrag = {true, h.act == NA_BRI ? SL_BRI : h.act == NA_KBD ? SL_KBD : SL_VOL, h.x0 + cfg.slider_knob, h.x1 - cfg.slider_knob};
             panel_drag(x);
             break;
         case NA_PREV: mpris_call("Previous"); break;
@@ -3374,6 +3395,7 @@ int main(int argc, char** argv) {
 
     create_surface();
     game_recover();
+    if ((kbd_dir = find_kbd_led()) != "") { kbd_name = fs::path(kbd_dir).filename(); kbd_max = std::max(0, kbd_read(kbd_dir, "max_brightness")); }
     corner_update();
     int ret = 0;
     pa_mainloop_run(ml, &ret);

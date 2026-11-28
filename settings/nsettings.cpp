@@ -13,6 +13,7 @@
 #include "image.hpp"
 #include "theme.hpp"
 #include "battery.hpp"
+#include "kbd.hpp"
 #define namespace namespace_  // the generated header uses a C++ keyword as a parameter name
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
 #undef namespace
@@ -47,14 +48,14 @@ using json = nlohmann::json;
 namespace fs = std::filesystem;
 
 // ── config: every text, text size and pixel size lives here (colours: common/theme.hpp) ──
-enum Page { APPEARANCE, FONTS, DISPLAY, BAR, PANEL, WALLPAPER, NOTIFICATIONS, LOCK, GAME, BATTERY, ABOUT, PAGE_COUNT };
+enum Page { APPEARANCE, FONTS, DISPLAY, BAR, PANEL, WALLPAPER, NOTIFICATIONS, LOCK, GAME, BATTERY, KEYBOARD, ABOUT, PAGE_COUNT };
 constexpr int PROGRAM_COUNT = sizeof(theme_programs) / sizeof(*theme_programs);
 constexpr int MODULE_COUNT = sizeof(bar_modules) / sizeof(*bar_modules);
 
 struct Strings {
     std::string title = "Settings";
-    std::string pages[PAGE_COUNT] = {"Appearance", "Fonts", "Display", "Bar", "Side panel", "Wallpaper", "Notifications", "Lock & idle", "Game mode", "Battery", "About"};
-    std::string icons[PAGE_COUNT] = {"󰏘", "󰛖", "󰍹", "󰕮", "󰍜", "󰸉", "󰂚", "󰌾", "󰊴", "󰁹", "󰋽"};
+    std::string pages[PAGE_COUNT] = {"Appearance", "Fonts", "Display", "Bar", "Side panel", "Wallpaper", "Notifications", "Lock & idle", "Game mode", "Battery", "Keyboard", "About"};
+    std::string icons[PAGE_COUNT] = {"󰏘", "󰛖", "󰍹", "󰕮", "󰍜", "󰸉", "󰂚", "󰌾", "󰊴", "󰁹", "󰌌", "󰋽"};
     // appearance
     std::string theme_card = "Theme", mode = "Mode", mode_desc = "Also switches GTK apps";
     std::string modes[2] = {"Dark", "Light"};
@@ -83,6 +84,13 @@ struct Strings {
     std::string bat_limit = "Charge limit", bat_limit_desc = "80 % is gentler on the battery";
     std::string bat_once = "Charge to 100 % once", bat_once_desc = "For a trip; the limit comes back after", bat_once_btn = "Charge";
     std::string bat_history = "Health history", bat_history_empty = "One point a day from today on", bat_unknown = "–";
+    std::string kb_card = "Backlight", kb_bright = "Brightness", kb_none = "No keyboard backlight found";
+    std::string kb_levels[4] = {"Off", "Low", "Medium", "High"}, kb_level_fmt = "%d";
+    std::string kb_fx_card = "Lighting", kb_mode = "Effect", kb_colour = "Colour", kb_speed = "Speed";
+    std::map<uint32_t, std::string> kb_modes = {{0, "Static"}, {1, "Breathe"}, {2, "Colour cycle"}, {3, "Rainbow"}, {4, "Star"},
+                                                {5, "Rain"}, {6, "Highlight"}, {7, "Laser"}, {8, "Ripple"}, {10, "Pulse"}, {11, "Comet"}, {12, "Flash"}};
+    std::string kb_speeds[3] = {"Low", "Med", "High"}, kb_speed_names[3] = {"Slow", "Medium", "Fast"};
+    std::string kb_when = "Lit while", kb_awake = "Awake", kb_sleep = "Asleep", kb_boot = "Booting", kb_shutdown = "Shutting down";
     std::string bat_suspend = "Suspend at", bat_suspend_desc = "Locks first, then sleeps", pct_fmt = "%d %%";
     std::string accent_auto = "Accent from wallpaper", accent_auto_desc = "Picks it from every new wallpaper";
     std::string size_card = "Size", everything = "Interface size", everything_desc = "Scales every niri-dots program";
@@ -129,7 +137,7 @@ struct Strings {
 } txt;
 
 struct Config {
-    int win_w = 900, win_h = 620;        // logical size of the window
+    int win_w = 900, win_h = 680;        // logical size of the window
     int sidebar_w = 230, side_pad = 14, nav_h = 40, nav_gap = 4;
     int pad = 32, gap = 24;              // content padding, space between cards
     int card_radius = 14, row_h = 58, row_pad = 18, header_h = 32, line_w = 1, radius = 18, nav_radius = 10;
@@ -829,6 +837,142 @@ void set_charge_limit(int pct) {
     if (!f) fprintf(stderr, "nsettings: charge limit: no asusd and the kernel file needs root\n");
 }
 
+// ── keyboard backlight: brightness via logind (any laptop), effects via asusd Aura (ASUS) ──
+using Rgb = sdbus::Struct<uint8_t, uint8_t, uint8_t>;
+using ModeData = sdbus::Struct<uint32_t, uint32_t, Rgb, Rgb, std::string, std::string>;
+using ZonePower = sdbus::Struct<uint32_t, bool, bool, bool, bool>;
+using LedPower = sdbus::Struct<std::vector<ZonePower>>;
+std::unique_ptr<sdbus::IProxy> aura, login_session;
+constexpr const char* AURA = "xyz.ljones.Aura";
+
+bool system_bus() {
+    if (ybus_settings) return true;
+    try { ybus_settings = sdbus::createSystemBusConnection(); return true; } catch (const sdbus::Error&) { return false; }
+}
+
+sdbus::IProxy* aura_proxy() {  // the asusd object with the Aura interface (named after the model, so looked up)
+    static bool tried;
+    if (aura || tried || !system_bus()) return aura.get();
+    tried = true;
+    try {
+        auto root = sdbus::createProxy(*ybus_settings, sdbus::ServiceName{"xyz.ljones.Asusd"}, sdbus::ObjectPath{"/"});
+        std::map<sdbus::ObjectPath, std::map<std::string, std::map<std::string, sdbus::Variant>>> objs;
+        root->callMethod("GetManagedObjects").onInterface("org.freedesktop.DBus.ObjectManager").storeResultsTo(objs);
+        for (auto& [path, ifs] : objs)
+            if (ifs.count(AURA)) { aura = sdbus::createProxy(*ybus_settings, sdbus::ServiceName{"xyz.ljones.Asusd"}, path); break; }
+    } catch (const sdbus::Error&) {}
+    return aura.get();
+}
+
+void kbd_set_level(int lv) {
+    std::string dir = find_kbd_led();
+    if (dir.empty() || !system_bus()) return;
+    try {
+        if (!login_session) login_session = sdbus::createProxy(*ybus_settings, sdbus::ServiceName{"org.freedesktop.login1"}, sdbus::ObjectPath{"/org/freedesktop/login1/session/auto"});
+        login_session->callMethod("SetBrightness").onInterface("org.freedesktop.login1.Session")
+            .withArguments(std::string("leds"), std::filesystem::path(dir).filename().string(), uint32_t(lv));
+    } catch (const sdbus::Error& e) { fprintf(stderr, "nsettings: keyboard light: %s\n", e.what()); }
+    dirty = true;
+}
+
+template <class T> T aura_get(const char* prop, T def) {
+    try { return aura_proxy() ? aura->getProperty(prop).onInterface(AURA).get<T>() : def; } catch (const sdbus::Error&) { return def; }
+}
+template <class T> void aura_set(const char* prop, const T& v) {
+    try { if (aura_proxy()) aura->setProperty(prop).onInterface(AURA).toValue(v); } catch (const sdbus::Error& e) { fprintf(stderr, "nsettings: %s: %s\n", prop, e.what()); }
+    dirty = true;
+}
+
+void page_keyboard() {
+    std::string dir = find_kbd_led();
+    if (dir.empty()) { label(card(txt.kb_card, 1), txt.kb_none, "", true); return; }
+    int mx = std::max(1, kbd_read(dir, "max_brightness")), lv = std::max(0, kbd_read(dir, "brightness"));
+    double t = card(txt.kb_card, 1);
+    double r = label(t, txt.kb_bright);
+    if (mx == 3) segmented(r, t, {txt.kb_levels[0], txt.kb_levels[1], txt.kb_levels[2], txt.kb_levels[3]}, lv, [](int i) { kbd_set_level(i); });
+    else {
+        char b[16];
+        snprintf(b, sizeof b, txt.kb_level_fmt.c_str(), lv);
+        slider(r, t, lv, 0, mx, 1, b, [](double v) { kbd_set_level(int(v)); });
+    }
+    if (!aura_proxy()) return;  // effects need asusd
+
+    auto modes = aura_get<std::vector<uint32_t>>("SupportedBasicModes", {});
+    ModeData md = aura_get<ModeData>("LedModeData", ModeData{});
+    uint32_t mode = aura_get<uint32_t>("LedMode", 0);
+    bool has_colour = mode == 0 || mode == 1, has_speed = mode != 0;
+    t = card(txt.kb_fx_card, 1 + (has_colour ? 1 : 0) + (has_speed ? 1 : 0));
+    double y = t;
+    r = label(y, txt.kb_mode);
+    std::vector<std::string> names;
+    int sel = -1;
+    for (size_t i = 0; i < modes.size(); i++) {
+        names.push_back(txt.kb_modes.count(modes[i]) ? txt.kb_modes[modes[i]] : std::to_string(modes[i]));
+        if (modes[i] == mode) sel = int(i);
+    }
+    segmented(r, y, names, sel, [modes](int i) { aura_set("LedMode", modes[i]); });
+    y += cfg.row_h;
+    if (has_colour) {  // the accent swatches, plus white
+        r = label(y, txt.kb_colour);
+        std::vector<uint32_t> cs = cfg.accents;
+        cs.push_back(0xffffff);
+        double n = cs.size(), rad = cfg.swatch / 2.0, sc = y + cfg.row_h / 2.0;
+        uint32_t cur = uint32_t(md.get<2>().get<0>()) << 16 | uint32_t(md.get<2>().get<1>()) << 8 | md.get<2>().get<2>();
+        for (size_t i = 0; i < cs.size(); i++) {
+            double sx = r - (n - i) * (cfg.swatch + cfg.swatch_gap) + cfg.swatch_gap + rad;
+            cairo_arc(cr, sx, sc, rad - cfg.ring_w - 1, 0, 2 * M_PI);
+            fill(cs[i]);
+            if (cs[i] == cur) {
+                cairo_arc(cr, sx, sc, rad, 0, 2 * M_PI);
+                rgb(cr, pal.text);
+                cairo_set_line_width(cr, cfg.ring_w);
+                cairo_stroke(cr);
+            }
+            uint32_t c = cs[i];
+            add_hit({sx - rad, sc - rad, sx + rad, sc + rad, 0, [c, md](double, double) {
+                         ModeData d = md;
+                         d.get<2>() = Rgb{uint8_t(c >> 16), uint8_t(c >> 8 & 255), uint8_t(c & 255)};
+                         aura_set("LedModeData", d);
+                     }, nullptr, nullptr, nullptr}, false);
+        }
+        y += cfg.row_h;
+    }
+    if (has_speed) {
+        r = label(y, txt.kb_speed);
+        int si = 1;
+        for (int i = 0; i < 3; i++) if (md.get<4>() == txt.kb_speeds[i]) si = i;
+        segmented(r, y, {txt.kb_speed_names[0], txt.kb_speed_names[1], txt.kb_speed_names[2]}, si, [md](int i) {
+            ModeData d = md;
+            d.get<4>() = txt.kb_speeds[i];
+            aura_set("LedModeData", d);
+        });
+    }
+
+    // when it is lit: one switch per state, for every zone at once
+    LedPower lp = aura_get<LedPower>("LedPower", LedPower{});
+    auto& zones = lp.get<0>();
+    if (zones.empty()) return;
+    t = card(txt.kb_when, 2);
+    std::string labels[4] = {txt.kb_awake, txt.kb_sleep, txt.kb_boot, txt.kb_shutdown};
+    double mid = (cx0 + cx1) / 2;
+    for (int i = 0; i < 4; i++) {
+        double ry = t + (i / 2) * cfg.row_h, left = i % 2 ? mid : cx0;
+        set_font(L, cfg.label_pt);
+        text(left + cfg.row_pad, ry, cfg.row_h, labels[i], pal.text);
+        // ZonePower is (zone, boot, awake, sleep, shutdown)
+        int field = i == 0 ? 2 : i == 1 ? 3 : i == 2 ? 1 : 4;
+        auto get = [](const ZonePower& z, int f) { return f == 1 ? z.get<1>() : f == 2 ? z.get<2>() : f == 3 ? z.get<3>() : z.get<4>(); };
+        bool on = get(zones[0], field);
+        toggle((i % 2 ? cx1 : mid) - cfg.row_pad, ry, on, [lp, field](bool v) {
+            LedPower n = lp;
+            for (auto& z : n.get<0>()) {
+                if (field == 1) z.get<1>() = v; else if (field == 2) z.get<2>() = v; else if (field == 3) z.get<3>() = v; else z.get<4>() = v;
+            }
+            aura_set("LedPower", n);
+        });
+    }
+}
+
 void card_battery() {
     BatteryInfo b = read_battery();
     if (!b.present) return;
@@ -988,7 +1132,7 @@ void page_about() {
     }
 }
 
-void (*pages[PAGE_COUNT])() = {page_appearance, page_fonts, page_display, page_bar, page_panel, page_wallpaper, page_notifications, page_lock, page_game, page_battery, page_about};
+void (*pages[PAGE_COUNT])() = {page_appearance, page_fonts, page_display, page_bar, page_panel, page_wallpaper, page_notifications, page_lock, page_game, page_battery, page_keyboard, page_about};
 
 // ── wayland ──────────────────────────────────────────────────────────────────
 wl_display* dpy;
