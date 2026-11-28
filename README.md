@@ -130,9 +130,10 @@ Build: `cd idle && make && make install`. Started by niri.
 
 Build: `cd wallpaper && make && make test && make install`.
 
-- Every wallpaper change animates (`cfg.anim_ms`, 0.7 s) with a different transition than the last: fade, slide
-  left / right / up / down, circle reveal, zoom-in fade or blinds. Frames are timer-paced at ~60 fps; the extra buffers
-  exist only during the transition.
+- Every wallpaper change animates with a random transition from the pool chosen in Settings > Wallpaper (19: fade,
+  slides, covers, circle, diamond, clock, doors, wipes, blinds, checker, dissolve, zoom in / out), never the same twice;
+  length there too. Frames follow the display's refresh. Screen-size JPEGs in `$XDG_CACHE_HOME/nwall/screen` make the
+  switch start at once; a low-priority `nwall cache` process fills them after start.
 - `nwall` (started by niri) draws `~/.local/state/nwall/current` on the background layer, then idles; also shown
   behind the overview. First run picks a random image.
 - `Mod+T` opens the picker (thumbnail grid of `cfg.dirs`: ~/Pictures/Wallpapers, ~/Wallpapers). Arrows/hjkl,
@@ -168,14 +169,13 @@ Album art is cached in `~/.cache/nbar/art`. New secured networks ask for the pas
 - Screen time (󱎫 item): today's total; click for the top apps and a 7-day chart. Counts the focused window's app
   from niri's events; stops after `cfg.st_idle_s` without input and never counts suspend. One small file per day in
   `$XDG_STATE_HOME/niri-dots/screentime/`.
-- Game mode (Mod+Shift+G or the 󰊴 item): Do Not Disturb on, `cfg.game_profile` power profile, nidle's idle lock
-  and screen-off paused (SIGUSR1 / SIGUSR2), bar hidden; turning it off restores what was set before.
+- Game mode (Mod+Shift+G or the 󰊴 item): what it does is set in Settings > Game & battery (power profile, Do Not
+  Disturb, hide the bar, pause nidle's idle lock / screen-off); off undoes exactly what it changed, also after a bar crash.
 - System monitor: CPU % and RAM % (warn colour from 85 %); click for CPU / RAM meters, CPU and GPU temperature
   (hwmon chips in `cfg.temp_sensors`; the NVIDIA GPU is never read, that would wake it) and the top 5 processes.
   Processes and temperatures are read only while the popup is open.
 - Low battery (discharging): notification at 20 %, 10 % and 5 % (from 10 % they stay until dismissed); at 5 % a red
-  warning also stays on screen until you plug in; at 3 % it suspends (locked first by nidle). `cfg.bat_warn`,
-  `cfg.bat_suspend` (0 = never).
+  warning also stays on screen until you plug in; suspend level and warnings in Settings > Game & battery.
 - Calendar: click the clock. Month grid (weeks start on `cfg.week_start`), today highlighted; ‹ › or the wheel
   change month, clicking the title jumps back to today.
 - Audio: click volume for a popup: choose output and input device, their volume sliders (drag) and mute,

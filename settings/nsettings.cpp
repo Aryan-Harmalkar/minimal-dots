@@ -46,18 +46,30 @@ using json = nlohmann::json;
 namespace fs = std::filesystem;
 
 // ── config: every text, text size and pixel size lives here (colours: common/theme.hpp) ──
-enum Page { APPEARANCE, FONTS, DISPLAY, BAR, WALLPAPER, NOTIFICATIONS, LOCK, ABOUT, PAGE_COUNT };
+enum Page { APPEARANCE, FONTS, DISPLAY, BAR, WALLPAPER, NOTIFICATIONS, LOCK, GAME, ABOUT, PAGE_COUNT };
 constexpr int PROGRAM_COUNT = sizeof(theme_programs) / sizeof(*theme_programs);
 constexpr int MODULE_COUNT = sizeof(bar_modules) / sizeof(*bar_modules);
 
 struct Strings {
     std::string title = "Settings";
-    std::string pages[PAGE_COUNT] = {"Appearance", "Fonts", "Display", "Bar", "Wallpaper", "Notifications", "Lock & idle", "About"};
-    std::string icons[PAGE_COUNT] = {"󰏘", "󰛖", "󰍹", "󰕮", "󰸉", "󰂚", "󰌾", "󰋽"};
+    std::string pages[PAGE_COUNT] = {"Appearance", "Fonts", "Display", "Bar", "Wallpaper", "Notifications", "Lock & idle", "Game & battery", "About"};
+    std::string icons[PAGE_COUNT] = {"󰏘", "󰛖", "󰍹", "󰕮", "󰸉", "󰂚", "󰌾", "󰊴", "󰋽"};
     // appearance
     std::string theme_card = "Theme", mode = "Mode", mode_desc = "Also switches GTK apps";
     std::string modes[2] = {"Dark", "Light"};
     std::string accent = "Accent colour", accent_desc = "Highlights and active items";
+    std::string fx_card = "Transitions", fx_speed = "Length", fx_speed_desc = "Each change picks one of the switched-on ones";
+    std::string fx_all = "All", fx_none = "None", fx_pick = "Use", ms_fmt = "%.1f s";
+    std::string fx_names[WALL_FX_COUNT] = {"Fade", "Slide left", "Slide right", "Slide up", "Slide down", "Circle", "Zoom in", "Blinds",
+                                           "Blinds across", "Wipe right", "Wipe down", "Doors", "Diamond", "Clock", "Checker", "Dissolve",
+                                           "Zoom out", "Cover left", "Cover up"};
+    std::string game_card = "Game mode", game_profile = "Power profile", game_dnd = "Do Not Disturb", game_dnd_desc = "Silence notifications";
+    std::string game_hide = "Hide the bar", game_pause = "Pause idle lock", game_pause_desc = "No lock or screen-off while playing";
+    std::string game_toggle = "Game mode now", game_toggle_desc = "Mod+Shift+G, or the 󰊴 bar item", game_switch = "Switch";
+    std::string profiles[3] = {"Saver", "Balanced", "Turbo"};
+    const char* profile_keys[3] = {"power-saver", "balanced", "performance"};
+    std::string bat_card = "Battery", bat_warn = "Low-battery warnings", bat_warn_desc = "At 20 %, 10 % and 5 % while unplugged";
+    std::string bat_suspend = "Suspend at", bat_suspend_desc = "Locks first, then sleeps", pct_fmt = "%d %%";
     std::string accent_auto = "Accent from wallpaper", accent_auto_desc = "Picks it from every new wallpaper";
     std::string size_card = "Size", everything = "Interface size", everything_desc = "Scales every niri-dots program";
     std::string programs[PROGRAM_COUNT] = {"Bar & popups", "Notifications", "Launcher", "Clipboard", "Wallpaper picker",
@@ -123,6 +135,8 @@ struct Config {
     std::vector<uint32_t> accents = {0x7aa2f7, 0xbb9af7, 0x7dcfff, 0x9ece6a, 0xe0af68, 0xff9e64, 0xf7768e, 0xc0caf5};
     std::vector<double> display_scales = {0.75, 1.0, 1.25, 1.5, 1.75, 2.0};
     std::vector<int> lock_minutes = {0, 1, 2, 3, 5, 10, 15, 30, 60};   // 0 = never
+    int fx_ms_min = 300, fx_ms_max = 1500, fx_ms_step = 100;            // transition length slider
+    int suspend_max = 10;                                               // battery suspend slider: 0 (never) .. this %
     std::vector<std::string> builtin_prefixes = {"eDP", "LVDS", "DSI"};
     std::string drm_sys = "/sys/class/drm";
 } cfg;
@@ -713,6 +727,63 @@ void page_wallpaper() {
     double y = py + cfg.preview_h;
     double r = label(y, wall_path.empty() ? txt.no_wall : fs::path(wall_path).filename().string());
     button(r, y, txt.change_wall, [] { niri_spawn({"nwall", "pick"}); running = false; }, true);
+
+    int rows = (WALL_FX_COUNT + 1) / 2;
+    t = card(txt.fx_card, rows + 2);
+    r = label(t, txt.fx_speed, txt.fx_speed_desc);
+    char b[16];
+    snprintf(b, sizeof b, txt.ms_fmt.c_str(), theme.wall_fx_ms / 1000.0);
+    slider(r, t, theme.wall_fx_ms, cfg.fx_ms_min, cfg.fx_ms_max, cfg.fx_ms_step, b, [](double v) { theme.wall_fx_ms = int(v); dirty = true; });
+    y = t + cfg.row_h;
+    r = label(y, txt.fx_pick);
+    button(r, y, txt.fx_none, [] { theme.wall_fx.clear(); theme.wall_fx_none = true; commit(); });
+    set_font(L, cfg.value_pt, true);
+    button(r - text_size(txt.fx_none).first - 2 * cfg.btn_pad - cfg.row_pad, y, txt.fx_all, [] { theme.wall_fx.clear(); theme.wall_fx_none = false; commit(); });
+    y += cfg.row_h;
+    double mid = (cx0 + cx1) / 2;
+    for (int i = 0; i < WALL_FX_COUNT; i++) {  // two columns of switches
+        double ry = y + (i / 2) * cfg.row_h, left = i % 2 ? mid : cx0;
+        set_font(L, cfg.label_pt);
+        text(left + cfg.row_pad, ry, cfg.row_h, txt.fx_names[i], pal.text);
+        std::string key = wall_transitions[i];
+        toggle((i % 2 ? cx1 : mid) - cfg.row_pad, ry, wall_fx_on(key), [key](bool on) {
+            std::vector<std::string> v;
+            for (int k = 0; k < WALL_FX_COUNT; k++)
+                if (wall_transitions[k] == key ? on : wall_fx_on(wall_transitions[k])) v.push_back(wall_transitions[k]);
+            theme.wall_fx_none = v.empty();
+            theme.wall_fx = int(v.size()) == WALL_FX_COUNT ? std::vector<std::string>{} : v;  // all = the default list
+            commit();
+        });
+    }
+}
+
+void page_game() {
+    double t = card(txt.game_card, 5);
+    double r = label(t, txt.game_toggle, txt.game_toggle_desc);
+    button(r, t, txt.game_switch, [] { niri_spawn({"pkill", "--signal", "SIGRTMIN+2", "-x", "nbar"}); }, true);
+    double y = t + cfg.row_h;
+    r = label(y, txt.game_profile);
+    int sel = -1;
+    for (int i = 0; i < 3; i++) if (theme.game_profile == txt.profile_keys[i]) sel = i;
+    segmented(r, y, {txt.profiles[0], txt.profiles[1], txt.profiles[2]}, sel, [](int i) { theme.game_profile = txt.profile_keys[i]; commit(); });
+    y += cfg.row_h;
+    r = label(y, txt.game_dnd, txt.game_dnd_desc);
+    toggle(r, y, theme.game_dnd, [](bool on) { theme.game_dnd = on; commit(); });
+    y += cfg.row_h;
+    r = label(y, txt.game_hide);
+    toggle(r, y, theme.game_hide_bar, [](bool on) { theme.game_hide_bar = on; commit(); });
+    y += cfg.row_h;
+    r = label(y, txt.game_pause, txt.game_pause_desc);
+    toggle(r, y, theme.game_pause_idle, [](bool on) { theme.game_pause_idle = on; commit(); });
+
+    t = card(txt.bat_card, 2);
+    r = label(t, txt.bat_warn, txt.bat_warn_desc);
+    toggle(r, t, theme.bat_warnings, [](bool on) { theme.bat_warnings = on; commit(); });
+    y = t + cfg.row_h;
+    r = label(y, txt.bat_suspend, txt.bat_suspend_desc);
+    char b[16];
+    snprintf(b, sizeof b, txt.pct_fmt.c_str(), theme.bat_suspend);
+    slider(r, y, theme.bat_suspend, 0, cfg.suspend_max, 1, theme.bat_suspend ? b : txt.never, [](double v) { theme.bat_suspend = int(v); dirty = true; });
 }
 
 void page_notifications() {
@@ -774,7 +845,7 @@ void page_about() {
     }
 }
 
-void (*pages[PAGE_COUNT])() = {page_appearance, page_fonts, page_display, page_bar, page_wallpaper, page_notifications, page_lock, page_about};
+void (*pages[PAGE_COUNT])() = {page_appearance, page_fonts, page_display, page_bar, page_wallpaper, page_notifications, page_lock, page_game, page_about};
 
 // ── wayland ──────────────────────────────────────────────────────────────────
 wl_display* dpy;

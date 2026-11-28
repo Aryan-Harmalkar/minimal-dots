@@ -154,9 +154,7 @@ struct Config {
     std::vector<int> bat_warn = {20, 10, 5};  // notify at each; the last also keeps a warning on screen until plugged in
     int bat_sticky_from = 10;        // notifications at or below this stay until dismissed
     std::string idle_daemon = "nidle";  // paused (SIGUSR1) / resumed (SIGUSR2) by game mode
-    std::string game_profile = "performance";
     std::string game_file = "nbar-game";  // in $XDG_RUNTIME_DIR while game mode is on: what to restore
-    int bat_suspend = 3;             // suspend at this % while discharging, 0 = never
     int bri_min = 1;                 // % floor so the screen never goes black
     std::string settings_cmd = "nm-connection-editor";
     std::string art_cache = "nbar/art";  // under $XDG_CACHE_HOME (nlock reads it too)
@@ -532,15 +530,16 @@ void check_battery() {
         bat_alarm = bat_slept = false;
         return;
     }
+    if (bat_alarm && !theme.bat_warnings) { bat_alarm = false; hide_osd(); }  // switched off in Settings
     int l = bat_level(bat);
     if (l > bat_warned) {
         bat_warned = l;
-        bat_notify(bat);
-        if (l == int(cfg.bat_warn.size()) - 1) { bat_alarm = true; show_osd(OSD_BAT); }
+        if (theme.bat_warnings) bat_notify(bat);
+        if (theme.bat_warnings && l == int(cfg.bat_warn.size()) - 1) { bat_alarm = true; show_osd(OSD_BAT); }
     }
     static int shown = -1;
     if (bat_alarm && bat != shown) { shown = bat; show_osd(OSD_BAT); }  // keep its percentage current
-    if (cfg.bat_suspend > 0 && bat <= cfg.bat_suspend && !bat_slept) { bat_slept = true; bat_suspend_now(); }
+    if (theme.bat_suspend > 0 && bat <= theme.bat_suspend && !bat_slept) { bat_slept = true; bat_suspend_now(); }
 }
 
 // ── screen time: the focused app per day, from niri's window events ─────────
@@ -2705,8 +2704,9 @@ void signal_named(const std::string& name, int sig) {
     }
 }
 
-// Game mode: Do Not Disturb, game power profile, no idle lock / screen-off, bar hidden; off restores what was before.
-bool game_prev_dnd, game_prev_hidden;
+// Game mode, as chosen in Settings > Game & battery (theme game.*): Do Not Disturb, a power profile, no idle lock /
+// screen-off, bar hidden. Off undoes exactly what on changed.
+bool did_dnd, did_hide, did_pause, did_profile;
 std::string game_prev_power;
 
 void set_profile(const std::string& p) {
@@ -2717,32 +2717,37 @@ void set_profile(const std::string& p) {
 
 void game_toggle() {
     game = !game;
+    std::string file = runtime_dir() + "/" + cfg.game_file;
     if (game) {
-        game_prev_dnd = dnd_on;
+        did_dnd = theme.game_dnd && !dnd_on;
+        did_profile = !power.empty() && !theme.game_profile.empty() && theme.game_profile != power;
+        did_pause = theme.game_pause_idle;
+        did_hide = theme.game_hide_bar && !hidden;
         game_prev_power = power;
-        game_prev_hidden = hidden;
-        std::ofstream(runtime_dir() + "/" + cfg.game_file) << game_prev_dnd << " " << game_prev_hidden << " " << game_prev_power << "\n";
-        if (!dnd_on) notif_call("SetDnd", true);
-        set_profile(cfg.game_profile);
-        signal_named(cfg.idle_daemon, SIGUSR1);
-        if (!hidden) { hidden = true; destroy_surface(); }
+        std::ofstream(file) << did_dnd << " " << did_hide << " " << did_pause << " " << did_profile << " " << game_prev_power << "\n";
+        if (did_dnd) notif_call("SetDnd", true);
+        if (did_profile) set_profile(theme.game_profile);
+        if (did_pause) signal_named(cfg.idle_daemon, SIGUSR1);
+        if (did_hide) { hidden = true; destroy_surface(); }
     } else {
-        if (!game_prev_dnd && dnd_on) notif_call("SetDnd", false);
-        set_profile(game_prev_power);
-        signal_named(cfg.idle_daemon, SIGUSR2);
-        if (!game_prev_hidden && hidden) { hidden = false; create_surface(); }
-        unlink((runtime_dir() + "/" + cfg.game_file).c_str());
+        if (did_dnd && dnd_on) notif_call("SetDnd", false);
+        if (did_profile) set_profile(game_prev_power);
+        if (did_pause) signal_named(cfg.idle_daemon, SIGUSR2);
+        if (did_hide && hidden) { hidden = false; create_surface(); }
+        did_dnd = did_hide = did_pause = did_profile = false;
+        unlink(file.c_str());
     }
     show_osd(OSD_GAME);
     dirty = true;
 }
 
-// A bar that died in game mode left DND / the profile / nidle as game mode set them: restore what was before.
+// A bar that died in game mode left things as game mode set them: undo them now.
 void game_recover() {
     std::ifstream f(runtime_dir() + "/" + cfg.game_file);
-    if (!(f >> game_prev_dnd >> game_prev_hidden >> game_prev_power)) return;
+    if (!(f >> did_dnd >> did_hide >> did_pause >> did_profile >> game_prev_power)) return;
+    did_hide = false;  // the new bar is already showing
     game = true;
-    game_toggle();  // runs the "off" half: DND, profile, nidle back
+    game_toggle();  // the "off" half
 }
 
 void signal_cb(pa_mainloop_api*, pa_io_event*, int fd, pa_io_event_flags_t, void*) {
