@@ -10,6 +10,8 @@ lock/build/
 lock/nlock
 idle/build/
 idle/nidle
+night/build/
+night/nnight
 clipboard/build/
 clipboard/nclip
 screenshot/build/

@@ -1,6 +1,6 @@
 # Every program at once: make, make test, make install [PREFIX=... DESTDIR=...], make clean.
 # make config links niri/config.kdl into the niri config dir.
-PROGRAMS := bar launcher notify wallpaper lock idle clipboard screenshot power settings
+PROGRAMS := bar launcher notify wallpaper lock idle night clipboard screenshot power settings
 # nidle has no self-test
 TESTED   := common $(filter-out idle,$(PROGRAMS))
 NIRI_DIR ?= $(or $(XDG_CONFIG_HOME),$(HOME)/.config)/niri

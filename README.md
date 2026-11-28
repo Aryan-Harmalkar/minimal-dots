@@ -11,6 +11,7 @@ Minimal niri setup. Long-running programs in C++ (raw Wayland + cairo/pango).
 | wallpaper (`nwall`) | `wallpaper/` | done |
 | lock screen (`nlock`) | `lock/` | done |
 | idle / sleep lock (`nidle`) | `idle/` | done |
+| night light (`nnight`) | `night/`, `common/night.hpp` | done |
 | clipboard history (`nclip`) | `clipboard/` | done |
 | screenshots / OCR / recording (`nshot`) | `screenshot/` | done |
 | power menu (`npower`) | `power/` | done |
@@ -125,6 +126,16 @@ Build: `cd idle && make && make install`. Started by niri.
   the lock is up (or after 3 s). `loginctl lock-session` also locks.
 - If nlock crashes the session stays locked (no bypass). Recover from a TTY:
   `WAYLAND_DISPLAY=wayland-1 XDG_RUNTIME_DIR=/run/user/$(id -u) nlock` (or swaylock), then switch back.
+
+## nnight
+
+- Night light: warmer screen colours on a schedule from theme.conf (`night.*`, Settings > Display > Night light):
+  sunset to sunrise, custom hours, or always; fades over 30 minutes; warmth 2500–6000 K.
+- Sunset/sunrise use your timezone's reference city (tzdata `zone1970.tab`). If one timezone covers a wide country,
+  set `night.latitude` / `night.longitude` in theme.conf for exact times.
+- Gamma via wlr-gamma-control. By day it holds no gamma control, so the screen is untouched. Another night light
+  program (wlsunset, gammastep) blocks it; nnight then says so on stderr and waits for a theme change.
+- Bar: moon icon (muted = off, plain = on but daytime, accent = warming now); click to switch on/off.
 
 ## nwall
 

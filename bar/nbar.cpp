@@ -12,7 +12,7 @@
 #include "image.hpp"
 #include "xdg.hpp"
 #include "font.hpp"
-#include "theme.hpp"
+#include "night.hpp"
 #include "xdg-shell-client-protocol.h"
 #define namespace namespace_  // the generated header uses a C++ keyword as a parameter name
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
@@ -64,6 +64,7 @@ struct Strings {
     std::string connected = "connected", lock = "󰌾", forget = "󰆴", settings = "󰒓  Network settings";
     std::string osd_muted = "󰖁", rec = "󰑊", short_sep = "·";
     std::string audio_output = "Output", audio_input = "Input", audio_apps = "Playing";
+    std::string night = "󰖔";
     std::string cal_title_fmt = "%B %Y", cal_prev = "󰅁", cal_next = "󰅂";
     std::string weekdays[7] = {"Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"};  // starting at cfg.week_start
     std::string mic = "󰍬", mic_muted = "󰍭", app = "󰝚", app_muted = "󰝛";
@@ -1280,7 +1281,7 @@ void dbus_init() {
 }
 
 // ── drawing ──────────────────────────────────────────────────────────────────
-enum Act { NONE, WS, MUSIC, VOL, BRI, NET, NOTIF, POWER, REC, BT, CLOCK };
+enum Act { NONE, WS, MUSIC, VOL, BRI, NET, NOTIF, POWER, REC, BT, CLOCK, NIGHT };
 struct Seg { std::string text; Act act = NONE; uint64_t arg = 0; bool dot = false, on = false; uint32_t c = 0; int maxw = 0, w = 0;
             int drop = 0;          // > 0: may be hidden when the bar is too narrow, highest first
             std::string compact;   // shorter text used before anything is hidden
@@ -1339,6 +1340,10 @@ void build(std::vector<Group>& left, std::vector<Group>& center, std::vector<Gro
     if (vol >= 0 && bar_shows("volume"))
         av.push_back({.text = muted ? col(pal.muted, txt.vol_muted) : txt.vol + " " + std::to_string(vol) + "%", .act = VOL});
     if (bri >= 0 && bar_shows("brightness")) av.push_back({.text = txt.bri + " " + std::to_string(bri) + "%", .act = BRI});
+    if (bar_shows("night")) {  // off: muted, on but daytime: plain, warming the screen now: accent
+        uint32_t c = !theme.night_enabled ? pal.muted : night_strength(time(nullptr), night_ramp_s) > 0 ? pal.accent : pal.text;
+        av.push_back({.text = col(c, txt.night), .act = NIGHT});
+    }
     if (!bar_shows("network")) {}
     else if (net_type == "none") av.push_back({.text = col(pal.muted, txt.offline), .act = NET});
     else {
@@ -2022,6 +2027,12 @@ void bar_click(uint32_t button, uint32_t serial) {
     case CLOCK: open_popup(P_CAL, *h, serial); break;
     case VOL: if (button == BTN_RIGHT) volume_mute(); else open_popup(P_AUDIO, *h, serial); break;
     case POWER: power_cycle(); break;
+    case NIGHT:  // nnight follows theme.conf
+        load_theme();
+        theme.night_enabled = !theme.night_enabled;
+        save_theme();
+        dirty = true;
+        break;
     case REC: if (rec_pid > 0) kill(rec_pid, SIGUSR1); break;  // nshot stops the recorder (and kills it if it hangs)
     default: break;
     }
