@@ -135,7 +135,7 @@ struct Config {
     int panel_gap = 10, panel_radius = 20, panel_pad = 18, panel_header_h = 64, panel_btn_r = 17, panel_btn_gap = 44;
     int tile_h = 58, tile_gap = 10, tile_radius = 16, tile_icon_r = 16, tile_more_w = 26, card_radius = 16;
     int slider_row_h = 44, slider_knob = 8, media_h = 76, panel_art = 52, notif_card_h = 62, notif_icon_r = 13, footer_h = 54;
-    int panel_notifs = 3, panel_anim_ms = 180, panel_leave_ms = 350, corner_px = 2;
+    int panel_anim_ms = 180, panel_leave_ms = 350, corner_px = 2;
     double panel_time_pt = 22, panel_card_alpha = 0.6, panel_bg_alpha = 0.97;
     std::string panel_settings_cmd = "nsettings", panel_power_cmd = "npower";
     int st_w = 320, st_rows = 6, st_name_w = 110, st_dur_w = 84, st_chart_h = 64;  // screen time popup
@@ -2630,7 +2630,7 @@ void draw_panel() {
     for (auto& d : bt_devs) if (d.connected) { bt_name = d.name; break; }
     int pi = power == "power-saver" ? 0 : power == "performance" ? 2 : 1;
     struct Tile { std::string icon, title, sub; bool on; NAct act, more; bool has_more; };
-    std::vector<Tile> tiles = {
+    std::vector<Tile> all = {
         {wifi_on ? txt.wifi : txt.i_wifi_off, txt.t_wifi, !wifi_on ? txt.s_off : net_type == "wifi" ? net_name : txt.s_none, wifi_on, NA_WIFI, NA_WIFI_MORE, true},
         {bt_powered ? txt.bt_on : txt.bt_off, txt.t_bt, bt_adapter.empty() ? txt.s_unavail : !bt_powered ? txt.s_off : bt_name.empty() ? txt.s_on : bt_name, bt_powered, NA_BT, NA_BT_MORE, !bt_adapter.empty()},
         {dnd_on ? txt.i_dnd : txt.i_bell_on, txt.t_dnd, dnd_on ? txt.s_on : txt.s_off, dnd_on, NA_DND, NA_DND, false},
@@ -2638,6 +2638,8 @@ void draw_panel() {
         {txt.game, txt.t_game, game ? txt.s_on : txt.s_off, game, NA_GAME, NA_GAME, false},
         {txt.i_power, txt.t_power, power.empty() ? txt.s_unavail : txt.profile_names[pi], pi == 2, NA_POWER, NA_POWER, false},
     };
+    std::vector<Tile> tiles;  // the ones switched on in Settings > Side panel
+    for (size_t i = 0; i < all.size(); i++) if (panel_shows(panel_items[i])) tiles.push_back(all[i]);
     double tw = (w - cfg.tile_gap) / 2, th = cfg.tile_h;
     for (size_t i = 0; i < tiles.size(); i++) {
         Tile& tl = tiles[i];
@@ -2656,10 +2658,11 @@ void draw_panel() {
             nhits.push_back({split, ty, tx + tw, ty + th, tl.more});
         }
     }
-    y += 3 * (th + cfg.tile_gap) + cfg.tile_gap / 2.0;
+    if (!tiles.empty()) y += (tiles.size() + 1) / 2 * (th + cfg.tile_gap) + cfg.tile_gap / 2.0;
 
     // sliders
-    int rows = bl_max > 0 ? 2 : 1;
+    int rows = !panel_shows("sliders") ? 0 : bl_max > 0 ? 2 : 1;
+    if (rows) {
     card(p, y, w, rows * cfg.slider_row_h + 8, cfg.card_radius, pal.background, cfg.panel_card_alpha);
     for (int i = 0; i < rows; i++) {
         bool is_vol = i == 0;
@@ -2678,9 +2681,10 @@ void draw_panel() {
         nhits.push_back({x0 - cfg.slider_knob, cy - cfg.slider_row_h / 2.0, x1 + cfg.slider_knob, cy + cfg.slider_row_h / 2.0, is_vol ? NA_VOL : NA_BRI});
     }
     y += rows * cfg.slider_row_h + 8 + cfg.tile_gap + 2;
+    }
 
     // now playing
-    if (!mus.status.empty()) {
+    if (!mus.status.empty() && panel_shows("media")) {
         card(p, y, w, cfg.media_h, cfg.card_radius, pal.background, cfg.panel_card_alpha);
         double ax = p + 12, ay = y + (cfg.media_h - cfg.panel_art) / 2.0;
         cairo_save(cr);
@@ -2713,7 +2717,9 @@ void draw_panel() {
     }
 
     // notifications, as many as fit above the footer
-    double footer_y = NH - p - cfg.footer_h;
+    bool stats = panel_shows("stats");
+    double footer_y = stats ? NH - p - cfg.footer_h : NH - p;
+    if (panel_shows("notifications")) {
     text("<b>" + txt.p_notifs + "</b>", cfg.popup_pt, true, p + 4, y, pal.text);
     if (!notif_hist.empty()) {
         int cw = text(txt.p_clear, cfg.small_pt, false, p + w - 4, y, pal.accent, 2);
@@ -2723,7 +2729,7 @@ void draw_panel() {
     if (notif_hist.empty()) text(txt.p_no_notifs, cfg.small_pt, false, p + 4, y + 14, pal.muted);
     int shown = 0;
     for (auto& n : notif_hist) {
-        if (shown == cfg.panel_notifs || y + cfg.notif_card_h > footer_y - cfg.tile_gap) break;
+        if (shown == theme.panel_notifs || y + cfg.notif_card_h > footer_y - cfg.tile_gap) break;
         card(p, y, w, cfg.notif_card_h, cfg.card_radius - 2, pal.background, cfg.panel_card_alpha);
         double cy = y + cfg.notif_card_h / 2.0;
         circle(p + 24, cy, cfg.notif_icon_r, pal.border, 1);
@@ -2735,8 +2741,10 @@ void draw_panel() {
         y += cfg.notif_card_h + 8;
         shown++;
     }
+    }
 
     // footer: battery, CPU, RAM, screen time
+    if (stats) {
     card(p, footer_y, w, cfg.footer_h, cfg.card_radius, pal.background, cfg.panel_card_alpha);
     std::string fv[4] = {bat >= 0 ? std::to_string(bat) + "%" : "–", std::to_string(std::max(cpu_pct, 0)) + "%",
                          std::to_string(std::max(mem_pct, 0)) + "%", st_total_text.empty() ? "0m" : st_total_text};
@@ -2747,6 +2755,7 @@ void draw_panel() {
         double cx = p + w / 8 + i * w / 4;
         text(fi[i] + " <b>" + esc(fv[i]) + "</b>", cfg.popup_pt, true, cx, footer_y + cfg.footer_h / 2.0 - 6, pal.text, 1);
         text(fl[i], cfg.small_pt * 0.9, false, cx, footer_y + cfg.footer_h / 2.0 + 11, pal.muted, 1);
+    }
     }
 
     g_object_unref(L);

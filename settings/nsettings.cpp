@@ -46,20 +46,23 @@ using json = nlohmann::json;
 namespace fs = std::filesystem;
 
 // ── config: every text, text size and pixel size lives here (colours: common/theme.hpp) ──
-enum Page { APPEARANCE, FONTS, DISPLAY, BAR, WALLPAPER, NOTIFICATIONS, LOCK, GAME, ABOUT, PAGE_COUNT };
+enum Page { APPEARANCE, FONTS, DISPLAY, BAR, PANEL, WALLPAPER, NOTIFICATIONS, LOCK, GAME, ABOUT, PAGE_COUNT };
 constexpr int PROGRAM_COUNT = sizeof(theme_programs) / sizeof(*theme_programs);
 constexpr int MODULE_COUNT = sizeof(bar_modules) / sizeof(*bar_modules);
 
 struct Strings {
     std::string title = "Settings";
-    std::string pages[PAGE_COUNT] = {"Appearance", "Fonts", "Display", "Bar", "Wallpaper", "Notifications", "Lock & idle", "Game & battery", "About"};
-    std::string icons[PAGE_COUNT] = {"󰏘", "󰛖", "󰍹", "󰕮", "󰸉", "󰂚", "󰌾", "󰊴", "󰋽"};
+    std::string pages[PAGE_COUNT] = {"Appearance", "Fonts", "Display", "Bar", "Side panel", "Wallpaper", "Notifications", "Lock & idle", "Game & battery", "About"};
+    std::string icons[PAGE_COUNT] = {"󰏘", "󰛖", "󰍹", "󰕮", "󰍜", "󰸉", "󰂚", "󰌾", "󰊴", "󰋽"};
     // appearance
     std::string theme_card = "Theme", mode = "Mode", mode_desc = "Also switches GTK apps";
     std::string modes[2] = {"Dark", "Light"};
     std::string accent = "Accent colour", accent_desc = "Highlights and active items";
     std::string panel_card = "Side panel", panel_corner = "Open from the top-right corner", panel_corner_desc = "Or Mod+Shift+C";
     std::string panel_width = "Width", panel_open = "Open now", panel_show = "Show", width_fmt = "%d %%";
+    std::string panel_notifs = "Notifications shown", tiles_card = "Tiles", sections_card = "Sections";
+    std::string panel_names[10] = {"Wi-Fi", "Bluetooth", "Do Not Disturb", "Stay awake", "Game mode", "Power profile",
+                                   "Volume & brightness", "Now playing", "Notifications", "Battery, CPU, RAM, time"};
     std::string fx_card = "Transitions", fx_speed = "Length", fx_speed_desc = "Each change picks one of the switched-on ones";
     std::string fx_all = "All", fx_none = "None", fx_pick = "Use", ms_fmt = "%.1f s";
     std::string fx_names[WALL_FX_COUNT] = {"Fade", "Slide left", "Slide right", "Slide up", "Slide down", "Circle", "Zoom in", "Blinds",
@@ -138,6 +141,7 @@ struct Config {
     std::vector<double> display_scales = {0.75, 1.0, 1.25, 1.5, 1.75, 2.0};
     std::vector<int> lock_minutes = {0, 1, 2, 3, 5, 10, 15, 30, 60};   // 0 = never
     int panel_w_min = 20, panel_w_max = 35;  // side panel width slider, % of the screen
+    int panel_notifs_max = 6;
     int fx_ms_min = 300, fx_ms_max = 1500, fx_ms_step = 100;            // transition length slider
     int suspend_max = 10;                                               // battery suspend slider: 0 (never) .. this %
     std::vector<std::string> builtin_prefixes = {"eDP", "LVDS", "DSI"};
@@ -694,8 +698,20 @@ void page_display() {
     segmented(r, y, ps, pos_ok ? external_position() : -1, [](int i) { place_external(i); apply_display(); }, std::vector<bool>(4, !pos_ok));
 }
 
-void page_bar() {
-    double t = card(txt.panel_card, 3);
+// Two switches per row: items [first, first + n) of panel_items
+void switch_grid(double t, int first, int n) {
+    double mid = (cx0 + cx1) / 2;
+    for (int i = 0; i < n; i++) {
+        double ry = t + (i / 2) * cfg.row_h, left = i % 2 ? mid : cx0;
+        set_font(L, cfg.label_pt);
+        text(left + cfg.row_pad, ry, cfg.row_h, txt.panel_names[first + i], pal.text);
+        std::string key = panel_items[first + i];
+        toggle((i % 2 ? cx1 : mid) - cfg.row_pad, ry, panel_shows(key), [key](bool on) { theme.panel_show[key] = on; commit(); });
+    }
+}
+
+void page_panel() {
+    double t = card(txt.panel_card, 4);
     double r = label(t, txt.panel_corner, txt.panel_corner_desc);
     toggle(r, t, theme.panel_corner, [](bool on) { theme.panel_corner = on; commit(); });
     double y = t + cfg.row_h;
@@ -704,10 +720,18 @@ void page_bar() {
     snprintf(b, sizeof b, txt.width_fmt.c_str(), theme.panel_width);
     slider(r, y, theme.panel_width, cfg.panel_w_min, cfg.panel_w_max, 1, b, [](double v) { theme.panel_width = int(v); dirty = true; });
     y += cfg.row_h;
+    r = label(y, txt.panel_notifs);
+    slider(r, y, theme.panel_notifs, 1, cfg.panel_notifs_max, 1, std::to_string(theme.panel_notifs), [](double v) { theme.panel_notifs = int(v); dirty = true; });
+    y += cfg.row_h;
     r = label(y, txt.panel_open);
     button(r, y, txt.panel_show, [] { niri_spawn({"pkill", "--signal", "SIGRTMIN+3", "-x", "nbar"}); running = false; }, true);
-    t = card(txt.bar_card, 1);
-    r = label(t, txt.bar_style);
+    switch_grid(card(txt.tiles_card, 3), 0, 6);
+    switch_grid(card(txt.sections_card, 2), 6, 4);
+}
+
+void page_bar() {
+    double t = card(txt.bar_card, 1);
+    double r = label(t, txt.bar_style);
     int s = 0;
     for (int i = 0; i < 3; i++) if (theme.bar_style == txt.style_keys[i]) s = i;
     segmented(r, t, {txt.styles[0], txt.styles[1], txt.styles[2]}, s, [](int i) { theme.bar_style = txt.style_keys[i]; commit(); });
@@ -859,7 +883,7 @@ void page_about() {
     }
 }
 
-void (*pages[PAGE_COUNT])() = {page_appearance, page_fonts, page_display, page_bar, page_wallpaper, page_notifications, page_lock, page_game, page_about};
+void (*pages[PAGE_COUNT])() = {page_appearance, page_fonts, page_display, page_bar, page_panel, page_wallpaper, page_notifications, page_lock, page_game, page_about};
 
 // ── wayland ──────────────────────────────────────────────────────────────────
 wl_display* dpy;

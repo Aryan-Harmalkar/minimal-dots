@@ -59,6 +59,8 @@ struct Theme {
     int bat_suspend = 3;                   // suspend at this % while discharging, 0 = never
     bool panel_corner = true;              // side panel opens from the top-right hot corner (nbar)
     int panel_width = 25;                  // side panel width, % of the screen
+    int panel_notifs = 3;                  // notifications shown in the side panel
+    std::map<std::string, bool> panel_show;  // side panel tiles and sections; missing = shown
     std::map<std::string, OutputPref> outputs;  // by connector name
 };
 inline Theme theme;
@@ -74,6 +76,9 @@ inline bool wall_fx_on(const std::string& k) {
 
 inline const char* bar_modules[] = {"workspaces", "music", "clock", "speed", "data", "sysmon", "volume", "brightness",
                                     "network", "bluetooth", "notifications", "screentime", "game", "power", "battery"};
+inline const char* panel_items[] = {"wifi", "bluetooth", "dnd", "awake", "game", "power", "sliders", "media", "notifications", "stats"};
+inline bool panel_shows(const std::string& m) { auto it = theme.panel_show.find(m); return it == theme.panel_show.end() || it->second; }
+
 inline bool bar_shows(const std::string& m) { auto it = theme.bar_show.find(m); return it == theme.bar_show.end() || it->second; }
 
 inline void apply_mode(const std::string& m) {  // swaps every colour except the accent
@@ -153,6 +158,8 @@ inline void load_theme() {
         else if (k == "battery.warnings") theme.bat_warnings = yes(v);
         else if (k == "panel.hot_corner") theme.panel_corner = yes(v);
         else if (k == "panel.width_percent") theme.panel_width = std::clamp(atoi(v.c_str()), 15, 50);
+        else if (k == "panel.notifications") theme.panel_notifs = std::clamp(atoi(v.c_str()), 1, 6);
+        else if (k.rfind("panel.show.", 0) == 0) theme.panel_show[k.substr(11)] = yes(v);
         else if (k == "battery.suspend_percent") theme.bat_suspend = std::clamp(atoi(v.c_str()), 0, 50);
         else if (k == "bar.style") theme.bar_style = v;
         else if (k.rfind("bar.show.", 0) == 0) theme.bar_show[k.substr(9)] = yes(v);
@@ -214,7 +221,10 @@ inline bool save_theme() {
       << "battery.warnings = " << (theme.bat_warnings ? "true" : "false") << "\n"
       << "battery.suspend_percent = " << theme.bat_suspend << "   # 0 = never\n\n"
       << "panel.hot_corner = " << (theme.panel_corner ? "true" : "false") << "   # top-right corner opens the side panel\n"
-      << "panel.width_percent = " << theme.panel_width << "\n\n";
+      << "panel.width_percent = " << theme.panel_width << "\n"
+      << "panel.notifications = " << theme.panel_notifs << "\n";
+    for (auto m : panel_items) o << "panel.show." << m << " = " << (panel_shows(m) ? "true" : "false") << "\n";
+    o << "\n";
     for (auto& [name, op] : theme.outputs) {
         if (!op.mode.empty()) o << "output." << name << ".mode = " << op.mode << "\n";
         if (op.scale > 0) o << "output." << name << ".scale = " << op.scale << "\n";

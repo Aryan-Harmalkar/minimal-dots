@@ -172,7 +172,8 @@ Album art is cached in `~/.cache/nbar/art`. New secured networks ask for the pas
 - Side panel: move the pointer into the top-right corner (or Mod+Shift+C). Clock, quick tiles (Wi-Fi and Bluetooth
   with › for their lists, Do Not Disturb, Stay awake = idle inhibitor, game mode, power profile), volume and brightness
   sliders, now playing, recent notifications, battery / CPU / RAM / screen time. Closes when the pointer leaves, on
-  Esc or the key again. Corner and width (`panel.*`) in Settings > Bar; the bar items it covers can be hidden there.
+  Esc or the key again. Settings > Side panel: hot corner, width, notifications shown,
+  and a switch for every tile and section (`panel.*` in theme.conf).
 - Game mode (Mod+Shift+G or the 󰊴 item): what it does is set in Settings > Game & battery (power profile, Do Not
   Disturb, hide the bar, pause nidle's idle lock / screen-off); off undoes exactly what it changed, also after a bar crash.
 - System monitor: CPU % and RAM % (warn colour from 85 %); click for CPU / RAM meters, CPU and GPU temperature

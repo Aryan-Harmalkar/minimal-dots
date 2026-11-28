@@ -27,6 +27,8 @@ int main() {
     theme.game_profile = "balanced";
     theme.game_hide_bar = false;
     theme.bat_suspend = 0;
+    theme.panel_show["media"] = false;
+    theme.panel_notifs = 5;
     apply_mode("light");
     assert(pal.surface == light_palette.surface && pal.accent == 0xbb9af7);  // accent survives the mode switch
     assert(save_theme());
@@ -35,6 +37,7 @@ int main() {
     assert(theme.outputs["HDMI-A-1"].mode == "2560x1440@59.951" && theme.outputs["HDMI-A-1"].position == "1920,0");
     assert(!bar_shows("data") && bar_shows("clock") && theme.idle_lock_min == 10 && theme.idle_screen_off_min == 3 && theme.accent_auto);
     assert(wall_fx_on("doors") && !wall_fx_on("clock") && theme.wall_fx_ms == 450 && theme.game_profile == "balanced" && !theme.game_hide_bar && theme.bat_suspend == 0);
+    assert(!panel_shows("media") && panel_shows("wifi") && theme.panel_notifs == 5);
     theme.wall_fx.clear();
     theme.wall_fx_none = true;
     assert(save_theme());
