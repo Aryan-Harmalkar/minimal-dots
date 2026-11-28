@@ -54,6 +54,11 @@ struct Config {
     int gap = 12, pad = 16;
     int header_h = 36, footer_h = 28;
     int radius = 14, thumb_radius = 8;
+    // accent from the wallpaper (theme accent.auto): hue histogram of a sample grid, weighted by saturation x value
+    int hue_bins = 24, accent_samples = 160;  // samples along the longer side
+    double min_sat = 0.3, min_val = 0.3;      // greys and near-blacks don't vote
+    double sat_lo = 0.45, sat_hi = 0.75;      // the accent's saturation is kept in this range
+    double val_dark = 0.95, val_light = 0.62; // its brightness, so it reads on dark / light surfaces
     int sel_w = 2, line_w = 1, mark = 8;  // selection border, panel border, current-wallpaper dot
 } cfg;
 
@@ -244,6 +249,47 @@ template <class Draw, class Extra> void run_loop(int extra_fd, Draw draw, Extra 
 Buf wall;
 std::string wall_path;
 
+void rgb_hsv(double r, double g, double b, double& h, double& s, double& v) {  // r g b in 0..1, h in 0..360
+    double mx = std::max({r, g, b}), mn = std::min({r, g, b}), d = mx - mn;
+    v = mx;
+    s = mx > 0 ? d / mx : 0;
+    h = d == 0 ? 0 : mx == r ? 60 * std::fmod((g - b) / d + 6, 6) : mx == g ? 60 * ((b - r) / d + 2) : 60 * ((r - g) / d + 4);
+}
+
+uint32_t hsv_rgb(double h, double s, double v) {
+    double c = v * s, x = c * (1 - std::fabs(std::fmod(h / 60, 2) - 1)), m = v - c, r = 0, g = 0, b = 0;
+    int k = int(h / 60) % 6;
+    if (k == 0) r = c, g = x; else if (k == 1) r = x, g = c; else if (k == 2) g = c, b = x;
+    else if (k == 3) g = x, b = c; else if (k == 4) r = x, b = c; else r = c, b = x;
+    auto byte = [m](double t) { return uint32_t(std::lround((t + m) * 255)); };
+    return byte(r) << 16 | byte(g) << 8 | byte(b);
+}
+
+// The image's most present vivid colour, adjusted to read as an accent in `light` or dark mode; 0 = nothing vivid.
+uint32_t vivid_accent(cairo_surface_t* img, bool light) {
+    cairo_surface_flush(img);
+    int w = cairo_image_surface_get_width(img), h = cairo_image_surface_get_height(img), stride = cairo_image_surface_get_stride(img);
+    const unsigned char* d = cairo_image_surface_get_data(img);
+    std::vector<double> wt(cfg.hue_bins), rs(cfg.hue_bins), gs(cfg.hue_bins), bs(cfg.hue_bins);
+    int step = std::max(1, std::max(w, h) / cfg.accent_samples);
+    for (int y = 0; y < h; y += step)
+        for (int x = 0; x < w; x += step) {
+            uint32_t px;
+            memcpy(&px, d + size_t(y) * stride + size_t(x) * 4, 4);
+            double r = (px >> 16 & 255) / 255.0, g = (px >> 8 & 255) / 255.0, b = (px & 255) / 255.0, hu, s, v;
+            rgb_hsv(r, g, b, hu, s, v);
+            if (s < cfg.min_sat || v < cfg.min_val) continue;
+            int bin = int(hu / 360 * cfg.hue_bins) % cfg.hue_bins;
+            double k = s * v;
+            wt[bin] += k; rs[bin] += r * k; gs[bin] += g * k; bs[bin] += b * k;
+        }
+    int best = int(std::max_element(wt.begin(), wt.end()) - wt.begin());
+    if (wt[best] <= 0) return 0;
+    double hu, s, v;
+    rgb_hsv(rs[best] / wt[best], gs[best] / wt[best], bs[best] / wt[best], hu, s, v);
+    return hsv_rgb(hu, std::clamp(s, cfg.sat_lo, cfg.sat_hi), light ? cfg.val_light : cfg.val_dark);
+}
+
 void draw_wallpaper() {
     dirty = false;
     // decode only as big as the screen needs, then drop the decoded image right away
@@ -252,6 +298,11 @@ void draw_wallpaper() {
     if (!buf_alloc(next, W, H)) { if (img) cairo_surface_destroy(img); return; }
     cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)next.data, CAIRO_FORMAT_ARGB32, W, H, W * 4);
     if (img) img = to_cover(img, W, H);
+    load_theme();  // the switch may have changed since we started
+    if (img && theme.accent_auto) {
+        uint32_t a = vivid_accent(img, theme.mode == "light");
+        if (a && a != pal.accent) { pal.accent = a; save_theme(); }  // every program follows theme.conf live
+    }
     cairo_t* cr = cairo_create(cs);
     if (img) cairo_set_source_surface(cr, img, 0, 0);
     else rgb(cr, pal.surface);  // unreadable file: plain background
@@ -584,6 +635,24 @@ void selftest() {
     grid_y0 = 100;
     assert(hit(cfg.pad + 1, grid_y0 + 1) == 0 && hit(cfg.pad + cfg.thumb_w + cfg.gap + 1, grid_y0 + 1) == 1);
     assert(hit(0, 0) == -1);
+    cairo_surface_t* t = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 100, 100);  // 70 % grey, 30 % orange
+    cairo_t* c = cairo_create(t);
+    cairo_set_source_rgb(c, 0.5, 0.5, 0.5);
+    cairo_paint(c);
+    cairo_set_source_rgb(c, 0.9, 0.45, 0.1);
+    cairo_rectangle(c, 0, 0, 30, 100);
+    cairo_fill(c);
+    cairo_destroy(c);
+    double hu, s, v;
+    uint32_t a = vivid_accent(t, false);
+    rgb_hsv((a >> 16) / 255.0, (a >> 8 & 255) / 255.0, (a & 255) / 255.0, hu, s, v);
+    assert(hu > 20 && hu < 35 && std::abs(v - cfg.val_dark) < 0.01 && s <= cfg.sat_hi + 0.01);  // orange, brightened for dark mode
+    cairo_set_source_rgb(c = cairo_create(t), 0.5, 0.5, 0.5);
+    cairo_paint(c);
+    cairo_destroy(c);
+    assert(vivid_accent(t, false) == 0);  // all grey: keep the accent
+    cairo_surface_destroy(t);
+    assert(hsv_rgb(0, 1, 1) == 0xff0000 && hsv_rgb(240, 1, 1) == 0x0000ff);
     puts("selftest ok");
 }
 

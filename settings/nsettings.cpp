@@ -57,7 +57,8 @@ struct Strings {
     // appearance
     std::string theme_card = "Theme", mode = "Mode", mode_desc = "Also switches GTK apps";
     std::string modes[2] = {"Dark", "Light"};
-    std::string accent = "Accent colour", accent_desc = "Focus ring, highlights, active items";
+    std::string accent = "Accent colour", accent_desc = "Highlights and active items";
+    std::string accent_auto = "Accent from wallpaper", accent_auto_desc = "Picks it from every new wallpaper";
     std::string size_card = "Size", everything = "Interface size", everything_desc = "Scales every niri-dots program";
     std::string programs[PROGRAM_COUNT] = {"Bar & popups", "Notifications", "Launcher", "Clipboard", "Wallpaper picker",
                                            "Lock screen", "Power menu", "Screenshot hints", "Settings"};
@@ -491,7 +492,7 @@ double label(double y, const std::string& l, const std::string& desc = "", bool 
 std::string pct(double v) { return std::to_string(int(std::round(v * 100))) + "%"; }
 
 void page_appearance() {
-    double t = card(txt.theme_card, 2);
+    double t = card(txt.theme_card, 3);
     double r = label(t, txt.mode, txt.mode_desc);
     segmented(r, t, {txt.modes[0], txt.modes[1]}, theme.mode == "light", [](int i) {
         apply_mode(i ? "light" : "dark");
@@ -512,14 +513,22 @@ void page_appearance() {
             cairo_stroke(cr);
         }
         uint32_t c = cfg.accents[i];
-        add_hit({sx - rad, sc - rad, sx + rad, sc + rad, 0, [c](double, double) { pal.accent = c; commit(); }, nullptr, nullptr, nullptr}, false);
+        add_hit({sx - rad, sc - rad, sx + rad, sc + rad, 0, [c](double, double) { pal.accent = c; theme.accent_auto = false; commit(); }, nullptr, nullptr, nullptr}, false);
     }
     double x0 = r - n * (cfg.swatch + cfg.swatch_gap) + cfg.swatch_gap;
     add_hit({x0, sc - rad, r, sc + rad, 0, nullptr, nullptr, [](int dir) {  // keyboard: walk the swatches
                  int k = cfg.accents.size(), i = int(std::find(cfg.accents.begin(), cfg.accents.end(), pal.accent) - cfg.accents.begin());
                  pal.accent = cfg.accents[((i < k ? i + dir : 0) % k + k) % k];
+                 theme.accent_auto = false;
                  commit();
              }, nullptr});
+    y += cfg.row_h;
+    r = label(y, txt.accent_auto, txt.accent_auto_desc);
+    toggle(r, y, theme.accent_auto, [](bool on) {
+        theme.accent_auto = on;
+        commit();
+        if (on) niri_spawn({"pkill", "-USR1", "-x", "nwall"});  // redraw picks the accent now
+    });
 
     t = card(txt.size_card, PROGRAM_COUNT + 2);
     r = label(t, txt.everything, txt.everything_desc);

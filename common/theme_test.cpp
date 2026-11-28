@@ -21,13 +21,14 @@ int main() {
     theme.bar_show["data"] = false;
     theme.idle_lock_min = 10;
     theme.idle_screen_off_min = 3;
+    theme.accent_auto = true;
     apply_mode("light");
     assert(pal.surface == light_palette.surface && pal.accent == 0xbb9af7);  // accent survives the mode switch
     assert(save_theme());
     load_theme();
     assert(theme.mode == "light" && pal.surface == light_palette.surface && pal.accent == 0xbb9af7);
     assert(theme.outputs["HDMI-A-1"].mode == "2560x1440@59.951" && theme.outputs["HDMI-A-1"].position == "1920,0");
-    assert(!bar_shows("data") && bar_shows("clock") && theme.idle_lock_min == 10 && theme.idle_screen_off_min == 3);
+    assert(!bar_shows("data") && bar_shows("clock") && theme.idle_lock_min == 10 && theme.idle_screen_off_min == 3 && theme.accent_auto);
     assert(write_niri_theme());
     std::ifstream n(niri_theme_path()); std::string all((std::istreambuf_iterator<char>(n)), {});
     assert(all.find(hex_colour(pal.background)) != std::string::npos && all.find("output \"HDMI-A-1\"") != std::string::npos && all.find("position x=1920 y=0") != std::string::npos);

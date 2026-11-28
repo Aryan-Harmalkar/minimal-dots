@@ -48,6 +48,7 @@ struct Theme {
     int idle_lock_min = 5;                 // lock after this many idle minutes, 0 = never
     int idle_screen_off_min = 10;          // turn the displays off after this many idle minutes, 0 = never
     bool lock_on_sleep = true;
+    bool accent_auto = false;              // nwall sets the accent from each wallpaper
     std::map<std::string, OutputPref> outputs;  // by connector name
 };
 inline Theme theme;
@@ -114,6 +115,7 @@ inline void load_theme() {
         else if (k == "mode") theme.mode = v == "light" ? "light" : "dark";
         else if (k == "font.scale") theme.font_scale = std::clamp(atof(v.c_str()), scale_min, scale_max);
         else if (k == "font.weight") theme.font_weight = v;
+        else if (k == "accent.auto") theme.accent_auto = yes(v);
         else if (k == "bar.style") theme.bar_style = v;
         else if (k.rfind("bar.show.", 0) == 0) theme.bar_show[k.substr(9)] = yes(v);
         else if (k == "idle.lock_minutes") theme.idle_lock_min = std::max(0, atoi(v.c_str()));
@@ -149,7 +151,8 @@ inline bool save_theme() {
       << "mode = " << theme.mode << "   # dark | light\n"
       << "font = " << theme.font << "\n"
       << "font.scale = " << theme.font_scale << "   # text size\n"
-      << "font.weight = " << theme.font_weight << "   # light | regular | medium | bold\n\n"
+      << "font.weight = " << theme.font_weight << "   # light | regular | medium | bold\n"
+      << "accent.auto = " << (theme.accent_auto ? "true" : "false") << "   # accent follows the wallpaper (nwall)\n\n"
       << "scale = " << theme.scale << "   # every program\n";
     for (auto p : theme_programs) {
         auto it = theme.scales.find(p);

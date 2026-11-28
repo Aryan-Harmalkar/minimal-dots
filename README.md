@@ -136,6 +136,10 @@ Build: `cd wallpaper && make && make test && make install`.
   Enter or click sets it, Esc / Mod+T closes. Thumbnails cached in `~/.cache/nwall/thumbs`.
 - `nwall set FILE` switches from scripts.
 
+Accent from wallpaper (Settings > Appearance, `accent.auto`): on every wallpaper change nwall picks the image's most
+present vivid colour (hue histogram weighted by saturation x brightness), brightens it for dark mode or darkens it for
+light mode, and writes it as the accent; all programs follow live. Picking a swatch by hand turns it off.
+
 ## nnotify
 
 Build: `cd notify && make && make test && make install`. Install also writes
