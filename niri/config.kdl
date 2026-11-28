@@ -35,10 +35,6 @@ layout {
     shadow { off; }
 }
 
-window-rule {
-    geometry-corner-radius 10
-    clip-to-geometry true
-}
 
 animations {
     slowdown 1.0
