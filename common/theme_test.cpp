@@ -30,7 +30,7 @@ int main() {
     assert(!bar_shows("data") && bar_shows("clock") && theme.idle_lock_min == 10 && theme.idle_screen_off_min == 3);
     assert(write_niri_theme());
     std::ifstream n(niri_theme_path()); std::string all((std::istreambuf_iterator<char>(n)), {});
-    assert(all.find("#bb9af7") != std::string::npos && all.find("output \"HDMI-A-1\"") != std::string::npos && all.find("position x=1920 y=0") != std::string::npos);
+    assert(all.find(hex_colour(pal.background)) != std::string::npos && all.find("output \"HDMI-A-1\"") != std::string::npos && all.find("position x=1920 y=0") != std::string::npos);
     std::filesystem::remove_all(d);
     puts("theme selftest ok");
 }

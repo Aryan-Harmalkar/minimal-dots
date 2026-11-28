@@ -17,7 +17,7 @@ input {
 // and reach niri through the generated include at the bottom of this file.
 
 layout {
-    gaps 10
+    gaps 0
     center-focused-column "never"
     // transparent: the wallpaper (nwall, in the backdrop) shows through every workspace
     background-color "transparent"
@@ -29,11 +29,7 @@ layout {
     }
     default-column-width { proportion 0.5; }
 
-    focus-ring {
-        width 2
-        active-color "#7aa2f7"
-        inactive-color "#5a5a60"
-    }
+    focus-ring { off; }
     border { off; }
     // Shadows cost GPU on every frame; keep off.
     shadow { off; }
