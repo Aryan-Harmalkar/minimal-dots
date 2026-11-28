@@ -1,0 +1,27 @@
+# Every program at once: make, make test, make install [PREFIX=... DESTDIR=...], make clean.
+# make config links niri/config.kdl into the niri config dir.
+PROGRAMS := bar launcher notify wallpaper lock idle clipboard screenshot power settings
+# nidle has no self-test
+TESTED   := common $(filter-out idle,$(PROGRAMS))
+NIRI_DIR ?= $(or $(XDG_CONFIG_HOME),$(HOME)/.config)/niri
+
+all:
+	for d in $(PROGRAMS); do $(MAKE) -C $$d || exit 1; done
+
+test:
+	for d in $(TESTED); do $(MAKE) -C $$d test || exit 1; done
+
+install:
+	for d in $(PROGRAMS); do $(MAKE) -C $$d install || exit 1; done
+
+clean:
+	for d in common $(PROGRAMS); do $(MAKE) -C $$d clean || exit 1; done
+
+# A real config.kdl already there is kept as config.kdl.<date>; an old symlink is replaced
+config:
+	mkdir -p "$(NIRI_DIR)"
+	if [ -e "$(NIRI_DIR)/config.kdl" ] && [ ! -L "$(NIRI_DIR)/config.kdl" ]; then \
+		mv "$(NIRI_DIR)/config.kdl" "$(NIRI_DIR)/config.kdl.$$(date +%Y%m%d-%H%M%S)"; fi
+	ln -sfn "$(CURDIR)/niri/config.kdl" "$(NIRI_DIR)/config.kdl"
+
+.PHONY: all test install clean config

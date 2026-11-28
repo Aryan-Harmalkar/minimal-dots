@@ -1,0 +1,173 @@
+# niri-dots
+
+Minimal niri setup. Long-running programs in C++ (raw Wayland + cairo/pango).
+
+| Component | Path | Status |
+|-----------|------|--------|
+| niri config | `niri/config.kdl` | done |
+| bar (`nbar`) | `bar/` | done |
+| launcher (`nlaunch`) | `launcher/` | done |
+| notifications (`nnotify`) | `notify/` | done |
+| wallpaper (`nwall`) | `wallpaper/` | done |
+| lock screen (`nlock`) | `lock/` | done |
+| idle / sleep lock (`nidle`) | `idle/` | done |
+| clipboard history (`nclip`) | `clipboard/` | done |
+| screenshots / OCR / recording (`nshot`) | `screenshot/` | done |
+| power menu (`npower`) | `power/` | done |
+| settings panel + theme (`nsettings`) | `settings/`, `common/theme.hpp` | done |
+
+Licence: MIT (`LICENSE`).
+
+
+## Install
+
+Arch packages (other distros: the same libraries under their names):
+
+    # build
+    sudo pacman -S --needed base-devel wayland wayland-protocols cairo pango librsvg libjpeg-turbo libxkbcommon \
+        libpulse sdbus-cpp nlohmann-json curl pam glib2 tesseract leptonica
+    # runtime
+    sudo pacman -S --needed niri ttf-jetbrains-mono-nerd tesseract-data-eng wf-recorder pipewire-pulse wireplumber \
+        playerctl brightnessctl networkmanager bluez power-profiles-daemon kitty
+    # optional: the "Wi-Fi settings" / "Bluetooth settings" buttons in the bar popups
+    sudo pacman -S --needed nm-connection-editor blueman
+
+Then, from the repo root:
+
+    make            # build everything
+    make test       # self-tests
+    make install    # binaries to ~/.local/bin (change with PREFIX=... / DESTDIR=...)
+    make config     # link niri/config.kdl into ~/.config/niri (an existing file is kept as config.kdl.<date>)
+
+`$(PREFIX)/bin` must be on niri's `$PATH`, because niri starts the programs by name; log out and in to start them.
+Each program also builds on its own: `make -C <dir>`, `make -C <dir> test`, `make -C <dir> install`.
+Data lives in the XDG dirs (`$XDG_STATE_HOME`, `$XDG_CACHE_HOME`, `$XDG_DATA_HOME`); screenshots and recordings go
+to your Pictures/Videos folders from `user-dirs.dirs`. Machine-specific bits: displays in theme.conf (Settings >
+Display), everything else in each program's `cfg` defaults.
+
+## Theme and nsettings
+
+Build: `cd settings && make && make test && make install`. Needs gio, sdbus-c++, nlohmann-json too.
+
+- One theme for everything: `$XDG_CONFIG_HOME/niri-dots/theme.conf` — mode (dark/light), font family / size /
+  weight, global and per-program size, bar style and items, lock timing, displays, colours. Missing file =
+  built-in defaults; hand edits are fine.
+- `Mod+Comma` opens the settings window: Appearance, Fonts, Display, Bar, Wallpaper, Notifications, Lock & idle,
+  About. Mouse or keyboard (↑↓ in the sidebar, → into a page, ↑↓ between controls, ←→ change, Esc back).
+  Every change is saved at once. Light/dark also switches GTK apps (color-scheme and the -dark GTK theme).
+- Display: resolution, scale, adaptive sync per output; with an external display: extend (left/right/above/
+  below), external only, laptop only. Mirroring is shown but disabled: niri can't duplicate outputs.
+- nbar, nnotify and nidle reload the file live; the other programs read it when they open. nbar writes niri's
+  colours and displays to `~/.config/niri/niri-dots-theme.kdl` (included by `config.kdl`) and reloads niri;
+  `nsettings apply` does the same by hand.
+
+## nlaunch
+
+Build: `cd launcher && make && make test && make install`. Needs librsvg, xkbcommon too.
+
+- `Mod+Space` opens (again closes). Runs only while open, so nothing stays in memory.
+- Type to search apps (name fuzzy, generic name/keywords/command substring); often-launched apps rank higher
+  (`~/.local/state/nlaunch/history`). Icons from `cfg.icon_theme`.
+- `2+3*4` shows the result, Enter copies it. `>cmd` runs a shell command. Esc closes.
+- Up/Down, Tab, Ctrl+J/K move; Ctrl+U clears; Ctrl+Backspace deletes a word; mouse hover/click/scroll work too.
+
+## npower
+
+Build: `cd power && make && make test && make install`.
+
+- `Ctrl+Alt+Delete`: dimmed overlay with Lock, Suspend, Log out, Restart, Shut down. Arrows/Tab/h, Enter or click;
+  hotkeys L S E R P. Log out, restart and shut down need a second press within `cfg.confirm_s`. Esc, a background
+  click or `Ctrl+Alt+Delete` again closes. Runs only while open.
+
+## nshot
+
+Build: `cd screenshot && make && make test && make install`. Needs tesseract (+ eng data), wf-recorder.
+
+- `Print` / `Mod+Shift+S`: screen freezes (wlr-screencopy); drag a region, click or Enter = full screen,
+  `W` = click a window (niri captures it, hidden parts too), Esc / right click cancels.
+- `Ctrl+Print` full screen at once, `Alt+Print` focused window.
+- Saved to `~/Pictures/Screenshots/%Y-%m-%d_%H-%M-%S.png`, put on the clipboard via nclip (`add i PATH`),
+  notification with thumbnail.
+- `Mod+Shift+X` OCR: drag over text, tesseract (`cfg.ocr_lang`) reads it at 2×, text goes to the clipboard.
+- `Mod+Shift+R` record: drag a region (or full screen); wf-recorder with VAAPI H.264 on the AMD iGPU + desktop
+  audio to `~/Videos/Recordings/*.mp4`. The bar shows `● mm:ss`; click it or press `Mod+Shift+R` again to stop.
+  Selections under 128 px per side grow to 128 (the GPU encoder fails or hangs below that); a recorder that does
+  not finish within 5 s of a stop is killed. wf-recorder output: `$XDG_RUNTIME_DIR/nshot-rec.log`.
+
+## nclip
+
+Build: `cd clipboard && make && make test && make install`. Started by niri.
+
+- Records every copy (text, PNG images) via ext-data-control into `~/.local/state/nclip` (dir 0700, files 0600),
+  newest first, max 50, duplicates move up. Copies marked `x-kde-passwordManagerHint` (password managers) are skipped.
+- Socket command `add t|i PATH` records a file and puts it on the clipboard (used by nshot).
+- `Mod+V` picker: type to search, Enter (or click) puts the entry back on the clipboard, Delete (or middle click)
+  forgets it, Esc / Mod+V closes. `nclip clear` wipes the history.
+
+## nlock
+
+Build: `cd lock && make && make test && make install`. Needs pam.
+
+- `Mod+Alt+L` locks (ext-session-lock-v1). Blurred current wallpaper, clock, date, password field; shows wrong
+  password and Caps Lock. Enter checks via PAM (service `swaylock`), Esc clears.
+- While music plays (or is paused) a card shows art, title, artist, progress and prev/play/next buttons; media keys
+  work while locked. Art comes from the bar's cache; the locker never goes online.
+- Battery top right. After a wrong password: attempts left before faillock locks the account; during a lockout a
+  countdown and no PAM call. Bottom right: suspend, restart, shut down (restart/shut down need a second click).
+
+## nidle
+
+Build: `cd idle && make && make install`. Started by niri.
+
+- Runs nlock after `idle.lock_minutes` idle and turns the displays off after `idle.screen_off_minutes`
+  (theme.conf / Settings > Lock & idle; any input wakes them). Apps that inhibit idle (video) block both.
+- Holds a logind delay inhibitor: before suspend / lid close it starts nlock and lets the sleep continue only once
+  the lock is up (or after 3 s). `loginctl lock-session` also locks.
+- If nlock crashes the session stays locked (no bypass). Recover from a TTY:
+  `WAYLAND_DISPLAY=wayland-1 XDG_RUNTIME_DIR=/run/user/$(id -u) nlock` (or swaylock), then switch back.
+
+## nwall
+
+Build: `cd wallpaper && make && make test && make install`.
+
+- `nwall` (started by niri) draws `~/.local/state/nwall/current` on the background layer, then idles; also shown
+  behind the overview. First run picks a random image.
+- `Mod+T` opens the picker (thumbnail grid of `cfg.dirs`: ~/Pictures/Wallpapers, ~/Wallpapers). Arrows/hjkl,
+  Enter or click sets it, Esc / Mod+T closes. Thumbnails cached in `~/.cache/nwall/thumbs`.
+- `nwall set FILE` switches from scripts.
+
+## nnotify
+
+Build: `cd notify && make && make test && make install`. Install also writes
+`~/.local/share/dbus-1/services/org.freedesktop.Notifications.service`, so D-Bus starts nnotify on the first
+notification (it wins over mako/plasma's system files).
+
+- Cards stack top-right under the bar, newest on top, max 4; click dismisses. 5 s timeout, critical stays (red border).
+- App icon, image-data / image-path hints (album art, avatars), theme icons via `common/icons.hpp`.
+- Bar bell shows the count; click it for history, Do not disturb switch and Clear all. DND hides all but critical.
+- History is in memory only (lost when nnotify restarts).
+
+## nbar
+
+Build: `cd bar && make && make test && make install` (installs to `~/.local/bin/nbar`).
+Needs: wayland-client, cairo, pangocairo, libpulse, sdbus-c++, nlohmann-json, libcurl, libturbojpeg, JetBrainsMono Nerd Font.
+Album art is cached in `~/.cache/nbar/art`. New secured networks ask for the password through nm-applet.
+
+- `Mod+Q` hide/show, `Mod+B` cycle style (fixed, floating, minimal; remembered in `~/.local/state/nbar/style`).
+- Click: workspace dot focuses it, music opens a player popup (album art, click/drag the progress bar to seek,
+  prev/play/next; right click: next), network opens a Wi-Fi popup (on/off, tap a network to switch or connect,
+  trash icon forgets a saved network, Network settings), volume mutes,
+  power mode cycles. Scroll on volume or brightness: ±5%.
+- Calendar: click the clock. Month grid (weeks start on `cfg.week_start`), today highlighted; ‹ › or the wheel
+  change month, clicking the title jumps back to today.
+- Audio: click volume for a popup: choose output and input device, their volume sliders (drag) and mute,
+  and a slider + mute per playing app. Right click on volume mutes, scroll changes it.
+- Bluetooth: icon / connected device; click for a popup: power switch, devices (paired first, nearby ones while
+  it is open and scanning), click to connect / disconnect / pair. nbar's pairing agent only accepts a pairing you
+  started from the popup in the last `cfg.bt_pair_window_s` seconds. "Bluetooth settings" opens blueman-manager.
+- Too little room: the clock slides into free space first, then items switch to short forms (`↓164K ↑4K`,
+  `211M·632M`, icons only), and only then are the least important hidden.
+- Volume/brightness OSD: pill near the bottom (overlay layer) on any volume/mute change and on the brightness
+  keys (they send `SIGRTMIN+1` to nbar after `brightnessctl`); hides after `cfg.osd_ms`.
+- All colours, text sizes and pixel sizes are in `Palette pal` and `Config cfg` at the top of `bar/nbar.cpp`.
+- Data usage shares `~/.local/share/quickshell/network_usage.json` with the old DARK_NIRI tracker; run only one of them.

@@ -1,0 +1,256 @@
+// niri-dots: base config
+// Colours here are fallbacks. The theme lives in ~/.config/niri-dots/theme.conf (settings panel: Mod+Comma);
+// nbar turns it into niri-dots-theme.kdl next to this file, included at the bottom so it wins.
+
+input {
+    keyboard {
+        repeat-delay 300
+        repeat-rate 30
+    }
+    touchpad {
+        tap
+        natural-scroll
+    }
+}
+
+// Displays: set them in the settings window (Mod+Comma > Display); they are stored in theme.conf
+// and reach niri through the generated include at the bottom of this file.
+
+layout {
+    gaps 10
+    center-focused-column "never"
+    // transparent: the wallpaper (nwall, in the backdrop) shows through every workspace
+    background-color "transparent"
+
+    preset-column-widths {
+        proportion 0.33333
+        proportion 0.5
+        proportion 0.66667
+    }
+    default-column-width { proportion 0.5; }
+
+    focus-ring {
+        width 2
+        active-color "#7aa2f7"
+        inactive-color "#5a5a60"
+    }
+    border { off; }
+    // Shadows cost GPU on every frame; keep off.
+    shadow { off; }
+}
+
+window-rule {
+    geometry-corner-radius 10
+    clip-to-geometry true
+}
+
+animations {
+    slowdown 1.0
+    workspace-switch {
+        spring damping-ratio=1.0 stiffness=1000 epsilon=0.0001
+    }
+    window-open {
+        duration-ms 150
+        curve "ease-out-expo"
+    }
+    window-close {
+        duration-ms 120
+        curve "ease-out-quad"
+    }
+    horizontal-view-movement {
+        spring damping-ratio=1.0 stiffness=800 epsilon=0.0001
+    }
+    window-movement {
+        spring damping-ratio=1.0 stiffness=800 epsilon=0.0001
+    }
+    window-resize {
+        spring damping-ratio=1.0 stiffness=800 epsilon=0.0001
+    }
+}
+
+prefer-no-csd
+screenshot-path "~/Pictures/Screenshots/%Y-%m-%d_%H-%M-%S.png"
+
+hotkey-overlay {
+    skip-at-startup
+}
+
+// niri-dots programs are started by name: `make install` puts them in ~/.local/bin, which must be on $PATH.
+spawn-at-startup "nbar"
+spawn-at-startup "nwall"
+spawn-at-startup "nidle"
+spawn-at-startup "nclip"
+
+// Plain colour when no wallpaper is running
+overview {
+    backdrop-color "#0e0e10"
+}
+
+// Wallpaper also shows behind the overview
+layer-rule {
+    match namespace="^nwall$"
+    place-within-backdrop true
+}
+
+binds {
+    // Kept from your old setup. Keys waiting for a C++ component (unbound for now):
+    //   Mod+Shift+A lens, Super+G crosshair, Mod+Shift+W panel,
+    //   Ctrl+Alt+F equalizer
+
+    // Session & compositor
+    Mod+Tab repeat=false { toggle-overview; }
+    Mod+Shift+E { quit; }
+    Mod+Escape allow-inhibiting=false { toggle-keyboard-shortcuts-inhibit; }
+    Mod+Shift+O { power-off-monitors; }
+    Mod+Slash { show-hotkey-overlay; }
+
+    // Clipboard history
+    Mod+V repeat=false { spawn "nclip" "pick"; }  // again closes it
+
+    // Settings panel (sizes, accent colour, bar style)
+    Mod+Comma repeat=false { spawn "nsettings"; }  // again closes it
+
+    // Power menu
+    Ctrl+Alt+Delete repeat=false { spawn "npower"; }  // again closes it
+
+    // Lock screen
+    Mod+Alt+L repeat=false { spawn "nlock"; }
+
+    // Wallpaper picker
+    Mod+T repeat=false { spawn "nwall" "pick"; }  // again closes it
+
+    // Launcher
+    Mod+Space repeat=false { spawn "nlaunch"; }  // again closes it
+
+    // Bar
+    Mod+Q { spawn "pkill" "-USR1" "-x" "nbar"; }  // hide / show
+    Mod+B { spawn "pkill" "-USR2" "-x" "nbar"; }  // cycle style
+
+    // Apps
+    Mod+Return { spawn "kitty"; }
+    Super+E { spawn "nemo"; }
+    Super+W { spawn "firefox"; }
+
+    // Window management
+    Alt+F4 repeat=false { close-window; }
+    Mod+D { maximize-column; }
+    Mod+F { fullscreen-window; }
+    Mod+A { toggle-window-floating; }
+    Mod+Shift+V { switch-focus-between-floating-and-tiling; }
+
+    // Column layout
+    Mod+R { switch-preset-column-width; }
+    Mod+Ctrl+R { reset-window-height; }
+    Mod+C { center-column; }
+    Mod+Minus { set-column-width "-10%"; }
+    Mod+Equal { set-column-width "+10%"; }
+    Mod+Shift+Minus { set-window-height "-10%"; }
+    Mod+Shift+Equal { set-window-height "+10%"; }
+    Mod+BracketLeft  { consume-or-expel-window-left; }
+    Mod+BracketRight { consume-or-expel-window-right; }
+
+    // Focus
+    Mod+Left  { focus-column-left; }
+    Mod+Right { focus-column-right; }
+    Mod+Up    { focus-window-up; }
+    Mod+Down  { focus-window-down; }
+    Mod+H     { focus-column-left; }
+    Mod+J     { focus-window-down; }
+    Mod+K     { focus-window-up; }
+    Mod+L     { focus-column-right; }
+    Mod+Home { focus-column-first; }
+    Mod+End  { focus-column-last; }
+
+    // Move
+    Mod+Shift+Left  { move-column-left; }
+    Mod+Shift+Right { move-column-right; }
+    Mod+Shift+Up    { move-window-up; }
+    Mod+Shift+Down  { move-window-down; }
+    Mod+Shift+H     { move-column-left; }
+    Mod+Shift+J     { move-window-down; }
+    Mod+Shift+K     { move-window-up; }
+    Mod+Shift+L     { move-column-right; }
+    Mod+Ctrl+Home { move-column-to-first; }
+    Mod+Ctrl+End  { move-column-to-last; }
+
+    // Multi-monitor
+    Mod+Ctrl+Left  { focus-monitor-left; }
+    Mod+Ctrl+Right { focus-monitor-right; }
+    Mod+Ctrl+Up    { focus-monitor-up; }
+    Mod+Ctrl+Down  { focus-monitor-down; }
+    Mod+Ctrl+Shift+Left  { move-column-to-monitor-left; }
+    Mod+Ctrl+Shift+Right { move-column-to-monitor-right; }
+    Mod+Ctrl+Shift+Up    { move-column-to-monitor-up; }
+    Mod+Ctrl+Shift+Down  { move-column-to-monitor-down; }
+
+    // Workspaces
+    Mod+1 { focus-workspace 1; }
+    Mod+2 { focus-workspace 2; }
+    Mod+3 { focus-workspace 3; }
+    Mod+4 { focus-workspace 4; }
+    Mod+5 { focus-workspace 5; }
+    Mod+6 { focus-workspace 6; }
+    Mod+7 { focus-workspace 7; }
+    Mod+8 { focus-workspace 8; }
+    Mod+9 { focus-workspace 9; }
+    Mod+Shift+1 { move-column-to-workspace 1; }
+    Mod+Shift+2 { move-column-to-workspace 2; }
+    Mod+Shift+3 { move-column-to-workspace 3; }
+    Mod+Shift+4 { move-column-to-workspace 4; }
+    Mod+Shift+5 { move-column-to-workspace 5; }
+    Mod+Shift+6 { move-column-to-workspace 6; }
+    Mod+Shift+7 { move-column-to-workspace 7; }
+    Mod+Shift+8 { move-column-to-workspace 8; }
+    Mod+Shift+9 { move-column-to-workspace 9; }
+    Mod+Page_Down { focus-workspace-down; }
+    Mod+Page_Up   { focus-workspace-up; }
+    Mod+Ctrl+Page_Down { move-column-to-workspace-down; }
+    Mod+Ctrl+Page_Up   { move-column-to-workspace-up; }
+    Mod+WheelScrollDown      cooldown-ms=150 { focus-workspace-down; }
+    Mod+WheelScrollUp        cooldown-ms=150 { focus-workspace-up; }
+    Mod+Ctrl+WheelScrollDown cooldown-ms=150 { move-column-to-workspace-down; }
+    Mod+Ctrl+WheelScrollUp   cooldown-ms=150 { move-column-to-workspace-up; }
+    Mod+WheelScrollRight { focus-column-right; }
+    Mod+WheelScrollLeft  { focus-column-left; }
+
+    // Screenshots, OCR, recording (nshot)
+    Print        repeat=false { spawn "nshot"; }            // region / click = screen / W = window
+    Mod+Shift+S  repeat=false { spawn "nshot"; }
+    Ctrl+Shift+S repeat=false { spawn "nshot"; }
+    Ctrl+Print   repeat=false { spawn "nshot" "screen"; }
+    Mod+Print    repeat=false { spawn "nshot" "screen"; }
+    Alt+Print    repeat=false { spawn "nshot" "window"; }
+    Mod+Shift+X  repeat=false { spawn "nshot" "ocr"; }
+    Mod+Shift+R  repeat=false { spawn "nshot" "record"; }   // again stops
+
+    // Hardware keys
+    XF86AudioRaiseVolume allow-when-locked=true { spawn "wpctl" "set-volume" "-l" "1.0" "@DEFAULT_AUDIO_SINK@" "5%+"; }
+    XF86AudioLowerVolume allow-when-locked=true { spawn "wpctl" "set-volume" "@DEFAULT_AUDIO_SINK@" "5%-"; }
+    XF86AudioMute        allow-when-locked=true { spawn "wpctl" "set-mute" "@DEFAULT_AUDIO_SINK@" "toggle"; }
+    XF86AudioMicMute     allow-when-locked=true { spawn "wpctl" "set-mute" "@DEFAULT_AUDIO_SOURCE@" "toggle"; }
+    XF86MonBrightnessUp   allow-when-locked=true { spawn "sh" "-c" "brightnessctl -q set 5%+; pkill --signal SIGRTMIN+1 -x nbar"; }  // bar shows the OSD
+    XF86MonBrightnessDown allow-when-locked=true { spawn "sh" "-c" "brightnessctl -q set 5%-; pkill --signal SIGRTMIN+1 -x nbar"; }  // bar shows the OSD
+
+    // Media
+    XF86AudioPlay  allow-when-locked=true { spawn "playerctl" "play-pause"; }
+    XF86AudioPause allow-when-locked=true { spawn "playerctl" "play-pause"; }
+    XF86AudioNext  allow-when-locked=true { spawn "playerctl" "next"; }
+    XF86AudioPrev  allow-when-locked=true { spawn "playerctl" "previous"; }
+    Ctrl+Mod+Space { spawn "playerctl" "play-pause"; }
+    Mod+Alt+N      { spawn "playerctl" "next"; }
+    Mod+Alt+P      { spawn "playerctl" "previous"; }
+    Mod+Shift+M    { spawn "wpctl" "set-mute" "@DEFAULT_AUDIO_SINK@" "toggle"; }
+    Mod+Shift+P    { spawn "playerctl" "play-pause"; }
+    Mod+Shift+N    { spawn "playerctl" "next"; }
+    Mod+Shift+B    { spawn "playerctl" "previous"; }
+}
+
+recent-windows {
+    binds {
+        Alt+Tab { next-window; }
+        Alt+Shift+Tab { previous-window; }
+    }
+}
+
+// Theme colours from theme.conf (generated by nbar / nsettings; optional so a fresh install still loads)
+include optional=true "niri-dots-theme.kdl"

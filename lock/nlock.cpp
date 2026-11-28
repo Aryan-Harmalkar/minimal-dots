@@ -1,0 +1,847 @@
+// nlock: screen locker for niri-dots (ext-session-lock-v1 + PAM).
+// If nlock dies while locked, the compositor keeps the session locked: there is no bypass.
+#include <cairo.h>
+#include <pango/pangocairo.h>
+#include <sdbus-c++/sdbus-c++.h>
+#include <security/pam_appl.h>
+#include <wayland-client.h>
+#include <xkbcommon/xkbcommon.h>
+#include "ext-session-lock-v1-client-protocol.h"
+#include "image.hpp"
+#include "xdg.hpp"
+#include "font.hpp"
+#include "theme.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <cassert>
+#include <cerrno>
+#include <cstring>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+#include <fcntl.h>
+#include <linux/input-event-codes.h>
+#include <poll.h>
+#include <pwd.h>
+#include <sys/eventfd.h>
+#include <sys/mman.h>
+#include <sys/timerfd.h>
+#include <unistd.h>
+
+// ── config: every text, text size and pixel size lives here (colours: common/theme.hpp) ──
+struct Strings {
+    std::string clock_fmt = "%H:%M", date_fmt = "%A, %d %B";
+    std::string placeholder = "Enter password", checking = "Checking…", wrong = "Wrong password";
+    std::string caps = "Caps Lock is on";
+    std::string music = "󰝚", prev = "󰒮", play = "󰐊", pause = "󰏤", next = "󰒭";
+    std::string attempts_left = "%d attempts left", attempt_left = "1 attempt left";
+    std::string locked_out = "Too many attempts. Try again in %d min";
+    std::string suspend = "󰤄", reboot = "󰜉", poweroff = "󰐥";
+    std::string confirm_reboot = "Click again to restart", confirm_poweroff = "Click again to shut down";
+    std::string charging = "󰂄";
+    std::vector<std::string> battery = {"󰁺", "󰁻", "󰁼", "󰁽", "󰁾", "󰁿", "󰂀", "󰂁", "󰂂", "󰁹"};  // low to full
+} txt;
+
+struct Config {
+    double clock_pt = 64, date_pt = 14, text_pt = 11;
+    int field_w = 300, field_h = 44;
+    int dot = 8, dot_gap = 8;       // password dots
+    int gap = 16;                   // between clock, date, field, message
+    int field_offset = 80;          // field centre below the screen centre
+    int line_w = 1;
+    // music card (shown while a player is playing or paused)
+    int music_w = 380, music_bottom = 48;  // width, gap to the screen bottom
+    int art = 56, art_radius = 8, music_pad = 12, music_gap = 12;
+    int progress_h = 3, btn = 30, btn_gap = 6;
+    double music_pt = 10.5, artist_pt = 9, icon_pt = 13;
+    std::string art_cache = "nbar/art";  // under $XDG_CACHE_HOME, filled by the bar (the locker never downloads)
+    int corner = 24;           // battery and power buttons: inset from the screen corners
+    int power_btn = 40, power_gap = 10;
+    int confirm_s = 4;         // seconds a restart/shut-down click stays armed
+    int bat_low = 15;          // % shown in warn colour
+    std::string faillock_conf = "/etc/security/faillock.conf", faillock_dir = "/run/faillock";
+    int blur_div = 8;               // wallpaper decoded at 1/blur_div width, blurred there, stretched back
+    int blur_radius = 4, blur_passes = 3;  // box blur on the small image (3 passes ≈ gaussian)
+    double dim = 0.55;              // surface-colour overlay on the wallpaper
+    std::string wallpaper = "nwall/current";  // under $XDG_STATE_HOME, written by nwall
+    // first PAM service that exists in pam_dir: an own nlock file, swaylock's (auth include login), or login itself
+    std::vector<std::string> pam_services = {"nlock", "swaylock", "login"};
+    std::string pam_dir = "/etc/pam.d";
+} cfg;
+
+bool locked, running = true, failed, dirty;
+double S = 1;  // ui scale from the theme
+
+// ── PAM on a worker thread so the screen keeps drawing while it checks ────────
+std::string password;  // mlock'ed below, wiped after every attempt
+std::atomic<bool> checking;
+int auth_efd = -1;
+std::atomic<int> auth_ok;
+
+int pam_conv_fn(int n, const pam_message** msg, pam_response** resp, void* data) {
+    auto* r = static_cast<pam_response*>(calloc(n, sizeof(pam_response)));
+    if (!r) return PAM_BUF_ERR;
+    for (int i = 0; i < n; i++)
+        if (msg[i]->msg_style == PAM_PROMPT_ECHO_OFF || msg[i]->msg_style == PAM_PROMPT_ECHO_ON)
+            r[i].resp = strdup(static_cast<const char*>(data));
+    *resp = r;
+    return PAM_SUCCESS;
+}
+
+void wipe(std::string& s) {
+    explicit_bzero(s.data(), s.size());
+    s.clear();
+}
+
+// ── faillock: how many tries are left, so a typo never locks the account by surprise ──
+struct Faillock { int deny = 3, interval = 900, unlock = 600; } fl;  // pam_faillock defaults
+
+void read_faillock_conf() {
+    std::ifstream f(cfg.faillock_conf);
+    for (std::string line; std::getline(f, line);) {
+        line.erase(std::remove(line.begin(), line.end(), ' '), line.end());
+        if (line.empty() || line[0] == '#') continue;
+        size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::string k = line.substr(0, eq);
+        int v = atoi(line.c_str() + eq + 1);
+        if (k == "deny") fl.deny = v;
+        else if (k == "fail_interval") fl.interval = v;
+        else if (k == "unlock_time") fl.unlock = v;
+    }
+}
+
+// Valid failures inside fail_interval, read from the tally file (pam_faillock's struct tally, 64 bytes each).
+std::pair<int, int64_t> recent_failures(const std::string& data, int64_t now) {
+    int n = 0;
+    int64_t last = 0;
+    for (size_t off = 0; off + 64 <= data.size(); off += 64) {
+        uint16_t status;
+        uint64_t t;
+        memcpy(&status, data.data() + off + 54, 2);
+        memcpy(&t, data.data() + off + 56, 8);
+        if (!(status & 1) || now - int64_t(t) > fl.interval) continue;  // TALLY_STATUS_VALID
+        n++;
+        last = std::max<int64_t>(last, t);
+    }
+    return {n, last};
+}
+
+std::pair<int, int64_t> my_failures() {
+    passwd* me = getpwuid(getuid());
+    std::ifstream f(cfg.faillock_dir + "/" + (me ? me->pw_name : ""), std::ios::binary);
+    std::string d((std::istreambuf_iterator<char>(f)), {});
+    return recent_failures(d, time(nullptr));
+}
+
+int lockout_minutes() {  // 0 = not locked out
+    if (fl.deny <= 0) return 0;
+    auto [n, last] = my_failures();
+    int64_t left = last + fl.unlock - time(nullptr);
+    return n >= fl.deny && left > 0 ? int((left + 59) / 60) : 0;
+}
+
+// ── battery ──────────────────────────────────────────────────────────────────
+std::string bat_dir;
+int bat = -1;
+bool charging;
+
+std::string read_line(const std::string& p) {
+    std::ifstream f(p);
+    std::string s;
+    std::getline(f, s);
+    return s;
+}
+
+void read_battery() {
+    if (bat_dir.empty()) return;
+    std::string c = read_line(bat_dir + "/capacity");
+    int b = c.empty() ? -1 : atoi(c.c_str());
+    bool ch = read_line(bat_dir + "/status") == "Charging";
+    if (b != bat || ch != charging) { bat = b; charging = ch; dirty = true; }
+}
+
+std::string pam_service() {
+    for (auto& s : cfg.pam_services)
+        if (access((cfg.pam_dir + "/" + s).c_str(), R_OK) == 0) return s;
+    return cfg.pam_services.back();
+}
+
+void start_auth() {
+    if (lockout_minutes() > 0) { dirty = true; return; }  // PAM would refuse anyway; don't send the password
+    if (checking || password.empty()) return;
+    checking = true;
+    char* pw = strdup(password.c_str());
+    wipe(password);
+    std::thread([pw] {
+        passwd* me = getpwuid(getuid());
+        pam_conv conv{pam_conv_fn, pw};
+        pam_handle_t* h = nullptr;
+        int rc = me ? pam_start(pam_service().c_str(), me->pw_name, &conv, &h) : PAM_USER_UNKNOWN;
+        if (rc == PAM_SUCCESS) rc = pam_authenticate(h, 0);
+        if (h) pam_end(h, rc);
+        explicit_bzero(pw, strlen(pw));
+        free(pw);
+        auth_ok = rc == PAM_SUCCESS;
+        uint64_t one = 1;
+        (void)!write(auth_efd, &one, sizeof one);
+    }).detach();
+}
+
+// ── wayland ──────────────────────────────────────────────────────────────────
+wl_display* dpy;
+wl_compositor* comp;
+wl_shm* shm;
+wl_seat* seat;
+ext_session_lock_manager_v1* lock_mgr;
+ext_session_lock_v1* lock;
+
+// ── music (playerctld, same source as the bar) ───────────────────────────────
+struct Music { std::string status, title, artist, art_url; int64_t len = 0, pos = 0; } mus;
+std::unique_ptr<sdbus::IConnection> bus;
+std::unique_ptr<sdbus::IProxy> mpris;
+constexpr const char* PLAYER = "org.mpris.MediaPlayer2.Player";
+cairo_surface_t* art;
+std::string art_for;
+
+int64_t as_int(const sdbus::Variant& v) {  // players disagree on the integer type
+    if (v.containsValueOfType<int64_t>()) return v.get<int64_t>();
+    if (v.containsValueOfType<uint64_t>()) return v.get<uint64_t>();
+    if (v.containsValueOfType<int32_t>()) return v.get<int32_t>();
+    if (v.containsValueOfType<uint32_t>()) return v.get<uint32_t>();
+    return 0;
+}
+
+void load_art() {
+    if (mus.art_url == art_for) return;
+    art_for = mus.art_url;
+    if (art) { cairo_surface_destroy(art); art = nullptr; }
+    std::string path;
+    if (art_for.starts_with("file://")) {
+        if (char* fn = g_filename_from_uri(art_for.c_str(), nullptr, nullptr)) { path = fn; g_free(fn); }
+    } else if (!art_for.empty()) {
+        path = cache_home() + "/" + cfg.art_cache + "/" + std::to_string(std::hash<std::string>{}(art_for));
+    }
+    if (!path.empty()) art = to_square(load_image(path, cfg.art), cfg.art, true);
+}
+
+void read_music() {
+    Music m;
+    try {
+        sdbus::Variant st = mpris->getProperty("PlaybackStatus").onInterface(PLAYER);
+        m.status = st.get<std::string>();
+        if (m.status == "Playing" || m.status == "Paused") {
+            sdbus::Variant md = mpris->getProperty("Metadata").onInterface(PLAYER);
+            auto meta = md.get<std::map<std::string, sdbus::Variant>>();
+            if (auto it = meta.find("xesam:title"); it != meta.end() && it->second.containsValueOfType<std::string>())
+                m.title = it->second.get<std::string>();
+            if (auto it = meta.find("xesam:artist"); it != meta.end()) {
+                if (it->second.containsValueOfType<std::vector<std::string>>()) {
+                    auto a = it->second.get<std::vector<std::string>>();
+                    if (!a.empty()) m.artist = a[0];
+                } else if (it->second.containsValueOfType<std::string>()) m.artist = it->second.get<std::string>();
+            }
+            if (auto it = meta.find("mpris:length"); it != meta.end()) m.len = as_int(it->second);
+            if (auto it = meta.find("mpris:artUrl"); it != meta.end() && it->second.containsValueOfType<std::string>())
+                m.art_url = it->second.get<std::string>();
+            sdbus::Variant pos = mpris->getProperty("Position").onInterface(PLAYER);
+            m.pos = as_int(pos);
+        } else m.status.clear();
+    } catch (const sdbus::Error&) {}  // no player: no card
+    mus = m;
+    load_art();
+    dirty = true;
+}
+
+int armed_action = -1;  // a power button waiting for its confirming click
+int64_t armed_at;
+
+void power(const char* method) {  // logind on the system bus; polkit allows the active session
+    try {
+        auto sys = sdbus::createSystemBusConnection();
+        auto mgr = sdbus::createProxy(*sys, sdbus::ServiceName{"org.freedesktop.login1"}, sdbus::ObjectPath{"/org/freedesktop/login1"});
+        mgr->callMethod(method).onInterface("org.freedesktop.login1.Manager").withArguments(false);
+    } catch (const sdbus::Error& e) { fprintf(stderr, "nlock: %s: %s\n", method, e.what()); }
+}
+
+void mpris_call(const char* m) {
+    try { mpris->callMethod(m).onInterface(PLAYER); }
+    catch (const sdbus::Error&) {}
+}
+
+void bus_pump() {
+    try { if (bus) while (bus->processPendingEvent()) {} }
+    catch (const sdbus::Error& e) { fprintf(stderr, "nlock: dbus: %s\n", e.what()); }
+}
+
+struct Buf { wl_buffer* b = nullptr; void* data = nullptr; size_t size = 0; int w = 0, h = 0; bool busy = false; };
+
+struct Output {
+    wl_output* out;
+    wl_surface* surf = nullptr;
+    ext_session_lock_surface_v1* ls = nullptr;
+    int w = 0, h = 0;    // logical size (pixels / S)
+    int bw = 0, bh = 0;  // buffer size in pixels
+    bool configured = false;
+    cairo_surface_t* bg = nullptr;  // blurred wallpaper at output size
+    Buf bufs[2];
+    struct Hit { double x0, y0, x1, y1; int action; };
+    std::vector<Hit> hits;  // music buttons, set while drawing
+};
+std::vector<std::unique_ptr<Output>> outputs;
+
+const wl_buffer_listener buf_lis = {
+    .release = [](void* d, wl_buffer*) { static_cast<Buf*>(d)->busy = false; },
+};
+
+Buf* get_buf(Buf* set, int w, int h) {
+    for (Buf* b = set; b != set + 2; b++) {
+        if (b->busy) continue;
+        if (b->b && (b->w != w || b->h != h)) { wl_buffer_destroy(b->b); munmap(b->data, b->size); *b = Buf{}; }
+        if (!b->b) {
+            b->size = size_t(w) * 4 * h;
+            int fd = memfd_create("nlock", MFD_CLOEXEC);
+            if (fd < 0 || ftruncate(fd, b->size) < 0) { if (fd >= 0) close(fd); return nullptr; }
+            b->data = mmap(nullptr, b->size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            if (b->data == MAP_FAILED) { close(fd); *b = Buf{}; return nullptr; }
+            wl_shm_pool* pool = wl_shm_create_pool(shm, fd, b->size);
+            b->b = wl_shm_pool_create_buffer(pool, 0, w, h, w * 4, WL_SHM_FORMAT_ARGB8888);
+            wl_shm_pool_destroy(pool);
+            close(fd);
+            wl_buffer_add_listener(b->b, &buf_lis, b);
+            b->w = w; b->h = h;
+        }
+        return b;
+    }
+    return nullptr;
+}
+
+// In-place box blur of an ARGB32 surface, horizontal then vertical.
+void box_blur(cairo_surface_t* s, int r) {
+    cairo_surface_flush(s);
+    int w = cairo_image_surface_get_width(s), h = cairo_image_surface_get_height(s);
+    int stride = cairo_image_surface_get_stride(s) / 4;
+    auto* px = reinterpret_cast<uint32_t*>(cairo_image_surface_get_data(s));
+    std::vector<uint32_t> line(std::max(w, h));
+    auto pass = [&](int n, int count, int step, int next) {  // blur `count` lines of length n
+        for (int l = 0; l < count; l++) {
+            uint32_t* p = px + l * next;
+            for (int i = 0; i < n; i++) line[i] = p[i * step];
+            for (int i = 0; i < n; i++) {
+                uint32_t sum[4] = {}, k = 0;
+                for (int j = std::max(0, i - r); j <= std::min(n - 1, i + r); j++, k++)
+                    for (int c = 0; c < 4; c++) sum[c] += line[j] >> (c * 8) & 255;
+                p[i * step] = (sum[3] / k) << 24 | (sum[2] / k) << 16 | (sum[1] / k) << 8 | sum[0] / k;
+            }
+        }
+    };
+    pass(w, h, 1, stride);
+    pass(h, w, stride, 1);
+    cairo_surface_mark_dirty(s);
+}
+
+cairo_surface_t* blurred_wallpaper(int w, int h) {
+    std::ifstream f(state_home() + "/" + cfg.wallpaper);
+    std::string path;
+    std::getline(f, path);
+    cairo_surface_t* small = path.empty() ? nullptr : to_cover(load_image(path, w / cfg.blur_div), w / cfg.blur_div, h / cfg.blur_div);
+    cairo_surface_t* out = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
+    cairo_t* cr = cairo_create(out);
+    rgb(cr, pal.surface);
+    cairo_paint(cr);
+    if (small) {
+        for (int i = 0; i < cfg.blur_passes; i++) box_blur(small, cfg.blur_radius);
+        cairo_scale(cr, double(w) / cairo_image_surface_get_width(small), double(h) / cairo_image_surface_get_height(small));
+        cairo_set_source_surface(cr, small, 0, 0);
+        cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BILINEAR);  // smooth upscale = cheap blur
+        cairo_paint(cr);
+        cairo_surface_destroy(small);
+    }
+    cairo_destroy(cr);
+    return out;
+}
+
+xkb_context* xkb = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+xkb_keymap* keymap;
+xkb_state* kstate;
+bool caps_on;
+
+// Draws text centred horizontally at y; returns its height.
+int centred(cairo_t* cr, PangoLayout* L, int w, double y, const std::string& s, uint32_t c) {
+    int tw, th;
+    pango_layout_set_text(L, s.c_str(), -1);
+    pango_layout_get_pixel_size(L, &tw, &th);
+    rgb(cr, c);
+    cairo_move_to(cr, (w - tw) / 2.0, y);
+    pango_cairo_show_layout(cr, L);
+    return th;
+}
+
+void draw(Output& o) {
+    if (!o.configured) return;
+    Buf* b = get_buf(o.bufs, o.bw, o.bh);
+    if (!b) { dirty = true; return; }
+    if (!o.bg) o.bg = blurred_wallpaper(o.bw, o.bh);  // full pixel size, painted before the UI scale
+    cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, o.bw, o.bh, o.bw * 4);
+    cairo_t* cr = cairo_create(cs);
+    cairo_set_source_surface(cr, o.bg, 0, 0);
+    cairo_paint(cr);
+    uint32_t s = pal.surface;
+    cairo_set_source_rgba(cr, (s >> 16 & 255) / 255.0, (s >> 8 & 255) / 255.0, (s & 255) / 255.0, cfg.dim);
+    cairo_paint(cr);
+    cairo_scale(cr, S, S);  // everything after this is in logical units
+
+    PangoLayout* L = pango_cairo_create_layout(cr);
+    char tb[64], db[128];
+    time_t t = time(nullptr);
+    strftime(tb, sizeof tb, txt.clock_fmt.c_str(), localtime(&t));
+    strftime(db, sizeof db, txt.date_fmt.c_str(), localtime(&t));
+
+    double fy = o.h / 2.0 + cfg.field_offset - cfg.field_h / 2.0;  // password field top
+    set_font(L, cfg.date_pt);
+    int dh;
+    pango_layout_set_text(L, db, -1);
+    pango_layout_get_pixel_size(L, nullptr, &dh);
+    double dy = fy - cfg.gap * 2 - dh;
+    set_font(L, cfg.clock_pt, true);
+    int ch;
+    pango_layout_set_text(L, tb, -1);
+    pango_layout_get_pixel_size(L, nullptr, &ch);
+    centred(cr, L, o.w, dy - ch, tb, pal.text);
+    set_font(L, cfg.date_pt);
+    centred(cr, L, o.w, dy, db, pal.text);
+
+    double fx = (o.w - cfg.field_w) / 2.0, lw = cfg.line_w;
+    round_rect(cr, fx, fy, cfg.field_w, cfg.field_h, cfg.field_h / 2.0);
+    rgb(cr, pal.surface);
+    cairo_fill_preserve(cr);
+    rgb(cr, failed ? pal.warn : checking ? pal.accent : pal.border);
+    cairo_set_line_width(cr, lw);
+    cairo_stroke(cr);
+    set_font(L, cfg.text_pt);
+    if (password.empty()) {
+        int th;
+        pango_layout_set_text(L, (checking ? txt.checking : txt.placeholder).c_str(), -1);
+        pango_layout_get_pixel_size(L, nullptr, &th);
+        centred(cr, L, o.w, fy + (cfg.field_h - th) / 2.0, checking ? txt.checking : txt.placeholder, pal.muted);
+    } else {
+        int max = (cfg.field_w - cfg.field_h) / (cfg.dot + cfg.dot_gap);
+        int n = std::min<int>(max, password.size());  // count bytes; enough to show typing feedback
+        double x = (o.w - (n * cfg.dot + (n - 1) * cfg.dot_gap)) / 2.0 + cfg.dot / 2.0;
+        rgb(cr, pal.text);
+        for (int i = 0; i < n; i++) {
+            cairo_arc(cr, x + i * (cfg.dot + cfg.dot_gap), fy + cfg.field_h / 2.0, cfg.dot / 2.0, 0, 2 * M_PI);
+            cairo_fill(cr);
+        }
+    }
+    double my = fy + cfg.field_h + cfg.gap;
+    if (int m = lockout_minutes()) {
+        char b[160];
+        snprintf(b, sizeof b, txt.locked_out.c_str(), m);
+        my += centred(cr, L, o.w, my, b, pal.warn);
+    } else if (failed) {
+        my += centred(cr, L, o.w, my, txt.wrong, pal.warn);
+        int left = fl.deny - my_failures().first;
+        if (fl.deny > 0 && left > 0) {
+            char b[160];
+            snprintf(b, sizeof b, (left == 1 ? txt.attempt_left : txt.attempts_left).c_str(), left);
+            my += centred(cr, L, o.w, my, b, left == 1 ? pal.warn : pal.text);
+        }
+    }
+    if (caps_on) centred(cr, L, o.w, my, txt.caps, pal.accent);
+
+    o.hits.clear();
+    if (!mus.status.empty()) {
+        int p = cfg.music_pad, a = cfg.art, ch = 2 * p + a;
+        double cx = (o.w - cfg.music_w) / 2.0, cy = o.h - cfg.music_bottom - ch;
+        round_rect(cr, cx, cy, cfg.music_w, ch, cfg.art_radius + p);
+        rgb(cr, pal.surface);
+        cairo_fill_preserve(cr);
+        rgb(cr, pal.border);
+        cairo_set_line_width(cr, lw);
+        cairo_stroke(cr);
+        double ax = cx + p, ay = cy + p;
+        cairo_save(cr);
+        round_rect(cr, ax, ay, a, a, cfg.art_radius);
+        cairo_clip(cr);
+        if (art) { cairo_set_source_surface(cr, art, ax, ay); cairo_paint(cr); }
+        else { rgb(cr, pal.border); cairo_paint(cr); }
+        cairo_restore(cr);
+        if (!art) {
+            set_font(L, cfg.icon_pt);
+            int gw, gh;
+            pango_layout_set_text(L, txt.music.c_str(), -1);
+            pango_layout_get_pixel_size(L, &gw, &gh);
+            rgb(cr, pal.muted);
+            cairo_move_to(cr, ax + (a - gw) / 2.0, ay + (a - gh) / 2.0);
+            pango_cairo_show_layout(cr, L);
+        }
+        // controls on the right
+        const char* icons[] = {txt.prev.c_str(), mus.status == "Playing" ? txt.pause.c_str() : txt.play.c_str(), txt.next.c_str()};
+        double bx = cx + cfg.music_w - p - 3 * cfg.btn - 2 * cfg.btn_gap, by = cy + (ch - cfg.btn) / 2.0;
+        set_font(L, cfg.icon_pt);
+        for (int i = 0; i < 3; i++) {
+            double x = bx + i * (cfg.btn + cfg.btn_gap);
+            if (i == 1) {
+                rgb(cr, pal.accent);
+                cairo_arc(cr, x + cfg.btn / 2.0, by + cfg.btn / 2.0, cfg.btn / 2.0, 0, 2 * M_PI);
+                cairo_fill(cr);
+            }
+            int gw, gh;
+            pango_layout_set_text(L, icons[i], -1);
+            pango_layout_get_pixel_size(L, &gw, &gh);
+            rgb(cr, i == 1 ? pal.surface : pal.text);
+            cairo_move_to(cr, x + (cfg.btn - gw) / 2.0, by + (cfg.btn - gh) / 2.0);
+            pango_cairo_show_layout(cr, L);
+            o.hits.push_back({x, by, x + cfg.btn, by + cfg.btn, i});  // 0 prev, 1 play, 2 next
+        }
+        // title, artist, progress between art and controls
+        double tx = ax + a + cfg.music_gap, tw = bx - cfg.music_gap - tx;
+        pango_layout_set_width(L, int(tw * PANGO_SCALE));
+        pango_layout_set_ellipsize(L, PANGO_ELLIPSIZE_END);
+        int th, ah;
+        set_font(L, cfg.music_pt, true);
+        pango_layout_set_text(L, mus.title.c_str(), -1);
+        pango_layout_get_pixel_size(L, nullptr, &th);
+        set_font(L, cfg.artist_pt);
+        pango_layout_set_text(L, mus.artist.c_str(), -1);
+        pango_layout_get_pixel_size(L, nullptr, &ah);
+        double ty = ay + (a - th - ah - cfg.btn_gap - cfg.progress_h) / 2.0;
+        set_font(L, cfg.music_pt, true);
+        pango_layout_set_text(L, mus.title.c_str(), -1);
+        rgb(cr, pal.text);
+        cairo_move_to(cr, tx, ty);
+        pango_cairo_show_layout(cr, L);
+        set_font(L, cfg.artist_pt);
+        pango_layout_set_text(L, mus.artist.c_str(), -1);
+        rgb(cr, pal.muted);
+        cairo_move_to(cr, tx, ty + th);
+        pango_cairo_show_layout(cr, L);
+        pango_layout_set_width(L, -1);
+        double py = ty + th + ah + cfg.btn_gap, frac = mus.len > 0 ? std::clamp(double(mus.pos) / mus.len, 0.0, 1.0) : 0;
+        rgb(cr, pal.border);
+        round_rect(cr, tx, py, tw, cfg.progress_h, cfg.progress_h / 2.0);
+        cairo_fill(cr);
+        if (frac > 0) {
+            rgb(cr, pal.accent);
+            round_rect(cr, tx, py, std::max<double>(cfg.progress_h, tw * frac), cfg.progress_h, cfg.progress_h / 2.0);
+            cairo_fill(cr);
+        }
+    }
+
+    // battery, top right
+    if (bat >= 0) {
+        int n = txt.battery.size(), bw, bh;
+        std::string t = (charging ? txt.charging : txt.battery[std::clamp(bat * n / 100, 0, n - 1)]) + " " + std::to_string(bat) + "%";
+        set_font(L, cfg.text_pt);
+        pango_layout_set_text(L, t.c_str(), -1);
+        pango_layout_get_pixel_size(L, &bw, &bh);
+        rgb(cr, charging ? pal.accent : bat <= cfg.bat_low ? pal.warn : pal.text);
+        cairo_move_to(cr, o.w - cfg.corner - bw, cfg.corner);
+        pango_cairo_show_layout(cr, L);
+    }
+    // power buttons, bottom right; restart and shut down need a second click
+    {
+        const std::string* icons[] = {&txt.suspend, &txt.reboot, &txt.poweroff};
+        double y = o.h - cfg.corner - cfg.power_btn;
+        set_font(L, cfg.icon_pt);
+        for (int i = 0; i < 3; i++) {
+            double x = o.w - cfg.corner - (3 - i) * cfg.power_btn - (2 - i) * cfg.power_gap;
+            bool armed = armed_action == 3 + i;
+            cairo_arc(cr, x + cfg.power_btn / 2.0, y + cfg.power_btn / 2.0, cfg.power_btn / 2.0, 0, 2 * M_PI);
+            rgb(cr, armed ? pal.warn : pal.surface);
+            cairo_fill(cr);
+            int gw, gh;
+            pango_layout_set_text(L, icons[i]->c_str(), -1);
+            pango_layout_get_pixel_size(L, &gw, &gh);
+            rgb(cr, armed ? pal.surface : pal.text);
+            cairo_move_to(cr, x + (cfg.power_btn - gw) / 2.0, y + (cfg.power_btn - gh) / 2.0);
+            pango_cairo_show_layout(cr, L);
+            o.hits.push_back({x, y, x + cfg.power_btn, y + cfg.power_btn, 3 + i});  // 3 suspend, 4 restart, 5 shut down
+        }
+        if (armed_action >= 4) {
+            const std::string& msg = armed_action == 4 ? txt.confirm_reboot : txt.confirm_poweroff;
+            int mw, mh;
+            set_font(L, cfg.text_pt);
+            pango_layout_set_text(L, msg.c_str(), -1);
+            pango_layout_get_pixel_size(L, &mw, &mh);
+            rgb(cr, pal.warn);
+            cairo_move_to(cr, o.w - cfg.corner - mw, y - cfg.power_gap - mh);
+            pango_cairo_show_layout(cr, L);
+        }
+    }
+    g_object_unref(L);
+    cairo_destroy(cr);
+    cairo_surface_destroy(cs);
+    wl_surface_attach(o.surf, b->b, 0, 0);
+    wl_surface_damage_buffer(o.surf, 0, 0, o.bw, o.bh);
+    wl_surface_commit(o.surf);
+    b->busy = true;
+}
+
+const ext_session_lock_surface_v1_listener ls_lis = {
+    .configure = [](void* d, ext_session_lock_surface_v1* s, uint32_t serial, uint32_t w, uint32_t h) {
+        auto* o = static_cast<Output*>(d);
+        ext_session_lock_surface_v1_ack_configure(s, serial);
+        if (o->bg && (int(w) != o->bw || int(h) != o->bh)) { cairo_surface_destroy(o->bg); o->bg = nullptr; }
+        o->bw = w; o->bh = h; o->w = int(w / S); o->h = int(h / S); o->configured = true;
+        dirty = true;
+    },
+};
+
+void add_lock_surface(Output& o) {
+    o.surf = wl_compositor_create_surface(comp);
+    o.ls = ext_session_lock_v1_get_lock_surface(lock, o.surf, o.out);
+    ext_session_lock_surface_v1_add_listener(o.ls, &ls_lis, &o);
+}
+
+const ext_session_lock_v1_listener lock_lis = {
+    .locked = [](void*, ext_session_lock_v1*) {
+        locked = true;
+        if (const char* fd = getenv("NLOCK_READY_FD")) {  // nidle waits for this before letting the laptop sleep
+            int f = atoi(fd);
+            (void)!write(f, "1", 1);
+            close(f);
+        }
+    },    .finished = [](void*, ext_session_lock_v1*) {  // refused (another locker) or ended by the compositor
+        fprintf(stderr, "nlock: compositor refused or ended the lock\n");
+        running = false;
+    },
+};
+
+// ── keyboard ─────────────────────────────────────────────────────────────────
+void pop_utf8(std::string& s) {
+    while (!s.empty() && (s.back() & 0xC0) == 0x80) s.pop_back();
+    if (!s.empty()) s.pop_back();
+}
+
+void handle_key(uint32_t code) {
+    if (checking) return;
+    xkb_keysym_t sym = xkb_state_key_get_one_sym(kstate, code);
+    failed = false;
+    switch (sym) {
+    case XKB_KEY_Return: case XKB_KEY_KP_Enter: start_auth(); break;
+    case XKB_KEY_Escape: wipe(password); break;
+    case XKB_KEY_BackSpace: pop_utf8(password); break;
+    default: {
+        char buf[64];
+        int n = xkb_state_key_get_utf8(kstate, code, buf, sizeof buf);
+        if (n > 0 && (unsigned char)buf[0] >= 0x20 && buf[0] != 0x7f) password.append(buf, n);
+        explicit_bzero(buf, sizeof buf);
+    }
+    }
+    dirty = true;
+}
+
+const wl_keyboard_listener kb_lis = {
+    .keymap = [](void*, wl_keyboard*, uint32_t fmt, int32_t fd, uint32_t size) {
+        if (fmt == WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1) {
+            void* m = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+            if (m != MAP_FAILED) {
+                if (kstate) xkb_state_unref(kstate);
+                if (keymap) xkb_keymap_unref(keymap);
+                keymap = xkb_keymap_new_from_string(xkb, (const char*)m, XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
+                kstate = keymap ? xkb_state_new(keymap) : nullptr;
+                munmap(m, size);
+            }
+        }
+        close(fd);
+    },
+    .enter = [](void*, wl_keyboard*, uint32_t, wl_surface*, wl_array*) {},
+    .leave = [](void*, wl_keyboard*, uint32_t, wl_surface*) {},
+    .key = [](void*, wl_keyboard*, uint32_t, uint32_t, uint32_t key, uint32_t st) {
+        if (kstate && st == WL_KEYBOARD_KEY_STATE_PRESSED) handle_key(key + 8);
+    },
+    .modifiers = [](void*, wl_keyboard*, uint32_t, uint32_t dep, uint32_t lat, uint32_t lck, uint32_t group) {
+        if (!kstate) return;
+        xkb_state_update_mask(kstate, dep, lat, lck, 0, 0, group);
+        bool c = xkb_state_mod_name_is_active(kstate, XKB_MOD_NAME_CAPS, XKB_STATE_MODS_LOCKED) > 0;
+        if (c != caps_on) { caps_on = c; dirty = true; }
+    },
+    .repeat_info = [](void*, wl_keyboard*, int32_t, int32_t) {},
+};
+
+void press(int action) {
+    static const char* media[] = {"Previous", "PlayPause", "Next"};
+    if (action < 3) { mpris_call(media[action]); return; }
+    if (action == 3) { power("Suspend"); return; }
+    if (armed_action == action && time(nullptr) - armed_at <= cfg.confirm_s) {
+        armed_action = -1;
+        power(action == 4 ? "Reboot" : "PowerOff");
+    } else {
+        armed_action = action;
+        armed_at = time(nullptr);
+    }
+    dirty = true;
+}
+
+Output* ptr_out;
+double px, py;
+
+const wl_pointer_listener ptr_lis = {
+    .enter = [](void*, wl_pointer*, uint32_t, wl_surface* s, wl_fixed_t x, wl_fixed_t y) {
+        ptr_out = nullptr;
+        for (auto& o : outputs) if (o->surf == s) ptr_out = o.get();
+        px = wl_fixed_to_double(x) / S; py = wl_fixed_to_double(y) / S;
+    },
+    .leave = [](void*, wl_pointer*, uint32_t, wl_surface*) { ptr_out = nullptr; },
+    .motion = [](void*, wl_pointer*, uint32_t, wl_fixed_t x, wl_fixed_t y) { px = wl_fixed_to_double(x) / S; py = wl_fixed_to_double(y) / S; },
+    .button = [](void*, wl_pointer*, uint32_t, uint32_t, uint32_t button, uint32_t st) {
+        if (!ptr_out || st != WL_POINTER_BUTTON_STATE_PRESSED || button != BTN_LEFT) return;
+        for (auto& h : ptr_out->hits)
+            if (px >= h.x0 && px <= h.x1 && py >= h.y0 && py <= h.y1) { press(h.action); return; }
+        if (armed_action >= 0) { armed_action = -1; dirty = true; }  // clicking elsewhere disarms
+    },
+    .axis = [](void*, wl_pointer*, uint32_t, uint32_t, wl_fixed_t) {},
+    .frame = [](void*, wl_pointer*) {},
+    .axis_source = [](void*, wl_pointer*, uint32_t) {},
+    .axis_stop = [](void*, wl_pointer*, uint32_t, uint32_t) {},
+    .axis_discrete = [](void*, wl_pointer*, uint32_t, int32_t) {},
+    .axis_value120 = [](void*, wl_pointer*, uint32_t, int32_t) {},
+    .axis_relative_direction = [](void*, wl_pointer*, uint32_t, uint32_t) {},
+    .warp = [](void*, wl_pointer*, wl_fixed_t, wl_fixed_t) {},
+};
+
+wl_keyboard* kb;
+wl_pointer* ptr;
+const wl_seat_listener seat_lis = {
+    .capabilities = [](void*, wl_seat* s, uint32_t caps) {
+        if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && !kb) { kb = wl_seat_get_keyboard(s); wl_keyboard_add_listener(kb, &kb_lis, nullptr); }
+        if ((caps & WL_SEAT_CAPABILITY_POINTER) && !ptr) { ptr = wl_seat_get_pointer(s); wl_pointer_add_listener(ptr, &ptr_lis, nullptr); }
+    },
+    .name = [](void*, wl_seat*, const char*) {},
+};
+
+const wl_registry_listener reg_lis = {
+    .global = [](void*, wl_registry* r, uint32_t name, const char* iface, uint32_t ver) {
+        std::string i = iface;
+        if (i == wl_compositor_interface.name) comp = (wl_compositor*)wl_registry_bind(r, name, &wl_compositor_interface, 4);
+        else if (i == wl_shm_interface.name) shm = (wl_shm*)wl_registry_bind(r, name, &wl_shm_interface, 1);
+        else if (i == ext_session_lock_manager_v1_interface.name)
+            lock_mgr = (ext_session_lock_manager_v1*)wl_registry_bind(r, name, &ext_session_lock_manager_v1_interface, 1);
+        else if (i == wl_output_interface.name) {
+            auto o = std::make_unique<Output>();
+            o->out = (wl_output*)wl_registry_bind(r, name, &wl_output_interface, std::min(ver, 3u));
+            if (lock) add_lock_surface(*o);  // monitor plugged in while locked
+            outputs.push_back(std::move(o));
+        } else if (i == wl_seat_interface.name && !seat) {
+            seat = (wl_seat*)wl_registry_bind(r, name, &wl_seat_interface, std::min(ver, 5u));
+            wl_seat_add_listener(seat, &seat_lis, nullptr);
+        }
+    },
+    .global_remove = [](void*, wl_registry*, uint32_t) {},
+};
+
+void selftest() {
+    std::string s = "pä";
+    pop_utf8(s);
+    assert(s == "p");  // removes a whole multi-byte character
+    s = "secret";
+    wipe(s);
+    assert(s.empty());
+    cairo_surface_t* img = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 5, 1);
+    auto* px = reinterpret_cast<uint32_t*>(cairo_image_surface_get_data(img));
+    px[2] = 0xff969696;  // one grey pixel in a black row
+    box_blur(img, 1);
+    assert(px[1] == 0x55323232 && px[2] == 0x55323232 && px[3] == 0x55323232 && px[0] == 0 && px[4] == 0);  // spread to neighbours only
+    cairo_surface_destroy(img);
+    auto rec = [](uint16_t status, uint64_t t) {
+        std::string r(64, '\0');
+        memcpy(r.data() + 54, &status, 2);
+        memcpy(r.data() + 56, &t, 8);
+        return r;
+    };
+    fl = Faillock{};
+    std::string tally = rec(1, 1000) + rec(1, 1500) + rec(0, 1600) + rec(1, 100);  // invalid and expired ones skipped
+    auto [n, last] = recent_failures(tally, 1700);
+    assert(n == 2 && last == 1500);
+    puts("selftest ok");
+}
+
+int main(int argc, char** argv) {
+    if (argc > 1 && std::string(argv[1]) == "--selftest") { selftest(); return 0; }
+    password.reserve(256);
+    load_theme();
+    S = ui_scale("lock");
+    read_faillock_conf();
+    std::error_code ec;
+    for (auto& e : std::filesystem::directory_iterator("/sys/class/power_supply", ec))
+        if (e.path().filename().string().starts_with("BAT")) { bat_dir = e.path(); break; }
+    read_battery();
+    mlock(password.data(), password.capacity());  // keep the typed password out of swap
+
+    dpy = wl_display_connect(nullptr);
+    if (!dpy) { fprintf(stderr, "nlock: cannot connect to wayland\n"); return 1; }
+    wl_registry_add_listener(wl_display_get_registry(dpy), &reg_lis, nullptr);
+    wl_display_roundtrip(dpy);
+    if (!comp || !shm || !lock_mgr) { fprintf(stderr, "nlock: compositor lacks ext-session-lock-v1\n"); return 1; }
+
+    lock = ext_session_lock_manager_v1_lock(lock_mgr);
+    ext_session_lock_v1_add_listener(lock, &lock_lis, nullptr);
+    for (auto& o : outputs) add_lock_surface(*o);
+
+    auth_efd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    try {
+        bus = sdbus::createSessionBusConnection();
+        mpris = sdbus::createProxy(*bus, sdbus::ServiceName{"org.mpris.MediaPlayer2.playerctld"}, sdbus::ObjectPath{"/org/mpris/MediaPlayer2"});
+        mpris->uponSignal("PropertiesChanged").onInterface("org.freedesktop.DBus.Properties")
+            .call([](const std::string&, const std::map<std::string, sdbus::Variant>&, const std::vector<std::string>&) { read_music(); });
+        read_music();
+        int efd = bus->getEventLoopPollData().eventFd;
+        if (efd >= 0) fcntl(efd, F_SETFL, fcntl(efd, F_GETFL) | O_NONBLOCK);
+    } catch (const sdbus::Error& e) { fprintf(stderr, "nlock: no session bus, music hidden: %s\n", e.what()); }
+
+    // ticks every second, aligned to the wall clock: redraws on a new minute, or for music progress
+    int clock_fd = timerfd_create(CLOCK_REALTIME, TFD_CLOEXEC | TFD_NONBLOCK);
+    itimerspec tick{{1, 0}, {time(nullptr) + 1, 0}};
+    timerfd_settime(clock_fd, TFD_TIMER_ABSTIME, &tick, nullptr);
+    time_t last_min = time(nullptr) / 60;
+
+    bool unlock = false;
+    while (running && !(unlock && locked)) {  // a correct password before "locked" waits for it
+        wl_display_dispatch_pending(dpy);
+        if (dirty) { dirty = false; for (auto& o : outputs) draw(*o); }
+        while (wl_display_prepare_read(dpy) != 0) wl_display_dispatch_pending(dpy);
+        wl_display_flush(dpy);
+        bus_pump();
+        auto pd = bus ? bus->getEventLoopPollData() : sdbus::IConnection::PollData{-1, 0, {}, -1};
+        pollfd fds[5] = {{wl_display_get_fd(dpy), POLLIN, 0}, {auth_efd, POLLIN, 0}, {clock_fd, POLLIN, 0},
+                         {pd.fd, pd.events, 0}, {pd.eventFd, POLLIN, 0}};
+        if (poll(fds, 5, bus ? pd.getPollTimeout() : -1) < 0) {
+            wl_display_cancel_read(dpy);
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (fds[0].revents & POLLIN) { if (wl_display_read_events(dpy) < 0) break; }
+        else wl_display_cancel_read(dpy);
+        if (fds[0].revents & (POLLERR | POLLHUP)) break;
+        uint64_t v;
+        if (fds[1].revents & POLLIN) {
+            (void)!read(auth_efd, &v, sizeof v);
+            checking = false;
+            if (auth_ok) unlock = true;
+            else { failed = true; dirty = true; }
+        }
+        if (fds[2].revents & POLLIN) {
+            (void)!read(clock_fd, &v, sizeof v);
+            if (time(nullptr) / 60 != last_min) { last_min = time(nullptr) / 60; dirty = true; }
+            read_battery();
+            if (armed_action >= 0 && time(nullptr) - armed_at > cfg.confirm_s) { armed_action = -1; dirty = true; }
+            if (lockout_minutes() > 0) dirty = true;  // keep the countdown fresh
+            if (mus.status == "Playing") { mus.pos += 1000000; dirty = true; }  // MPRIS never signals position
+        }
+        if (fds[4].revents & POLLIN) (void)!read(pd.eventFd, &v, sizeof v);  // drain the sdbus wakeup fd
+    }
+    if (unlock && locked) {
+        ext_session_lock_v1_unlock_and_destroy(lock);
+        wl_display_roundtrip(dpy);  // make sure the compositor got it before we exit
+    }
+    wipe(password);
+    return unlock ? 0 : 1;
+}

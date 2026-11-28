@@ -1,0 +1,1219 @@
+// nsettings: the niri-dots settings window (Mod+Comma). Runs only while open.
+// Sidebar of categories, cards of options; every change is saved to theme.conf at once and the running
+// programs, GTK apps and niri follow it live.
+//   nsettings apply   regenerate niri's include from theme.conf and reload niri (used after hand edits)
+#include <cairo.h>
+#include <gio/gio.h>
+#include <pango/pangocairo.h>
+#include <nlohmann/json.hpp>
+#include <sdbus-c++/sdbus-c++.h>
+#include <wayland-client.h>
+#include <xkbcommon/xkbcommon.h>
+#include "font.hpp"
+#include "image.hpp"
+#include "theme.hpp"
+#define namespace namespace_  // the generated header uses a C++ keyword as a parameter name
+#include "wlr-layer-shell-unstable-v1-client-protocol.h"
+#undef namespace
+
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cerrno>
+#include <cmath>
+#include <cstring>
+#include <filesystem>
+#include <functional>
+#include <set>
+#include <string>
+#include <strings.h>
+#include <vector>
+#include <fcntl.h>
+#include <linux/input-event-codes.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/file.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#ifndef NIRI_DOTS_VERSION
+#define NIRI_DOTS_VERSION "unknown"
+#endif
+
+using json = nlohmann::json;
+namespace fs = std::filesystem;
+
+// ── config: every text, text size and pixel size lives here (colours: common/theme.hpp) ──
+enum Page { APPEARANCE, FONTS, DISPLAY, BAR, WALLPAPER, NOTIFICATIONS, LOCK, ABOUT, PAGE_COUNT };
+constexpr int PROGRAM_COUNT = sizeof(theme_programs) / sizeof(*theme_programs);
+constexpr int MODULE_COUNT = sizeof(bar_modules) / sizeof(*bar_modules);
+
+struct Strings {
+    std::string title = "Settings";
+    std::string pages[PAGE_COUNT] = {"Appearance", "Fonts", "Display", "Bar", "Wallpaper", "Notifications", "Lock & idle", "About"};
+    std::string icons[PAGE_COUNT] = {"󰏘", "󰛖", "󰍹", "󰕮", "󰸉", "󰂚", "󰌾", "󰋽"};
+    // appearance
+    std::string theme_card = "Theme", mode = "Mode", mode_desc = "Also switches GTK apps";
+    std::string modes[2] = {"Dark", "Light"};
+    std::string accent = "Accent colour", accent_desc = "Focus ring, highlights, active items";
+    std::string size_card = "Size", everything = "Interface size", everything_desc = "Scales every niri-dots program";
+    std::string programs[PROGRAM_COUNT] = {"Bar & popups", "Notifications", "Launcher", "Clipboard", "Wallpaper picker",
+                                           "Lock screen", "Power menu", "Screenshot hints", "Settings"};
+    std::string reset = "Reset", reset_sizes = "Reset all sizes";
+    // fonts
+    std::string font_card = "Font", family = "Family", text_size = "Text size", text_size_desc = "On top of the interface size";
+    std::string weight = "Weight", preview_card = "Preview";
+    std::string weights[4] = {"Light", "Regular", "Medium", "Bold"};
+    const char* weight_keys[4] = {"light", "regular", "medium", "bold"};
+    std::string preview1 = "The quick brown fox jumps over the lazy dog", preview2 = "0123456789  ·  Sat 28 Nov  10:42  󰕾 45%  󰖩 Home";
+    // display
+    std::string builtin = "Built-in display", external = "External display";
+    std::string resolution = "Resolution", disp_scale = "Scale", vrr = "Adaptive sync", vrr_desc = "Variable refresh rate";
+    std::string enabled = "Enabled";
+    std::string arrange_card = "Multiple displays", arrange = "Mode", position = "External display is";
+    std::string arrange_modes[4] = {"Extend", "External only", "Laptop only", "Mirror"};
+    std::string positions[4] = {"Left", "Right", "Above", "Below"};
+    std::string no_external = "No external display connected", ports = "Ports: ";
+    std::string no_mirror = "Mirror needs wl-mirror: niri can't duplicate displays itself";
+    std::string mode_fmt = "%d × %d  ·  %.0f Hz";
+    // bar
+    std::string bar_card = "Style", bar_style = "Bar style", items_card = "Items";
+    std::string styles[3] = {"Fixed", "Floating", "Minimal"};
+    const char* style_keys[3] = {"fixed", "floating", "minimal"};
+    std::string modules[MODULE_COUNT] = {"Workspaces", "Music", "Clock", "Network speed", "Data usage", "Volume",
+                                         "Brightness", "Network", "Bluetooth", "Notifications", "Power mode", "Battery"};
+    // wallpaper
+    std::string wall_card = "Current wallpaper", change_wall = "Change…", no_wall = "No wallpaper set";
+    // notifications
+    std::string notif_card = "Notifications", dnd = "Do not disturb", dnd_desc = "Only critical notifications appear";
+    std::string history = "History", history_fmt = "%u notifications", clear = "Clear";
+    // lock
+    std::string lock_card = "Locking", lock_after = "Lock after idle", lock_sleep = "Lock before sleep";
+    std::string screen_off = "Turn screen off after", screen_off_desc = "Any key or mouse move wakes it";
+    std::string lock_sleep_desc = "Also when the lid closes", lock_now = "Lock now", never = "Never", minutes_fmt = "%d min";
+    // about
+    std::string about_card = "niri-dots", version = "Version", niri = "niri", theme_file = "Theme file";
+    std::string programs_card = "Programs", running = "running", stopped = "not running";
+    std::string daemons[5] = {"nbar", "nnotify", "nwall", "nidle", "nclip"};
+    std::string hint = "↑↓ move   ←→ change   Esc back";
+    std::string search = "󰍉", chevron = "󰅀";
+} txt;
+
+struct Config {
+    int win_w = 900, win_h = 620;        // logical size of the window
+    int sidebar_w = 230, side_pad = 14, nav_h = 40, nav_gap = 4;
+    int pad = 32, gap = 24;              // content padding, space between cards
+    int card_radius = 14, row_h = 58, row_pad = 18, header_h = 32, line_w = 1, radius = 18, nav_radius = 10;
+    double title_pt = 15, page_pt = 21, header_pt = 9.5, label_pt = 10.5, desc_pt = 8.5, value_pt = 9.5, icon_pt = 13;
+    double preview_big = 1.3;            // font preview headline, relative to label_pt
+    int slider_w = 220, value_w = 52, knob = 18, track_h = 4;
+    int switch_w = 42, switch_h = 24, switch_inset = 3;
+    int seg_h = 32, seg_pad = 14, swatch = 26, swatch_gap = 10;
+    int btn_h = 32, btn_pad = 16, choice_w = 240;
+    int pop_row_h = 34, pop_rows = 8, pop_pad = 6;
+    int preview_h = 220;                 // wallpaper preview
+    int ring_w = 2;                      // keyboard focus ring
+    double scroll_step = 48;
+    double card_alpha_dark = 0.55, card_alpha_light = 0.7, sidebar_alpha_dark = 0.9;
+    double size_min = 0.5, size_max = 2.0, size_step = 0.05;   // sliders for interface / app sizes
+    double text_min = 0.7, text_max = 2.0;
+    std::vector<uint32_t> accents = {0x7aa2f7, 0xbb9af7, 0x7dcfff, 0x9ece6a, 0xe0af68, 0xff9e64, 0xf7768e, 0xc0caf5};
+    std::vector<double> display_scales = {0.75, 1.0, 1.25, 1.5, 1.75, 2.0};
+    std::vector<int> lock_minutes = {0, 1, 2, 3, 5, 10, 15, 30, 60};   // 0 = never
+    std::vector<std::string> builtin_prefixes = {"eDP", "LVDS", "DSI"};
+    std::string drm_sys = "/sys/class/drm";
+} cfg;
+
+// ── small helpers ────────────────────────────────────────────────────────────
+json niri(const json& req) {
+    const char* p = getenv("NIRI_SOCKET");
+    int fd = p ? socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0) : -1;
+    sockaddr_un a{};
+    a.sun_family = AF_UNIX;
+    if (p) strncpy(a.sun_path, p, sizeof a.sun_path - 1);
+    std::string reply;
+    if (fd >= 0 && connect(fd, (sockaddr*)&a, sizeof a) == 0) {
+        std::string s = req.dump() + "\n";
+        if (write(fd, s.data(), s.size()) == ssize_t(s.size())) {
+            char b[65536];
+            for (ssize_t n; reply.find('\n') == std::string::npos && (n = read(fd, b, sizeof b)) > 0;) reply.append(b, n);
+        }
+    }
+    if (fd >= 0) close(fd);
+    return json::parse(reply, nullptr, false);
+}
+
+void niri_spawn(const std::vector<std::string>& cmd) { niri({{"Action", {{"Spawn", {{"command", cmd}}}}}}); }
+
+bool running_process(const std::string& name) {
+    std::error_code ec;
+    for (auto& e : fs::directory_iterator("/proc", ec)) {
+        std::ifstream f(e.path() / "comm");
+        std::string c;
+        if (std::getline(f, c) && c == name) return true;
+    }
+    return false;
+}
+
+// GTK apps follow the mode: colour-scheme and the -dark variant of the GTK theme when one exists.
+void set_gtk_mode(bool light) {
+    GSettingsSchemaSource* src = g_settings_schema_source_get_default();
+    GSettingsSchema* sch = src ? g_settings_schema_source_lookup(src, "org.gnome.desktop.interface", TRUE) : nullptr;
+    if (!sch) return;
+    bool ok = g_settings_schema_has_key(sch, "color-scheme") && g_settings_schema_has_key(sch, "gtk-theme");
+    g_settings_schema_unref(sch);
+    if (!ok) return;
+    GSettings* g = g_settings_new("org.gnome.desktop.interface");
+    g_settings_set_string(g, "color-scheme", light ? "prefer-light" : "prefer-dark");
+    gchar* cur = g_settings_get_string(g, "gtk-theme");
+    std::string t = cur;
+    g_free(cur);
+    bool dark_name = t.size() > 5 && t.ends_with("-dark");
+    std::string want = light ? (dark_name ? t.substr(0, t.size() - 5) : t) : (dark_name ? t : t + "-dark");
+    bool exists = false;
+    std::vector<std::string> dirs = {data_home() + "/themes", home_dir() + "/.themes"};
+    for (auto& d : data_dirs()) dirs.push_back(d + "/themes");
+    for (auto& d : dirs) exists = exists || fs::is_directory(d + "/" + want);
+    if (exists && want != t) g_settings_set_string(g, "gtk-theme", want.c_str());
+    g_settings_sync();
+    g_object_unref(g);
+}
+
+// Save the theme, regenerate niri's include and reload it. The bar does the same on its own; doing it here
+// too keeps niri in step when the bar isn't running.
+void commit() {
+    save_theme();
+    write_niri_theme();
+    niri_reload();
+}
+
+// ── data the pages show ──────────────────────────────────────────────────────
+struct Output {
+    std::string name, title;
+    bool builtin;
+    std::vector<std::array<int, 3>> modes;  // width, height, refresh mHz
+    int current = -1;
+    double scale = 1, lw = 0, lh = 0;       // logical size
+    bool vrr_supported = false;
+};
+std::vector<Output> outputs;
+std::vector<std::string> ports;  // connector names that exist on this machine
+std::vector<std::string> families;
+std::string niri_version;
+bool dnd = false;
+uint32_t notif_count = 0;
+std::unique_ptr<sdbus::IConnection> sbus;
+std::unique_ptr<sdbus::IProxy> notifd;
+cairo_surface_t* wall_preview;
+std::string wall_path;
+
+bool is_builtin(const std::string& n) {
+    for (auto& p : cfg.builtin_prefixes) if (n.starts_with(p)) return true;
+    return false;
+}
+
+void read_outputs() {
+    outputs.clear();
+    json r = niri("Outputs");
+    if (r.is_object() && r.contains("Ok"))
+        for (auto& [name, o] : r["Ok"]["Outputs"].items()) {
+            Output out{name, o.value("make", "") + " " + o.value("model", ""), is_builtin(name)};
+            for (auto& m : o["modes"]) out.modes.push_back({m["width"], m["height"], m["refresh_rate"]});
+            if (o["current_mode"].is_number()) out.current = o["current_mode"];
+            if (o["logical"].is_object()) {
+                out.scale = o["logical"]["scale"];
+                out.lw = o["logical"]["width"];
+                out.lh = o["logical"]["height"];
+            }
+            out.vrr_supported = o.value("vrr_supported", false);
+            outputs.push_back(out);
+        }
+    std::sort(outputs.begin(), outputs.end(), [](auto& a, auto& b) { return a.builtin != b.builtin ? a.builtin : a.name < b.name; });
+    ports.clear();
+    std::error_code ec;
+    for (auto& e : fs::directory_iterator(cfg.drm_sys, ec)) {  // card1-HDMI-A-1 → HDMI-A-1
+        std::string n = e.path().filename();
+        size_t d = n.find('-');
+        if (n.rfind("card", 0) != 0 || d == std::string::npos) continue;
+        std::string port = n.substr(d + 1);
+        if (!is_builtin(port) && port.find("Writeback") == std::string::npos) ports.push_back(port);
+    }
+    std::sort(ports.begin(), ports.end());
+    ports.erase(std::unique(ports.begin(), ports.end()), ports.end());
+}
+
+void read_families() {
+    PangoFontFamily** fams;
+    int n;
+    pango_font_map_list_families(pango_cairo_font_map_get_default(), &fams, &n);
+    std::set<std::string> names;
+    for (int i = 0; i < n; i++) names.insert(pango_font_family_get_name(fams[i]));
+    g_free(fams);
+    families.assign(names.begin(), names.end());
+    std::sort(families.begin(), families.end(), [](auto& a, auto& b) { return strcasecmp(a.c_str(), b.c_str()) < 0; });
+}
+
+void read_notifications() {
+    try {
+        if (!sbus) {
+            sbus = sdbus::createSessionBusConnection();
+            notifd = sdbus::createProxy(*sbus, sdbus::ServiceName{"org.freedesktop.Notifications"}, sdbus::ObjectPath{"/org/freedesktop/Notifications"});
+        }
+        bool up = false;  // ask only a running daemon, so opening settings doesn't start it
+        auto dbus = sdbus::createProxy(*sbus, sdbus::ServiceName{"org.freedesktop.DBus"}, sdbus::ObjectPath{"/org/freedesktop/DBus"});
+        dbus->callMethod("NameHasOwner").onInterface("org.freedesktop.DBus").withArguments(std::string("org.freedesktop.Notifications")).storeResultsTo(up);
+        if (up) notifd->callMethod("State").onInterface("org.niridots.Notifications").storeResultsTo(dnd, notif_count);
+    } catch (const sdbus::Error& e) { fprintf(stderr, "nsettings: notifications: %s\n", e.what()); }
+}
+
+void notif_call(const char* method, bool arg = false) {
+    try {
+        if (std::string(method) == "SetDnd") notifd->callMethod(method).onInterface("org.niridots.Notifications").withArguments(arg);
+        else notifd->callMethod(method).onInterface("org.niridots.Notifications");
+    } catch (const sdbus::Error& e) { fprintf(stderr, "nsettings: notifications: %s\n", e.what()); }
+    read_notifications();
+}
+
+void read_wallpaper(int w, int h) {
+    std::ifstream f(state_home() + "/nwall/current");
+    std::getline(f, wall_path);
+    if (wall_preview) cairo_surface_destroy(wall_preview);
+    wall_preview = wall_path.empty() ? nullptr : to_cover(load_image(wall_path, w), w, h);
+}
+
+// ── immediate-mode widgets: every frame re-registers what can be clicked or focused ──
+struct Hit {
+    double x0, y0, x1, y1;
+    int id;  // focus id, -1 = mouse only
+    std::function<void(double, double)> press;
+    std::function<void(double, double)> drag;  // while the button is held (sliders)
+    std::function<void(int)> step;             // ←/→ when focused
+    std::function<void()> activate;            // Enter / Space when focused
+    bool disabled = false;
+};
+std::vector<Hit> hits;
+int next_id, focus_id = -1;
+bool content_focus;   // false: the sidebar has the keyboard
+Page page = APPEARANCE;
+double scroll, content_h;
+double focus_y0, focus_y1;  // focused widget, to scroll it into view
+std::function<void(double, double)> dragging;
+bool dirty = true, running = true;
+
+struct Popover {
+    bool open = false, filterable = false;
+    std::vector<std::string> items;
+    std::vector<int> shown;
+    int sel = 0;
+    double x = 0, y = 0, w = 0, scroll = 0;
+    std::string filter;
+    std::function<void(int)> pick;
+} pop;
+
+int W, H, BW, BH;  // logical size, buffer pixels
+double S = 1;
+cairo_t* cr;
+PangoLayout* L;
+
+std::pair<int, int> text_size(const std::string& s) {
+    pango_layout_set_text(L, s.c_str(), -1);
+    int w, h;
+    pango_layout_get_pixel_size(L, &w, &h);
+    return {w, h};
+}
+
+// align: 0 left, 1 centre, 2 right; vertically centred in [y, y+h]
+int text(double x, double y, double h, const std::string& s, uint32_t c, int align = 0, int maxw = -1) {
+    pango_layout_set_width(L, maxw > 0 ? maxw * PANGO_SCALE : -1);
+    pango_layout_set_ellipsize(L, maxw > 0 ? PANGO_ELLIPSIZE_END : PANGO_ELLIPSIZE_NONE);
+    auto [w, th] = text_size(s);
+    rgb(cr, c);
+    cairo_move_to(cr, align == 0 ? x : align == 1 ? x - w / 2.0 : x - w, y + (h - th) / 2.0);
+    pango_cairo_show_layout(cr, L);
+    pango_layout_set_width(L, -1);
+    return w;
+}
+
+void fill(uint32_t c, double alpha = 1) {
+    cairo_set_source_rgba(cr, (c >> 16 & 255) / 255.0, (c >> 8 & 255) / 255.0, (c & 255) / 255.0, alpha);
+    cairo_fill(cr);
+}
+
+void add_hit(Hit h, bool focusable = true) {
+    h.id = focusable && !h.disabled ? next_id++ : -1;
+    if (h.id >= 0 && h.id == focus_id && content_focus) {
+        double r = cfg.ring_w * 2;
+        round_rect(cr, h.x0 - r, h.y0 - r, h.x1 - h.x0 + 2 * r, h.y1 - h.y0 + 2 * r, cfg.nav_radius);
+        rgb(cr, pal.accent);
+        cairo_set_line_width(cr, cfg.ring_w);
+        cairo_stroke(cr);
+        focus_y0 = h.y0;
+        focus_y1 = h.y1;
+    }
+    if (h.disabled) h.press = nullptr, h.drag = nullptr, h.step = nullptr, h.activate = nullptr;
+    hits.push_back(std::move(h));
+}
+
+// value in [lo, hi]; changes live while dragging, saves on release (or on every key step)
+void slider(double right, double y, double v, double lo, double hi, double step, const std::string& label,
+            std::function<void(double)> set, bool disabled = false) {
+    double w = cfg.slider_w, x = right - cfg.value_w - w, cy = y + cfg.row_h / 2.0, r = cfg.knob / 2.0;
+    double t = std::clamp((v - lo) / (hi - lo), 0.0, 1.0);
+    round_rect(cr, x, cy - cfg.track_h / 2.0, w, cfg.track_h, cfg.track_h / 2.0);
+    fill(pal.border);
+    round_rect(cr, x, cy - cfg.track_h / 2.0, std::max<double>(cfg.track_h, w * t), cfg.track_h, cfg.track_h / 2.0);
+    fill(disabled ? pal.muted : pal.accent);
+    cairo_arc(cr, x + w * t, cy, r, 0, 2 * M_PI);
+    fill(disabled ? pal.muted : pal.text);
+    set_font(L, cfg.value_pt);
+    text(right, y, cfg.row_h, label, disabled ? pal.muted : pal.text, 2);
+    auto at = [=](double px) { return std::clamp(std::round((lo + (px - x) / w * (hi - lo)) / step) * step, lo, hi); };
+    add_hit({x - r, cy - r, x + w + r, cy + r, 0,
+             [=](double px, double) { set(at(px)); },
+             [=](double px, double) { set(at(px)); },
+             [=](int dir) { set(std::clamp(std::round((v + dir * step) / step) * step, lo, hi)); commit(); },
+             nullptr, disabled});
+}
+
+void toggle(double right, double y, bool on, std::function<void(bool)> set, bool disabled = false) {
+    double x = right - cfg.switch_w, sy = y + (cfg.row_h - cfg.switch_h) / 2.0, r = cfg.switch_h / 2.0;
+    round_rect(cr, x, sy, cfg.switch_w, cfg.switch_h, r);
+    fill(on && !disabled ? pal.accent : pal.border);
+    cairo_arc(cr, on ? x + cfg.switch_w - r : x + r, sy + r, r - cfg.switch_inset, 0, 2 * M_PI);
+    fill(disabled ? pal.muted : on ? pal.surface : pal.text);
+    add_hit({x, sy, x + cfg.switch_w, sy + cfg.switch_h, 0, [=](double, double) { set(!on); }, nullptr,
+             [=](int dir) { if ((dir > 0) != on) set(dir > 0); }, [=] { set(!on); }, disabled});
+}
+
+void segmented(double right, double y, const std::vector<std::string>& opts, int sel, std::function<void(int)> pick,
+               std::vector<bool> disabled = {}) {
+    set_font(L, cfg.value_pt);
+    std::vector<int> ws;
+    double total = 0;
+    for (auto& o : opts) { ws.push_back(text_size(o).first + 2 * cfg.seg_pad); total += ws.back(); }
+    double x = right - total, sy = y + (cfg.row_h - cfg.seg_h) / 2.0;
+    round_rect(cr, x, sy, total, cfg.seg_h, cfg.seg_h / 2.0);
+    fill(pal.border, 0.6);
+    double cx = x;
+    bool all_off = true;
+    for (size_t i = 0; i < opts.size(); i++) {
+        bool off = i < disabled.size() && disabled[i];
+        all_off = all_off && off;
+        if (int(i) == sel) {
+            round_rect(cr, cx + 2, sy + 2, ws[i] - 4, cfg.seg_h - 4, (cfg.seg_h - 4) / 2.0);
+            fill(pal.accent);
+        }
+        set_font(L, cfg.value_pt, int(i) == sel);
+        text(cx + ws[i] / 2.0, sy, cfg.seg_h, opts[i], int(i) == sel ? pal.surface : off ? pal.muted : pal.text, 1);
+        if (!off) add_hit({cx, sy, cx + ws[i], sy + cfg.seg_h, 0, [=](double, double) { pick(int(i)); }, nullptr, nullptr, nullptr}, false);
+        cx += ws[i];
+    }
+    // one keyboard stop for the whole control: ←/→ walk the enabled options (no press: the segments take clicks)
+    add_hit({x, sy, x + total, sy + cfg.seg_h, 0, nullptr, nullptr, [=](int dir) {
+                 int n = opts.size(), start = sel < 0 ? (dir > 0 ? n - 1 : 0) : sel;
+                 for (int i = (start + dir + n) % n; i != start; i = (i + dir + n) % n)
+                     if (!(size_t(i) < disabled.size() && disabled[i])) { pick(i); return; }
+             }, nullptr, all_off});
+}
+
+void button(double right, double y, const std::string& label, std::function<void()> click, bool accent = false) {
+    set_font(L, cfg.value_pt, true);
+    double w = text_size(label).first + 2 * cfg.btn_pad, x = right - w, by = y + (cfg.row_h - cfg.btn_h) / 2.0;
+    round_rect(cr, x, by, w, cfg.btn_h, cfg.btn_h / 2.0);
+    fill(accent ? pal.accent : pal.border);
+    text(x + w / 2, by, cfg.btn_h, label, accent ? pal.surface : pal.text, 1);
+    add_hit({x, by, x + w, by + cfg.btn_h, 0, [=](double, double) { click(); }, nullptr, nullptr, click});
+}
+
+void open_pop(double x, double y, double w, std::vector<std::string> items, int sel, bool filterable, std::function<void(int)> pick) {
+    pop.open = true;
+    pop.filterable = filterable;
+    pop.items = std::move(items);
+    pop.shown.clear();
+    for (size_t i = 0; i < pop.items.size(); i++) pop.shown.push_back(int(i));
+    pop.sel = sel >= 0 && sel < int(pop.items.size()) ? sel : 0;
+    pop.x = x; pop.y = y; pop.w = w;
+    pop.scroll = std::max(0, pop.sel - cfg.pop_rows / 2) * double(cfg.pop_row_h);
+    pop.filter.clear();
+    pop.pick = std::move(pick);
+}
+
+void choice(double right, double y, const std::string& label, std::vector<std::string> items, int sel,
+            bool filterable, std::function<void(int)> pick, bool disabled = false) {
+    double w = cfg.choice_w, x = right - w, by = y + (cfg.row_h - cfg.btn_h) / 2.0;
+    round_rect(cr, x, by, w, cfg.btn_h, cfg.nav_radius);
+    fill(pal.border, disabled ? 0.4 : 1);
+    set_font(L, cfg.value_pt);
+    text(x + cfg.btn_pad, by, cfg.btn_h, label, disabled ? pal.muted : pal.text, 0, int(w - 2 * cfg.btn_pad - cfg.icon_pt * 2));
+    text(right - cfg.btn_pad, by, cfg.btn_h, txt.chevron, pal.muted, 2);
+    auto open = [=] { open_pop(x, by + cfg.btn_h + cfg.pop_pad, w, items, sel, filterable, pick); };
+    add_hit({x, by, right, by + cfg.btn_h, 0, [=](double, double) { open(); }, nullptr,
+             [=](int dir) { pick(std::clamp(sel + dir, 0, int(items.size()) - 1)); }, open, disabled});
+}
+
+// ── page layout: cards with rows ─────────────────────────────────────────────
+double cy, cx0, cx1;  // layout cursor and content column
+
+double card(const std::string& title, int rows, double extra = 0) {
+    set_font(L, cfg.header_pt, true);
+    text(cx0 + cfg.row_pad, cy, cfg.header_h, title, pal.muted);
+    cy += cfg.header_h;
+    double h = rows * cfg.row_h + extra, top = cy;
+    round_rect(cr, cx0, top, cx1 - cx0, h, cfg.card_radius);
+    fill(pal.background, theme.mode == "light" ? cfg.card_alpha_light : cfg.card_alpha_dark);
+    for (int i = 1; i < rows; i++) {  // separators between rows
+        cairo_rectangle(cr, cx0 + cfg.row_pad, top + i * cfg.row_h, cx1 - cx0 - 2 * cfg.row_pad, cfg.line_w);
+        fill(pal.border);
+    }
+    cy += h + cfg.gap;
+    return top;
+}
+
+// Row label (and optional description) on the left; returns the right edge for the control.
+double label(double y, const std::string& l, const std::string& desc = "", bool disabled = false) {
+    set_font(L, cfg.label_pt);
+    if (desc.empty()) text(cx0 + cfg.row_pad, y, cfg.row_h, l, disabled ? pal.muted : pal.text);
+    else {
+        auto [w, lh] = text_size(l);
+        set_font(L, cfg.desc_pt);
+        auto [dw, dh] = text_size(desc);
+        double top = y + (cfg.row_h - lh - dh) / 2.0;
+        set_font(L, cfg.label_pt);
+        text(cx0 + cfg.row_pad, top, lh, l, disabled ? pal.muted : pal.text);
+        set_font(L, cfg.desc_pt);
+        text(cx0 + cfg.row_pad, top + lh, dh, desc, pal.muted);
+    }
+    return cx1 - cfg.row_pad;
+}
+
+std::string pct(double v) { return std::to_string(int(std::round(v * 100))) + "%"; }
+
+void page_appearance() {
+    double t = card(txt.theme_card, 2);
+    double r = label(t, txt.mode, txt.mode_desc);
+    segmented(r, t, {txt.modes[0], txt.modes[1]}, theme.mode == "light", [](int i) {
+        apply_mode(i ? "light" : "dark");
+        set_gtk_mode(i);
+        commit();
+    });
+    double y = t + cfg.row_h;
+    r = label(y, txt.accent, txt.accent_desc);
+    double n = cfg.accents.size(), rad = cfg.swatch / 2.0, sc = y + cfg.row_h / 2.0;
+    for (size_t i = 0; i < cfg.accents.size(); i++) {
+        double sx = r - (n - i) * (cfg.swatch + cfg.swatch_gap) + cfg.swatch_gap + rad;
+        cairo_arc(cr, sx, sc, rad - cfg.ring_w - 1, 0, 2 * M_PI);
+        fill(cfg.accents[i]);
+        if (cfg.accents[i] == pal.accent) {
+            cairo_arc(cr, sx, sc, rad, 0, 2 * M_PI);
+            rgb(cr, pal.text);
+            cairo_set_line_width(cr, cfg.ring_w);
+            cairo_stroke(cr);
+        }
+        uint32_t c = cfg.accents[i];
+        add_hit({sx - rad, sc - rad, sx + rad, sc + rad, 0, [c](double, double) { pal.accent = c; commit(); }, nullptr, nullptr, nullptr}, false);
+    }
+    double x0 = r - n * (cfg.swatch + cfg.swatch_gap) + cfg.swatch_gap;
+    add_hit({x0, sc - rad, r, sc + rad, 0, nullptr, nullptr, [](int dir) {  // keyboard: walk the swatches
+                 int k = cfg.accents.size(), i = int(std::find(cfg.accents.begin(), cfg.accents.end(), pal.accent) - cfg.accents.begin());
+                 pal.accent = cfg.accents[((i < k ? i + dir : 0) % k + k) % k];
+                 commit();
+             }, nullptr});
+
+    t = card(txt.size_card, PROGRAM_COUNT + 2);
+    r = label(t, txt.everything, txt.everything_desc);
+    slider(r, t, theme.scale, cfg.size_min, cfg.size_max, cfg.size_step, pct(theme.scale), [](double v) { theme.scale = v; dirty = true; });
+    for (int i = 0; i < PROGRAM_COUNT; i++) {
+        double ry = t + (i + 1) * cfg.row_h;
+        std::string key = theme_programs[i];
+        double v = theme.scales.count(key) ? theme.scales[key] : 1.0;
+        r = label(ry, txt.programs[i]);
+        slider(r, ry, v, cfg.size_min, cfg.size_max, cfg.size_step, pct(v), [key](double nv) { theme.scales[key] = nv; dirty = true; });
+    }
+    double ry = t + (PROGRAM_COUNT + 1) * cfg.row_h;
+    r = label(ry, txt.reset_sizes);
+    button(r, ry, txt.reset, [] { theme.scale = 1; theme.scales.clear(); commit(); });
+}
+
+void page_fonts() {
+    double t = card(txt.font_card, 3);
+    double r = label(t, txt.family);
+    int sel = int(std::find(families.begin(), families.end(), theme.font) - families.begin());
+    choice(r, t, theme.font, families, sel < int(families.size()) ? sel : -1, true, [](int i) { theme.font = families[i]; commit(); });
+    double y = t + cfg.row_h;
+    r = label(y, txt.text_size, txt.text_size_desc);
+    slider(r, y, theme.font_scale, cfg.text_min, cfg.text_max, cfg.size_step, pct(theme.font_scale), [](double v) { theme.font_scale = v; dirty = true; });
+    y += cfg.row_h;
+    r = label(y, txt.weight);
+    int w = 1;
+    for (int i = 0; i < 4; i++) if (theme.font_weight == txt.weight_keys[i]) w = i;
+    segmented(r, y, {txt.weights[0], txt.weights[1], txt.weights[2], txt.weights[3]}, w, [](int i) { theme.font_weight = txt.weight_keys[i]; commit(); });
+
+    t = card(txt.preview_card, 2);
+    int maxw = int(cx1 - cx0 - 2 * cfg.row_pad);
+    set_font(L, cfg.label_pt * cfg.preview_big);
+    text(cx0 + cfg.row_pad, t, cfg.row_h, txt.preview1, pal.text, 0, maxw);
+    set_font(L, cfg.label_pt);
+    text(cx0 + cfg.row_pad, t + cfg.row_h, cfg.row_h, txt.preview2, pal.muted, 0, maxw);
+}
+
+std::string mode_label(const std::array<int, 3>& m) {
+    char b[64];
+    snprintf(b, sizeof b, txt.mode_fmt.c_str(), m[0], m[1], m[2] / 1000.0);
+    return b;
+}
+
+std::string mode_key(const std::array<int, 3>& m) {  // niri's mode string
+    char b[64];
+    snprintf(b, sizeof b, "%dx%d@%.3f", m[0], m[1], m[2] / 1000.0);
+    return b;
+}
+
+// Puts the external display next to the built-in one: 0 left, 1 right, 2 above, 3 below.
+void place_external(int where) {
+    Output *in = nullptr, *ex = nullptr;
+    for (auto& o : outputs) (o.builtin ? in : ex) = &o;
+    if (!in || !ex) return;
+    int iw = int(in->lw), ih = int(in->lh), ew = int(ex->lw), eh = int(ex->lh);
+    int x = where == 0 ? -ew : where == 1 ? iw : 0, y = where == 2 ? -eh : where == 3 ? ih : 0;
+    theme.outputs[in->name].position = "0,0";
+    theme.outputs[ex->name].position = std::to_string(x) + "," + std::to_string(y);
+}
+
+int external_position() {
+    for (auto& o : outputs) {
+        if (o.builtin || !theme.outputs.count(o.name)) continue;
+        const std::string& p = theme.outputs[o.name].position;
+        size_t c = p.find(',');
+        int x = atoi(p.c_str()), y = c == std::string::npos ? 0 : atoi(p.c_str() + c + 1);
+        return x < 0 ? 0 : y < 0 ? 2 : y > 0 ? 3 : 1;
+    }
+    return 1;
+}
+
+void apply_display() {
+    commit();
+    read_outputs();
+}
+
+void output_card(const Output& o) {
+    std::string name = o.name;
+    OutputPref& p = theme.outputs[name];
+    bool can_disable = !o.builtin;
+    int rows = 2 + (o.vrr_supported ? 1 : 0) + (can_disable ? 1 : 0);
+    double t = card((o.builtin ? txt.builtin : txt.external) + "  ·  " + o.title + "  (" + name + ")", rows);
+    double y = t, r;
+    if (can_disable) {
+        r = label(y, txt.enabled);
+        toggle(r, y, p.enabled, [name](bool on) { theme.outputs[name].enabled = on; apply_display(); });
+        y += cfg.row_h;
+    }
+    r = label(y, txt.resolution);
+    std::vector<std::string> labels;
+    for (auto& m : o.modes) labels.push_back(mode_label(m));
+    auto modes = o.modes;
+    choice(r, y, o.current >= 0 ? labels[o.current] : "", labels, o.current, false,
+           [name, modes](int i) { theme.outputs[name].mode = mode_key(modes[i]); apply_display(); });
+    y += cfg.row_h;
+    r = label(y, txt.disp_scale);
+    std::vector<std::string> sl;
+    int si = -1;
+    for (size_t i = 0; i < cfg.display_scales.size(); i++) {
+        sl.push_back(pct(cfg.display_scales[i]));
+        if (std::abs(cfg.display_scales[i] - o.scale) < 0.01) si = int(i);
+    }
+    choice(r, y, pct(o.scale), sl, si, false, [name](int i) { theme.outputs[name].scale = cfg.display_scales[i]; apply_display(); });
+    y += cfg.row_h;
+    if (o.vrr_supported) {
+        r = label(y, txt.vrr, txt.vrr_desc);
+        toggle(r, y, p.vrr, [name](bool on) { theme.outputs[name].vrr = on; apply_display(); });
+    }
+}
+
+void page_display() {
+    const Output *in = nullptr, *ex = nullptr;
+    for (auto& o : outputs) (o.builtin ? in : ex) = &o;
+    auto list = outputs;  // the cards may re-read outputs while drawing
+    for (auto& o : list) output_card(o);
+    bool has_ext = ex != nullptr;
+    if (!has_ext) {  // nothing plugged in: keep the options visible, greyed out
+        double t = card(txt.external, 1);
+        std::string p;
+        for (auto& port : ports) p += (p.empty() ? "" : ", ") + port;
+        label(t, txt.no_external, txt.ports + p, true);
+    }
+    double t = card(txt.arrange_card, 2);
+    double r = label(t, txt.arrange, has_ext ? txt.no_mirror : "", !has_ext);
+    int mode = 0;
+    std::string in_name = in ? in->name : "", ex_name = ex ? ex->name : "";
+    if (has_ext && in) {
+        bool in_on = !theme.outputs.count(in_name) || theme.outputs[in_name].enabled;
+        bool ex_on = !theme.outputs.count(ex_name) || theme.outputs[ex_name].enabled;
+        mode = !in_on ? 1 : !ex_on ? 2 : 0;
+    }
+    std::vector<std::string> modes(txt.arrange_modes, txt.arrange_modes + 4);
+    std::vector<bool> off = {!has_ext, !has_ext, !has_ext, true};  // mirror: niri can't
+    segmented(r, t, modes, has_ext ? mode : -1, [in_name, ex_name](int i) {
+        if (in_name.empty() || ex_name.empty()) return;
+        theme.outputs[in_name].enabled = i != 1;
+        theme.outputs[ex_name].enabled = i != 2;
+        if (i == 0) place_external(external_position());
+        apply_display();
+    }, off);
+    double y = t + cfg.row_h;
+    bool pos_ok = has_ext && mode == 0;
+    r = label(y, txt.position, "", !pos_ok);
+    std::vector<std::string> ps(txt.positions, txt.positions + 4);
+    segmented(r, y, ps, pos_ok ? external_position() : -1, [](int i) { place_external(i); apply_display(); }, std::vector<bool>(4, !pos_ok));
+}
+
+void page_bar() {
+    double t = card(txt.bar_card, 1);
+    double r = label(t, txt.bar_style);
+    int s = 0;
+    for (int i = 0; i < 3; i++) if (theme.bar_style == txt.style_keys[i]) s = i;
+    segmented(r, t, {txt.styles[0], txt.styles[1], txt.styles[2]}, s, [](int i) { theme.bar_style = txt.style_keys[i]; commit(); });
+    t = card(txt.items_card, MODULE_COUNT);
+    for (int i = 0; i < MODULE_COUNT; i++) {
+        double y = t + i * cfg.row_h;
+        r = label(y, txt.modules[i]);
+        std::string key = bar_modules[i];
+        toggle(r, y, bar_shows(key), [key](bool on) { theme.bar_show[key] = on; commit(); });
+    }
+}
+
+void page_wallpaper() {
+    double pw = cx1 - cx0 - 2 * cfg.row_pad;
+    double t = card(txt.wall_card, 1, cfg.preview_h + cfg.row_pad);
+    if (!wall_preview || cairo_image_surface_get_width(wall_preview) != int(pw * S)) read_wallpaper(int(pw * S), int(cfg.preview_h * S));
+    double px = cx0 + cfg.row_pad, py = t + cfg.row_pad;
+    cairo_save(cr);
+    round_rect(cr, px, py, pw, cfg.preview_h, cfg.nav_radius);
+    cairo_clip(cr);
+    if (wall_preview) {
+        cairo_translate(cr, px, py);
+        cairo_scale(cr, 1 / S, 1 / S);  // the preview is decoded at pixel size
+        cairo_set_source_surface(cr, wall_preview, 0, 0);
+        cairo_paint(cr);
+    } else {
+        rgb(cr, pal.border);
+        cairo_paint(cr);
+    }
+    cairo_restore(cr);
+    double y = py + cfg.preview_h;
+    double r = label(y, wall_path.empty() ? txt.no_wall : fs::path(wall_path).filename().string());
+    button(r, y, txt.change_wall, [] { niri_spawn({"nwall", "pick"}); running = false; }, true);
+}
+
+void page_notifications() {
+    double t = card(txt.notif_card, 2);
+    double r = label(t, txt.dnd, txt.dnd_desc);
+    toggle(r, t, dnd, [](bool on) { notif_call("SetDnd", on); });
+    double y = t + cfg.row_h;
+    char b[64];
+    snprintf(b, sizeof b, txt.history_fmt.c_str(), notif_count);
+    r = label(y, txt.history, b);
+    button(r, y, txt.clear, [] { notif_call("Clear"); });
+}
+
+void page_lock() {
+    double t = card(txt.lock_card, 4);
+    double r = label(t, txt.lock_after);
+    int idx = 0;
+    for (size_t i = 0; i < cfg.lock_minutes.size(); i++) if (cfg.lock_minutes[i] && cfg.lock_minutes[i] <= theme.idle_lock_min) idx = int(i);
+    char b[32];
+    snprintf(b, sizeof b, txt.minutes_fmt.c_str(), theme.idle_lock_min);
+    slider(r, t, idx, 0, cfg.lock_minutes.size() - 1, 1, theme.idle_lock_min ? b : txt.never,
+           [](double v) { theme.idle_lock_min = cfg.lock_minutes[size_t(v)]; dirty = true; });
+    double y = t + cfg.row_h;
+    int sidx = 0;
+    for (size_t i = 0; i < cfg.lock_minutes.size(); i++) if (cfg.lock_minutes[i] && cfg.lock_minutes[i] <= theme.idle_screen_off_min) sidx = int(i);
+    char sb[32];
+    snprintf(sb, sizeof sb, txt.minutes_fmt.c_str(), theme.idle_screen_off_min);
+    r = label(y, txt.screen_off, txt.screen_off_desc);
+    slider(r, y, sidx, 0, cfg.lock_minutes.size() - 1, 1, theme.idle_screen_off_min ? sb : txt.never,
+           [](double v) { theme.idle_screen_off_min = cfg.lock_minutes[size_t(v)]; dirty = true; });
+    y += cfg.row_h;
+    r = label(y, txt.lock_sleep, txt.lock_sleep_desc);
+    toggle(r, y, theme.lock_on_sleep, [](bool on) { theme.lock_on_sleep = on; commit(); });
+    y += cfg.row_h;
+    r = label(y, txt.lock_now);
+    button(r, y, txt.lock_now, [] { niri_spawn({"nlock"}); running = false; }, true);
+}
+
+void page_about() {
+    double t = card(txt.about_card, 3);
+    double r = label(t, txt.version);
+    set_font(L, cfg.value_pt);
+    text(r, t, cfg.row_h, NIRI_DOTS_VERSION, pal.muted, 2);
+    r = label(t + cfg.row_h, txt.niri);
+    set_font(L, cfg.value_pt);
+    text(r, t + cfg.row_h, cfg.row_h, niri_version, pal.muted, 2);
+    r = label(t + 2 * cfg.row_h, txt.theme_file);
+    set_font(L, cfg.value_pt);
+    text(r, t + 2 * cfg.row_h, cfg.row_h, theme_path(), pal.muted, 2);
+    t = card(txt.programs_card, 5);
+    for (int i = 0; i < 5; i++) {
+        double y = t + i * cfg.row_h;
+        r = label(y, txt.daemons[i]);
+        bool on = running_process(txt.daemons[i]);
+        set_font(L, cfg.value_pt);
+        int w = text(r, y, cfg.row_h, on ? txt.running : txt.stopped, pal.muted, 2);
+        cairo_arc(cr, r - w - cfg.swatch_gap, y + cfg.row_h / 2.0, cfg.track_h, 0, 2 * M_PI);
+        fill(on ? pal.accent : pal.warn);
+    }
+}
+
+void (*pages[PAGE_COUNT])() = {page_appearance, page_fonts, page_display, page_bar, page_wallpaper, page_notifications, page_lock, page_about};
+
+// ── wayland ──────────────────────────────────────────────────────────────────
+wl_display* dpy;
+wl_compositor* comp;
+wl_shm* shm;
+wl_seat* seat;
+zwlr_layer_shell_v1* lsh;
+wl_surface* surf;
+zwlr_layer_surface_v1* lsurf;
+bool configured;
+
+struct Buf { wl_buffer* b = nullptr; void* data = nullptr; size_t size = 0; int w = 0, h = 0; bool busy = false; };
+Buf bufs[2];
+
+const wl_buffer_listener buf_lis = {
+    .release = [](void* d, wl_buffer*) { static_cast<Buf*>(d)->busy = false; },
+};
+
+Buf* get_buf(int w, int h) {
+    for (auto& b : bufs) {
+        if (b.busy) continue;
+        if (b.b && (b.w != w || b.h != h)) { wl_buffer_destroy(b.b); munmap(b.data, b.size); b = Buf{}; }
+        if (!b.b) {
+            b.size = size_t(w) * 4 * h;
+            int fd = memfd_create("nsettings", MFD_CLOEXEC);
+            if (fd < 0 || ftruncate(fd, b.size) < 0) { if (fd >= 0) close(fd); return nullptr; }
+            b.data = mmap(nullptr, b.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            if (b.data == MAP_FAILED) { close(fd); b = Buf{}; return nullptr; }
+            wl_shm_pool* pool = wl_shm_create_pool(shm, fd, b.size);
+            b.b = wl_shm_pool_create_buffer(pool, 0, w, h, w * 4, WL_SHM_FORMAT_ARGB8888);
+            wl_shm_pool_destroy(pool);
+            close(fd);
+            wl_buffer_add_listener(b.b, &buf_lis, &b);
+            b.w = w; b.h = h;
+        }
+        return &b;
+    }
+    return nullptr;
+}
+
+void resize() {  // the window's own scale may have changed
+    double s = ui_scale("settings");
+    if (s == S && configured) return;
+    S = s;
+    zwlr_layer_surface_v1_set_size(lsurf, int(cfg.win_w * S), int(cfg.win_h * S));
+    wl_surface_commit(surf);
+}
+
+void draw_sidebar() {
+    round_rect(cr, 0, 0, W, H, cfg.radius);
+    cairo_clip(cr);
+    cairo_rectangle(cr, 0, 0, cfg.sidebar_w, H);
+    fill(pal.background, theme.mode == "light" ? 1 : cfg.sidebar_alpha_dark);
+    double x = cfg.side_pad, y = cfg.pad;
+    set_font(L, cfg.title_pt, true);
+    text(x + cfg.side_pad / 2.0, y, cfg.nav_h, txt.title, pal.text);
+    y += cfg.nav_h + cfg.nav_gap * 2;
+    for (int i = 0; i < PAGE_COUNT; i++) {
+        bool on = i == page;
+        if (on) {
+            round_rect(cr, x, y, cfg.sidebar_w - 2 * x, cfg.nav_h, cfg.nav_radius);
+            fill(pal.border, content_focus ? 0.6 : 1);
+        }
+        set_font(L, cfg.icon_pt);
+        text(x + cfg.side_pad, y, cfg.nav_h, txt.icons[i], on ? pal.accent : pal.muted);
+        set_font(L, cfg.label_pt, on);
+        text(x + cfg.side_pad + cfg.icon_pt * 2.4, y, cfg.nav_h, txt.pages[i], on ? pal.text : pal.muted);
+        add_hit({x, y, cfg.sidebar_w - x, y + cfg.nav_h, 0, [i](double, double) {
+                     page = Page(i); scroll = 0; focus_id = -1; content_focus = false;
+                     if (page == DISPLAY) read_outputs();
+                     if (page == NOTIFICATIONS) read_notifications();
+                 }, nullptr, nullptr, nullptr}, false);
+        y += cfg.nav_h + cfg.nav_gap;
+    }
+    set_font(L, cfg.desc_pt);
+    text(cfg.sidebar_w / 2.0, H - cfg.pad - cfg.nav_h, cfg.nav_h, txt.hint, pal.muted, 1, cfg.sidebar_w - 2 * cfg.side_pad);
+}
+
+void draw_popover() {
+    if (!pop.open) return;
+    int n = std::min<int>(pop.shown.size(), cfg.pop_rows);
+    double extra = pop.filterable ? cfg.pop_row_h : 0, h = n * cfg.pop_row_h + extra + 2 * cfg.pop_pad;
+    pop.y = std::min(pop.y, H - h - cfg.pop_pad);  // keep it inside the window
+    round_rect(cr, pop.x, pop.y, pop.w, h, cfg.nav_radius);
+    fill(pal.surface);
+    round_rect(cr, pop.x, pop.y, pop.w, h, cfg.nav_radius);
+    rgb(cr, pal.border);
+    cairo_set_line_width(cr, cfg.line_w);
+    cairo_stroke(cr);
+    double ry = pop.y + cfg.pop_pad;
+    set_font(L, cfg.value_pt);
+    if (pop.filterable) {
+        text(pop.x + cfg.btn_pad, ry, cfg.pop_row_h, pop.filter.empty() ? txt.search : txt.search + "  " + pop.filter, pop.filter.empty() ? pal.muted : pal.text);
+        ry += cfg.pop_row_h;
+    }
+    int first = int(pop.scroll / cfg.pop_row_h);
+    for (int k = 0; k < n && first + k < int(pop.shown.size()); k++) {
+        int i = first + k;
+        double yy = ry + k * cfg.pop_row_h;
+        if (i == pop.sel) {
+            round_rect(cr, pop.x + cfg.pop_pad, yy, pop.w - 2 * cfg.pop_pad, cfg.pop_row_h, cfg.nav_radius / 2.0);
+            fill(pal.accent);
+        }
+        text(pop.x + cfg.btn_pad, yy, cfg.pop_row_h, pop.items[pop.shown[i]], i == pop.sel ? pal.surface : pal.text, 0, int(pop.w - 2 * cfg.btn_pad));
+    }
+}
+
+void draw() {
+    dirty = false;
+    if (!configured) return;
+    Buf* bf = get_buf(BW, BH);
+    if (!bf) { dirty = true; return; }
+    cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)bf->data, CAIRO_FORMAT_ARGB32, BW, BH, BW * 4);
+    cr = cairo_create(cs);
+    cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+    cairo_set_source_rgba(cr, 0, 0, 0, 0);
+    cairo_paint(cr);
+    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+    cairo_scale(cr, S, S);
+    L = pango_cairo_create_layout(cr);
+    hits.clear();
+    next_id = 0;
+    focus_y0 = focus_y1 = -1;
+
+    round_rect(cr, 0, 0, W, H, cfg.radius);
+    fill(pal.surface);
+    cairo_save(cr);
+    draw_sidebar();
+    cairo_restore(cr);
+
+    // content column, scrolled
+    cairo_save(cr);
+    cairo_rectangle(cr, cfg.sidebar_w, 0, W - cfg.sidebar_w, H);
+    cairo_clip(cr);
+    cx0 = cfg.sidebar_w + cfg.pad;
+    cx1 = W - cfg.pad;
+    cy = cfg.pad - scroll;
+    set_font(L, cfg.page_pt, true);
+    text(cx0, cy, cfg.nav_h, txt.pages[page], pal.text);
+    cy += cfg.nav_h + cfg.gap / 2.0;
+    size_t content_first = hits.size();
+    pages[page]();
+    content_h = cy + scroll;
+    cairo_restore(cr);
+    for (size_t i = content_first; i < hits.size(); i++)  // rows scrolled out of view take no clicks
+        if (hits[i].y1 < 0 || hits[i].y0 > H) hits[i].press = nullptr, hits[i].drag = nullptr;
+
+    round_rect(cr, cfg.line_w / 2.0, cfg.line_w / 2.0, W - cfg.line_w, H - cfg.line_w, cfg.radius);
+    rgb(cr, pal.border);
+    cairo_set_line_width(cr, cfg.line_w);
+    cairo_stroke(cr);
+    draw_popover();
+
+    g_object_unref(L);
+    cairo_destroy(cr);
+    cairo_surface_destroy(cs);
+    wl_surface_attach(surf, bf->b, 0, 0);
+    wl_surface_damage_buffer(surf, 0, 0, BW, BH);
+    wl_surface_commit(surf);
+    bf->busy = true;
+
+    // keep the keyboard focus visible
+    if (content_focus && focus_y0 >= 0) {
+        double old = scroll;
+        if (focus_y0 < cfg.pad) scroll += focus_y0 - cfg.pad;
+        else if (focus_y1 > H - cfg.pad) scroll += focus_y1 - (H - cfg.pad);
+        scroll = std::clamp(scroll, 0.0, std::max(0.0, content_h - H + cfg.pad));
+        if (scroll != old) dirty = true;
+    }
+}
+
+// ── input ────────────────────────────────────────────────────────────────────
+void refilter() {
+    pop.shown.clear();
+    std::string f = pop.filter;
+    std::transform(f.begin(), f.end(), f.begin(), ::tolower);
+    for (size_t i = 0; i < pop.items.size(); i++) {
+        std::string s = pop.items[i];
+        std::transform(s.begin(), s.end(), s.begin(), ::tolower);
+        if (s.find(f) != std::string::npos) pop.shown.push_back(int(i));
+    }
+    pop.sel = 0;
+    pop.scroll = 0;
+}
+
+void pop_move(int d) {
+    if (pop.shown.empty()) return;
+    pop.sel = std::clamp(pop.sel + d, 0, int(pop.shown.size()) - 1);
+    if (pop.sel * cfg.pop_row_h < pop.scroll) pop.scroll = pop.sel * cfg.pop_row_h;
+    if ((pop.sel + 1) * cfg.pop_row_h > pop.scroll + cfg.pop_rows * cfg.pop_row_h) pop.scroll = (pop.sel + 1 - cfg.pop_rows) * cfg.pop_row_h;
+}
+
+void pop_pick() {
+    pop.open = false;
+    if (pop.sel < int(pop.shown.size())) pop.pick(pop.shown[pop.sel]);
+}
+
+Hit* hit_at(double x, double y) {
+    for (auto it = hits.rbegin(); it != hits.rend(); ++it)
+        if (it->press && x >= it->x0 && x <= it->x1 && y >= it->y0 && y <= it->y1) return &*it;
+    return nullptr;
+}
+
+Hit* focused() {
+    for (auto& h : hits) if (h.id == focus_id && h.id >= 0) return &h;
+    return nullptr;
+}
+
+double px, py;
+
+void press(double x, double y) {
+    if (pop.open) {
+        int n = std::min<int>(pop.shown.size(), cfg.pop_rows);
+        double top = pop.y + cfg.pop_pad + (pop.filterable ? cfg.pop_row_h : 0);
+        bool inside = x >= pop.x && x <= pop.x + pop.w && y >= pop.y && y <= top + n * cfg.pop_row_h + cfg.pop_pad;
+        if (inside && y >= top && y < top + n * cfg.pop_row_h) {
+            pop.sel = int(pop.scroll / cfg.pop_row_h) + int((y - top) / cfg.pop_row_h);
+            pop_pick();
+        } else if (!inside) pop.open = false;
+        resize();
+        dirty = true;
+        return;
+    }
+    if (Hit* h = hit_at(x, y)) {
+        if (h->id >= 0) { focus_id = h->id; content_focus = true; }
+        auto drag = h->drag;
+        h->press(x, y);
+        if (drag) dragging = drag;  // saved on release
+        resize();
+    }
+    dirty = true;
+}
+
+void handle_key(xkb_keysym_t sym, const char* utf8) {
+    if (pop.open) {
+        switch (sym) {
+        case XKB_KEY_Escape: pop.open = false; break;
+        case XKB_KEY_Up: pop_move(-1); break;
+        case XKB_KEY_Down: pop_move(1); break;
+        case XKB_KEY_Page_Up: pop_move(-cfg.pop_rows); break;
+        case XKB_KEY_Page_Down: pop_move(cfg.pop_rows); break;
+        case XKB_KEY_Return: case XKB_KEY_KP_Enter: pop_pick(); resize(); break;
+        case XKB_KEY_BackSpace: if (!pop.filter.empty()) { pop.filter.pop_back(); refilter(); } break;
+        default:
+            if (pop.filterable && utf8[0] && (unsigned char)utf8[0] >= 0x20) { pop.filter += utf8; refilter(); }
+        }
+        dirty = true;
+        return;
+    }
+    if (!content_focus) {
+        switch (sym) {
+        case XKB_KEY_Escape: case XKB_KEY_q: running = false; return;
+        case XKB_KEY_Up: case XKB_KEY_k: page = Page((page + PAGE_COUNT - 1) % PAGE_COUNT); scroll = 0; break;
+        case XKB_KEY_Down: case XKB_KEY_j: page = Page((page + 1) % PAGE_COUNT); scroll = 0; break;
+        case XKB_KEY_Right: case XKB_KEY_l: case XKB_KEY_Return: case XKB_KEY_KP_Enter: case XKB_KEY_Tab:
+            content_focus = true;
+            focus_id = 0;
+            break;
+        default: return;
+        }
+        if (page == DISPLAY) read_outputs();
+        if (page == NOTIFICATIONS) read_notifications();
+        dirty = true;
+        return;
+    }
+    Hit* f = focused();
+    switch (sym) {
+    case XKB_KEY_Escape: case XKB_KEY_ISO_Left_Tab: content_focus = false; break;
+    case XKB_KEY_Up: case XKB_KEY_k: focus_id = std::max(0, focus_id - 1); break;
+    case XKB_KEY_Down: case XKB_KEY_j: case XKB_KEY_Tab: focus_id = std::min(next_id - 1, focus_id + 1); break;
+    case XKB_KEY_Left: case XKB_KEY_h: case XKB_KEY_minus: if (f && f->step) f->step(-1); break;
+    case XKB_KEY_Right: case XKB_KEY_l: case XKB_KEY_plus: case XKB_KEY_equal: if (f && f->step) f->step(1); break;
+    case XKB_KEY_Return: case XKB_KEY_KP_Enter: case XKB_KEY_space: if (f && f->activate) f->activate(); break;
+    default: return;
+    }
+    resize();
+    dirty = true;
+}
+
+xkb_context* xkb = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+xkb_keymap* keymap;
+xkb_state* kstate;
+
+const wl_keyboard_listener kb_lis = {
+    .keymap = [](void*, wl_keyboard*, uint32_t fmt, int32_t fd, uint32_t size) {
+        if (fmt == WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1) {
+            void* m = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+            if (m != MAP_FAILED) {
+                if (kstate) xkb_state_unref(kstate);
+                if (keymap) xkb_keymap_unref(keymap);
+                keymap = xkb_keymap_new_from_string(xkb, (const char*)m, XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
+                kstate = keymap ? xkb_state_new(keymap) : nullptr;
+                munmap(m, size);
+            }
+        }
+        close(fd);
+    },
+    .enter = [](void*, wl_keyboard*, uint32_t, wl_surface*, wl_array*) {},
+    .leave = [](void*, wl_keyboard*, uint32_t, wl_surface*) {},
+    .key = [](void*, wl_keyboard*, uint32_t, uint32_t, uint32_t key, uint32_t st) {
+        if (!kstate || st != WL_KEYBOARD_KEY_STATE_PRESSED) return;
+        char utf8[16] = {};
+        xkb_state_key_get_utf8(kstate, key + 8, utf8, sizeof utf8);
+        handle_key(xkb_state_key_get_one_sym(kstate, key + 8), utf8);
+    },
+    .modifiers = [](void*, wl_keyboard*, uint32_t, uint32_t dep, uint32_t lat, uint32_t lck, uint32_t group) {
+        if (kstate) xkb_state_update_mask(kstate, dep, lat, lck, 0, 0, group);
+    },
+    .repeat_info = [](void*, wl_keyboard*, int32_t, int32_t) {},
+};
+
+const wl_pointer_listener ptr_lis = {
+    .enter = [](void*, wl_pointer*, uint32_t, wl_surface*, wl_fixed_t x, wl_fixed_t y) { px = wl_fixed_to_double(x) / S; py = wl_fixed_to_double(y) / S; },
+    .leave = [](void*, wl_pointer*, uint32_t, wl_surface*) {},
+    .motion = [](void*, wl_pointer*, uint32_t, wl_fixed_t x, wl_fixed_t y) {
+        px = wl_fixed_to_double(x) / S; py = wl_fixed_to_double(y) / S;
+        if (dragging) { dragging(px, py); dirty = true; }
+    },
+    .button = [](void*, wl_pointer*, uint32_t, uint32_t, uint32_t button, uint32_t st) {
+        if (button != BTN_LEFT) return;
+        if (st == WL_POINTER_BUTTON_STATE_PRESSED) press(px, py);
+        else if (dragging) {  // slider released: save once, not on every motion event
+            dragging = nullptr;
+            commit();
+            resize();
+            dirty = true;
+        }
+    },
+    .axis = [](void*, wl_pointer*, uint32_t, uint32_t axis, wl_fixed_t v) {
+        if (axis != WL_POINTER_AXIS_VERTICAL_SCROLL) return;
+        double d = wl_fixed_to_double(v) > 0 ? cfg.scroll_step : -cfg.scroll_step;
+        if (pop.open) pop_move(d > 0 ? 1 : -1);
+        else if (px > cfg.sidebar_w) scroll = std::clamp(scroll + d, 0.0, std::max(0.0, content_h - H + cfg.pad));
+        dirty = true;
+    },
+    .frame = [](void*, wl_pointer*) {},
+    .axis_source = [](void*, wl_pointer*, uint32_t) {},
+    .axis_stop = [](void*, wl_pointer*, uint32_t, uint32_t) {},
+    .axis_discrete = [](void*, wl_pointer*, uint32_t, int32_t) {},
+    .axis_value120 = [](void*, wl_pointer*, uint32_t, int32_t) {},
+    .axis_relative_direction = [](void*, wl_pointer*, uint32_t, uint32_t) {},
+    .warp = [](void*, wl_pointer*, wl_fixed_t, wl_fixed_t) {},
+};
+
+wl_keyboard* kb;
+wl_pointer* ptr;
+const wl_seat_listener seat_lis = {
+    .capabilities = [](void*, wl_seat* s, uint32_t caps) {
+        if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && !kb) { kb = wl_seat_get_keyboard(s); wl_keyboard_add_listener(kb, &kb_lis, nullptr); }
+        if ((caps & WL_SEAT_CAPABILITY_POINTER) && !ptr) { ptr = wl_seat_get_pointer(s); wl_pointer_add_listener(ptr, &ptr_lis, nullptr); }
+    },
+    .name = [](void*, wl_seat*, const char*) {},
+};
+
+const zwlr_layer_surface_v1_listener lsurf_lis = {
+    .configure = [](void*, zwlr_layer_surface_v1* s, uint32_t serial, uint32_t w, uint32_t h) {
+        zwlr_layer_surface_v1_ack_configure(s, serial);
+        BW = w; BH = h; W = int(w / S); H = int(h / S); configured = true; dirty = true;
+    },
+    .closed = [](void*, zwlr_layer_surface_v1*) { running = false; },
+};
+
+const wl_registry_listener reg_lis = {
+    .global = [](void*, wl_registry* r, uint32_t name, const char* iface, uint32_t ver) {
+        std::string i = iface;
+        if (i == wl_compositor_interface.name) comp = (wl_compositor*)wl_registry_bind(r, name, &wl_compositor_interface, 4);
+        else if (i == wl_shm_interface.name) shm = (wl_shm*)wl_registry_bind(r, name, &wl_shm_interface, 1);
+        else if (i == zwlr_layer_shell_v1_interface.name) lsh = (zwlr_layer_shell_v1*)wl_registry_bind(r, name, &zwlr_layer_shell_v1_interface, std::min(ver, 4u));
+        else if (i == wl_seat_interface.name && !seat) {
+            seat = (wl_seat*)wl_registry_bind(r, name, &wl_seat_interface, std::min(ver, 5u));
+            wl_seat_add_listener(seat, &seat_lis, nullptr);
+        }
+    },
+    .global_remove = [](void*, wl_registry*, uint32_t) {},
+};
+
+void selftest() {
+    std::string d = runtime_dir() + "/nsettings-test";
+    setenv("XDG_CONFIG_HOME", d.c_str(), 1);
+    load_theme();
+    outputs = {{"eDP-1", "Panel", true, {{1920, 1080, 144003}}, 0, 1.0, 1920, 1080},
+               {"HDMI-A-1", "TV", false, {{2560, 1440, 59951}}, 0, 1.25, 2048, 1152}};
+    place_external(1);  // right of the laptop
+    assert(theme.outputs["eDP-1"].position == "0,0" && theme.outputs["HDMI-A-1"].position == "1920,0");
+    assert(external_position() == 1);
+    place_external(0);  // left: its logical width to the left
+    assert(theme.outputs["HDMI-A-1"].position == "-2048,0" && external_position() == 0);
+    place_external(2);
+    assert(theme.outputs["HDMI-A-1"].position == "0,-1152" && external_position() == 2);
+    assert(mode_key({1920, 1080, 144003}) == "1920x1080@144.003" && mode_label({1920, 1080, 59951}) == "1920 × 1080  ·  60 Hz");
+    assert(is_builtin("eDP-1") && !is_builtin("HDMI-A-1"));
+    std::error_code ec;
+    std::filesystem::remove_all(d, ec);
+    puts("selftest ok");
+}
+
+int main(int argc, char** argv) {
+    std::string cmd = argc > 1 ? argv[1] : "";
+    if (cmd == "--selftest") { selftest(); return 0; }
+    load_theme();
+    if (cmd == "apply") { bool ok = write_niri_theme(); niri_reload(); return ok ? 0 : 1; }
+    int lock = open((runtime_dir() + "/nsettings.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (lock >= 0 && flock(lock, LOCK_EX | LOCK_NB) != 0) {  // second Mod+Comma closes the open window
+        char b[16] = {};
+        if (pread(lock, b, sizeof b - 1, 0) > 0 && atoi(b) > 0) kill(atoi(b), SIGTERM);
+        return 0;
+    }
+    std::string pid = std::to_string(getpid());
+    if (lock >= 0 && (ftruncate(lock, 0) != 0 || pwrite(lock, pid.data(), pid.size(), 0) < 0)) perror("nsettings: lock");
+
+    read_outputs();
+    read_families();
+    read_notifications();
+    json v = niri("Version");
+    if (v.is_object() && v.contains("Ok")) niri_version = v["Ok"].value("Version", "");
+
+    dpy = wl_display_connect(nullptr);
+    if (!dpy) { fprintf(stderr, "nsettings: cannot connect to wayland\n"); return 1; }
+    wl_registry_add_listener(wl_display_get_registry(dpy), &reg_lis, nullptr);
+    wl_display_roundtrip(dpy);
+    if (!comp || !shm || !lsh) { fprintf(stderr, "nsettings: compositor lacks wl_shm or layer-shell\n"); return 1; }
+    surf = wl_compositor_create_surface(comp);
+    lsurf = zwlr_layer_shell_v1_get_layer_surface(lsh, surf, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "nsettings");
+    zwlr_layer_surface_v1_set_keyboard_interactivity(lsurf, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
+    zwlr_layer_surface_v1_add_listener(lsurf, &lsurf_lis, nullptr);
+    S = 0;  // force the first resize
+    resize();
+    int theme_fd = watch_theme();
+
+    while (running) {
+        wl_display_dispatch_pending(dpy);
+        if (dirty) draw();
+        while (wl_display_prepare_read(dpy) != 0) wl_display_dispatch_pending(dpy);
+        wl_display_flush(dpy);
+        pollfd fds[2] = {{wl_display_get_fd(dpy), POLLIN, 0}, {theme_fd, POLLIN, 0}};
+        if (poll(fds, 2, -1) < 0) {
+            wl_display_cancel_read(dpy);
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (fds[0].revents & POLLIN) { if (wl_display_read_events(dpy) < 0) break; }
+        else wl_display_cancel_read(dpy);
+        if (fds[0].revents & (POLLERR | POLLHUP)) break;
+        if ((fds[1].revents & POLLIN) && theme_changed(theme_fd) && !dragging) {  // edited elsewhere: show the file
+            load_theme();
+            resize();
+            dirty = true;
+        }
+    }
+    return 0;
+}

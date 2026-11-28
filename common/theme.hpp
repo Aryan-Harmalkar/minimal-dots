@@ -1,0 +1,270 @@
+// Shared look for every niri-dots program, loaded from $XDG_CONFIG_HOME/niri-dots/theme.conf
+// (written by nsettings, hand edits welcome). Built-in values below are the defaults when the file is missing.
+#pragma once
+#include <cairo.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <sstream>
+#include <string>
+#include "xdg.hpp"
+#include <sys/inotify.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+#include <cstring>
+
+struct Palette {
+    uint32_t surface = 0x1a1a1d, border = 0x2a2a2e, text = 0xd4d4d8,
+             muted = 0x5a5a60, accent = 0x7aa2f7, warn = 0xf7768e;
+    uint32_t background = 0x0e0e10;  // niri's backdrop, settings sidebar
+};
+inline Palette pal;
+inline const Palette dark_palette{};
+inline const Palette light_palette{0xf5f5f7, 0xd9d9de, 0x1d1d1f, 0x86868b, 0x2f6fde, 0xd93a4a, 0xe8e8ed};
+
+// One display as niri should configure it; empty / 0 fields leave niri's own choice.
+struct OutputPref {
+    std::string mode;      // "1920x1080@144.003"
+    double scale = 0;
+    bool vrr = false;      // false keeps niri's "on-demand" (only for windows that ask)
+    bool enabled = true;
+    std::string position;  // "x,y" in logical pixels
+};
+
+struct Theme {
+    std::string mode = "dark";             // dark | light (sets the palette; accent stays yours)
+    std::string font = "JetBrainsMono Nerd Font Propo";
+    double font_scale = 1.0;               // text size on top of `scale`
+    std::string font_weight = "regular";   // light | regular | medium | bold
+    double scale = 1.0;                    // every size in every program
+    std::map<std::string, double> scales;  // per program, on top of `scale`
+    std::string bar_style = "fixed";       // fixed | floating | minimal
+    std::map<std::string, bool> bar_show;  // bar items; missing = shown
+    int idle_lock_min = 5;                 // lock after this many idle minutes, 0 = never
+    int idle_screen_off_min = 10;          // turn the displays off after this many idle minutes, 0 = never
+    bool lock_on_sleep = true;
+    std::map<std::string, OutputPref> outputs;  // by connector name
+};
+inline Theme theme;
+
+inline const char* bar_modules[] = {"workspaces", "music", "clock", "speed", "data", "volume", "brightness",
+                                    "network", "bluetooth", "notifications", "power", "battery"};
+inline bool bar_shows(const std::string& m) { auto it = theme.bar_show.find(m); return it == theme.bar_show.end() || it->second; }
+
+inline void apply_mode(const std::string& m) {  // swaps every colour except the accent
+    uint32_t accent = pal.accent;
+    pal = m == "light" ? light_palette : dark_palette;
+    pal.accent = accent;
+    theme.mode = m == "light" ? "light" : "dark";
+}
+
+// Programs that read a per-program scale ("scale.<name>" in the file).
+inline const char* theme_programs[] = {"bar", "notify", "launcher", "clipboard", "wallpaper", "lock", "power", "screenshot", "settings"};
+constexpr double scale_min = 0.5, scale_max = 3.0;
+
+inline std::string theme_path() { return config_home() + "/niri-dots/theme.conf"; }
+
+inline std::string hex_colour(uint32_t c) {
+    char b[8];
+    snprintf(b, sizeof b, "#%06x", c & 0xffffff);
+    return b;
+}
+
+inline bool parse_colour(const std::string& s, uint32_t& out) {
+    if (s.size() != 7 || s[0] != '#') return false;
+    char* end;
+    unsigned long v = strtoul(s.c_str() + 1, &end, 16);
+    if (*end) return false;
+    out = v;
+    return true;
+}
+
+inline std::pair<uint32_t*, const char*> palette_keys[] = {
+    {&pal.surface, "surface"}, {&pal.border, "border"}, {&pal.text, "text"}, {&pal.muted, "muted"},
+    {&pal.accent, "accent"}, {&pal.warn, "warn"}, {&pal.background, "background"}};
+
+// Reads theme.conf over the built-in defaults; unknown keys and bad values are ignored.
+inline void load_theme() {
+    pal = Palette{};
+    theme = Theme{};
+    {  // the mode picks the base palette; colour keys in the file override it
+        std::ifstream m(theme_path());
+        for (std::string line; std::getline(m, line);)
+            if (line.rfind("mode", 0) == 0 && line.find("light") != std::string::npos) pal = light_palette;
+    }
+    std::ifstream f(theme_path());
+    for (std::string line; std::getline(f, line);) {
+        line = line.substr(0, line.find('#') == 0 ? 0 : line.size());
+        size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        auto trim = [](std::string s) {
+            s.erase(0, s.find_first_not_of(" \t"));
+            s.erase(s.find_last_not_of(" \t\r") + 1);
+            return s;
+        };
+        std::string k = trim(line.substr(0, eq)), v = trim(line.substr(eq + 1));
+        if (size_t c = v.find(" #"); c != std::string::npos) v = trim(v.substr(0, c));  // trailing comment
+        auto yes = [](const std::string& x) { return x == "true" || x == "yes" || x == "1" || x == "on"; };
+        if (k == "font" && !v.empty()) theme.font = v;
+        else if (k == "mode") theme.mode = v == "light" ? "light" : "dark";
+        else if (k == "font.scale") theme.font_scale = std::clamp(atof(v.c_str()), scale_min, scale_max);
+        else if (k == "font.weight") theme.font_weight = v;
+        else if (k == "bar.style") theme.bar_style = v;
+        else if (k.rfind("bar.show.", 0) == 0) theme.bar_show[k.substr(9)] = yes(v);
+        else if (k == "idle.lock_minutes") theme.idle_lock_min = std::max(0, atoi(v.c_str()));
+        else if (k == "idle.lock_on_sleep") theme.lock_on_sleep = yes(v);
+        else if (k == "idle.screen_off_minutes") theme.idle_screen_off_min = std::max(0, atoi(v.c_str()));
+        else if (k.rfind("output.", 0) == 0 && k.rfind('.') > 7) {  // output.<name>.<field>; names may contain dots
+            std::string name = k.substr(7, k.rfind('.') - 7), field = k.substr(k.rfind('.') + 1);
+            OutputPref& o = theme.outputs[name];
+            if (field == "mode") o.mode = v;
+            else if (field == "scale") o.scale = std::clamp(atof(v.c_str()), 0.0, scale_max);
+            else if (field == "vrr") o.vrr = yes(v);
+            else if (field == "enabled") o.enabled = yes(v);
+            else if (field == "position") o.position = v;
+        }
+        else if (k == "scale") theme.scale = std::clamp(atof(v.c_str()), scale_min, scale_max);
+        else if (k.rfind("scale.", 0) == 0) theme.scales[k.substr(6)] = std::clamp(atof(v.c_str()), scale_min, scale_max);
+        else for (auto& [field, name] : palette_keys) if (k == name) parse_colour(v, *field);
+    }
+}
+
+inline double ui_scale(const std::string& program) {
+    auto it = theme.scales.find(program);
+    return std::clamp(theme.scale * (it == theme.scales.end() ? 1.0 : it->second), scale_min, scale_max);
+}
+
+// Writes the whole file (atomically) from the current values.
+inline bool save_theme() {
+    std::ostringstream o;
+    o.setf(std::ios::fixed);
+    o.precision(2);
+    o << "# niri-dots theme. The settings panel (Mod+Comma) writes this file; hand edits are fine too.\n"
+      << "# Running programs pick changes up live, the others when they next open.\n\n"
+      << "mode = " << theme.mode << "   # dark | light\n"
+      << "font = " << theme.font << "\n"
+      << "font.scale = " << theme.font_scale << "   # text size\n"
+      << "font.weight = " << theme.font_weight << "   # light | regular | medium | bold\n\n"
+      << "scale = " << theme.scale << "   # every program\n";
+    for (auto p : theme_programs) {
+        auto it = theme.scales.find(p);
+        o << "scale." << p << " = " << (it == theme.scales.end() ? 1.0 : it->second) << "\n";
+    }
+    o << "\nbar.style = " << theme.bar_style << "   # fixed | floating | minimal\n";
+    for (auto m : bar_modules) o << "bar.show." << m << " = " << (bar_shows(m) ? "true" : "false") << "\n";
+    o << "\nidle.lock_minutes = " << theme.idle_lock_min << "   # 0 = never\n"
+      << "idle.lock_on_sleep = " << (theme.lock_on_sleep ? "true" : "false") << "\n"
+      << "idle.screen_off_minutes = " << theme.idle_screen_off_min << "   # 0 = never\n\n";
+    for (auto& [name, op] : theme.outputs) {
+        if (!op.mode.empty()) o << "output." << name << ".mode = " << op.mode << "\n";
+        if (op.scale > 0) o << "output." << name << ".scale = " << op.scale << "\n";
+        o << "output." << name << ".vrr = " << (op.vrr ? "true" : "false") << "\n"
+          << "output." << name << ".enabled = " << (op.enabled ? "true" : "false") << "\n";
+        if (!op.position.empty()) o << "output." << name << ".position = " << op.position << "\n";
+    }
+    if (!theme.outputs.empty()) o << "\n";
+    for (auto& [field, name] : palette_keys) o << name << " = " << hex_colour(*field) << "\n";
+    std::string path = theme_path(), tmp = path + ".tmp";
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
+    {
+        std::ofstream out(tmp);
+        out << o.str();
+        if (!out) return false;
+    }
+    return std::rename(tmp.c_str(), path.c_str()) == 0;
+}
+
+// For long-running programs: an inotify fd on the theme folder (editors replace files, so watch the dir).
+inline int watch_theme() {
+    std::string dir = theme_path().substr(0, theme_path().rfind('/'));
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (fd >= 0) inotify_add_watch(fd, dir.c_str(), IN_CLOSE_WRITE | IN_MOVED_TO | IN_DELETE);
+    return fd;
+}
+
+// Drains the watch; true when theme.conf itself changed.
+inline bool theme_changed(int fd) {
+    alignas(inotify_event) char buf[4096];
+    bool hit = false;
+    for (ssize_t n; (n = read(fd, buf, sizeof buf)) > 0;)
+        for (char* p = buf; p < buf + n;) {
+            auto* e = reinterpret_cast<inotify_event*>(p);
+            if (e->len && std::string(e->name) == "theme.conf") hit = true;
+            p += sizeof(inotify_event) + e->len;
+        }
+    return hit;
+}
+
+// niri can't read theme.conf, so its colours go into an include next to config.kdl.
+inline std::string niri_theme_path() { return config_home() + "/niri/niri-dots-theme.kdl"; }
+
+inline bool write_niri_theme() {
+    std::string path = niri_theme_path(), tmp = path + ".tmp";
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
+    {
+        std::ofstream o(tmp);
+        o << "// Generated by niri-dots (nbar / nsettings) from " << theme_path() << "; edit that file, not this one.\n"
+          << "layout {\n"
+          << "    focus-ring {\n"
+          << "        active-color \"" << hex_colour(pal.accent) << "\"\n"
+          << "        inactive-color \"" << hex_colour(pal.muted) << "\"\n"
+          << "    }\n"
+          << "}\n"
+          << "overview {\n"
+          << "    backdrop-color \"" << hex_colour(pal.background) << "\"\n"
+          << "}\n";
+        for (auto& [name, op] : theme.outputs) {  // displays (set in nsettings > Display)
+            o << "output \"" << name << "\" {\n";
+            if (!op.enabled) o << "    off\n";
+            if (!op.mode.empty()) o << "    mode \"" << op.mode << "\"\n";
+            if (op.scale > 0) o << "    scale " << op.scale << "\n";
+            o << "    variable-refresh-rate" << (op.vrr ? "" : " on-demand=true") << "\n";
+            if (size_t c = op.position.find(','); c != std::string::npos)
+                o << "    position x=" << atoi(op.position.c_str()) << " y=" << atoi(op.position.c_str() + c + 1) << "\n";
+            o << "}\n";
+        }
+        if (!o) return false;
+    }
+    return std::rename(tmp.c_str(), path.c_str()) == 0;
+}
+
+// One request line to niri's IPC socket (JSON), reply ignored.
+inline void niri_request(const std::string& json) {
+    const char* p = getenv("NIRI_SOCKET");
+    int fd = p ? socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0) : -1;
+    if (fd < 0) return;
+    sockaddr_un a{};
+    a.sun_family = AF_UNIX;
+    strncpy(a.sun_path, p, sizeof a.sun_path - 1);
+    std::string req = json + "\n";
+    if (connect(fd, (sockaddr*)&a, sizeof a) == 0 && write(fd, req.data(), req.size()) > 0) {
+        char b[64];
+        (void)!read(fd, b, sizeof b);
+    }
+    close(fd);
+}
+
+// Asks niri to re-read its config: it doesn't reliably notice when an include is replaced.
+inline void niri_reload() { niri_request("{\"Action\":{\"LoadConfigFile\":{}}}"); }
+
+inline void rgb(cairo_t* cr, uint32_t c) {
+    cairo_set_source_rgb(cr, (c >> 16 & 255) / 255.0, (c >> 8 & 255) / 255.0, (c & 255) / 255.0);
+}
+
+inline void round_rect(cairo_t* cr, double x, double y, double w, double h, double r) {
+    cairo_new_sub_path(cr);
+    cairo_arc(cr, x + w - r, y + r, r, -M_PI / 2, 0);
+    cairo_arc(cr, x + w - r, y + h - r, r, 0, M_PI / 2);
+    cairo_arc(cr, x + r, y + h - r, r, M_PI / 2, M_PI);
+    cairo_arc(cr, x + r, y + r, r, M_PI, 3 * M_PI / 2);
+    cairo_close_path(cr);
+}

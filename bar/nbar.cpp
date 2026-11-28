@@ -1,0 +1,2369 @@
+// nbar: minimal niri bar. Raw Wayland layer-shell + cairo/pango, one thread,
+// one poll loop (PulseAudio's mainloop drives every fd), redraws only on change.
+//   SIGUSR1  hide / show          SIGUSR2  cycle style (fixed, floating, minimal)
+//   SIGRTMIN+1  brightness changed: show the OSD (sent by the brightness keys)
+#include <cairo.h>
+#include <curl/curl.h>
+#include <pango/pangocairo.h>
+#include <pulse/pulseaudio.h>
+#include <sdbus-c++/sdbus-c++.h>
+#include <nlohmann/json.hpp>
+#include <wayland-client.h>
+#include "image.hpp"
+#include "xdg.hpp"
+#include "font.hpp"
+#include "theme.hpp"
+#include "xdg-shell-client-protocol.h"
+#define namespace namespace_  // the generated header uses a C++ keyword as a parameter name
+#include "wlr-layer-shell-unstable-v1-client-protocol.h"
+#undef namespace
+
+#include <algorithm>
+#include <cassert>
+#include <chrono>
+#include <cstring>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <set>
+#include <functional>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+#include <fcntl.h>
+#include <linux/input-event-codes.h>
+#include <poll.h>
+#include <signal.h>
+#include <spawn.h>
+#include <sys/eventfd.h>
+#include <sys/mman.h>
+#include <sys/signalfd.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+using json = nlohmann::json;
+namespace fs = std::filesystem;
+
+// ── config: every text, text size and pixel size lives here (colours: common/theme.hpp) ──
+enum Style { FIXED, FLOATING, MINIMAL, STYLE_COUNT };
+const char* style_names[] = {"fixed", "floating", "minimal"};
+
+struct Strings {
+    std::string clock_fmt = "%a %d %b  %H:%M";
+    std::string down = "↓", up = "↑", today = "today", month = "month";
+    std::string vol = "󰕾", vol_muted = "󰖁 muted", bri = "󰃠";
+    std::string wifi = "󰖩", ethernet = "󰈀", other_net = "󰛳", offline = "󰖪 offline";
+    std::string saver = "󰌪 saver", balanced = "󰾅 balanced", turbo = "󰓅 turbo";
+    std::string music = "󰝚", unknown_title = "Unknown title";
+    std::string prev = "󰒮", play = "󰐊", pause = "󰏤", next = "󰒭";
+    std::string wifi_title = "Wi-Fi", scanning = "Scanning…", wifi_off = "Wi-Fi is off";
+    std::string connected = "connected", lock = "󰌾", forget = "󰆴", settings = "󰒓  Network settings";
+    std::string osd_muted = "󰖁", rec = "󰑊", short_sep = "·";
+    std::string audio_output = "Output", audio_input = "Input", audio_apps = "Playing";
+    std::string cal_title_fmt = "%B %Y", cal_prev = "󰅁", cal_next = "󰅂";
+    std::string weekdays[7] = {"Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"};  // starting at cfg.week_start
+    std::string mic = "󰍬", mic_muted = "󰍭", app = "󰝚", app_muted = "󰝛";
+    std::string bt_on = "󰂯", bt_off = "󰂲", bt_connected_icon = "󰂱", bt_title = "Bluetooth";
+    std::string bt_searching = "Searching…", bt_disabled = "Bluetooth is off", bt_connected = "Connected";
+    std::string bt_busy = "Connecting…", bt_paired = "Paired", bt_battery = "󰥉 %d%%", bt_settings = "󰒓  Bluetooth settings";
+    std::map<std::string, std::string> bt_icons = {{"audio-headset", "󰋋"}, {"audio-headphones", "󰋋"}, {"audio-card", "󰓃"},
+        {"input-mouse", "󰍽"}, {"input-keyboard", "󰌌"}, {"input-gaming", "󰊴"}, {"phone", "󰏲"}, {"computer", "󰌢"}};
+    std::string bell = "󰂚", bell_dnd = "󰂛", notif_title = "Notifications", dnd_label = "Do not disturb";
+    std::string no_notifs = "No notifications", clear_all = "󰎟  Clear all", now = "now", minutes = "m", hours = "h", days = "d";
+    std::string charging = "󰂄";
+    std::vector<std::string> battery = {"󰁺", "󰁻", "󰁼", "󰁽", "󰁾", "󰁿", "󰂀", "󰂁", "󰂂", "󰁹"};  // low to full
+    std::vector<std::string> signal = {"󰤯", "󰤟", "󰤢", "󰤥", "󰤨"};                          // weak to strong
+} txt;
+
+struct Config {
+    // text
+    double text_pt = 10;     // bar text
+    double popup_pt = 10;    // popup body
+    double title_pt = 12;    // popup titles, control icons
+    double small_pt = 8.5;   // popup captions
+    double line_spacing = 1.4;  // line height / font size
+    // bar, indexed by Style
+    int bar_h[STYLE_COUNT] = {30, 32, 30};
+    int bar_top[STYLE_COUNT] = {0, 8, 6};     // gap above the bar
+    int bar_side[STYLE_COUNT] = {0, 10, 10};  // gap left/right of the bar
+    int bar_pad[STYLE_COUNT] = {12, 14, 0};   // content inset from bar edge
+    int bar_radius = 10;     // floating corners
+    int pill_pad = 14;       // minimal: inset inside each pill
+    int group_gap = 24;      // between groups (fixed, floating)
+    int pill_gap = 8;        // between pills (minimal)
+    int seg_gap = 12;        // between items in a group
+    int ws_dot = 8, ws_active_w = 18, ws_gap = 6;
+    int music_max_w = 380;
+    int hit_slop = 3;        // extra clickable px around items
+    // popups
+    int popup_offset = 6;    // gap between bar and popup
+    int popup_pad = 14;
+    int popup_radius = 12;
+    int music_w = 340;
+    int wifi_w = 300;
+    int wifi_rows = 6;
+    int row_h = 30;
+    int progress_h = 4;
+    int btn = 32, btn_gap = 18;
+    int switch_w = 34, switch_h = 18, switch_inset = 3;
+    int notif_w = 340, notif_rows = 5, notif_row_h = 46;
+    int bt_w = 320, bt_rows = 6;
+    int audio_w = 340, audio_header_h = 26, audio_max_devices = 5, audio_max_apps = 6;
+    int cal_cell = 36, cal_today_r = 14;  // day cell, highlight radius
+    int week_start = 1;                   // 0 Sunday, 1 Monday
+    int vol_track_h = 4, vol_knob = 12, vol_pct_w = 42, app_name_w = 110, radio = 10;
+    std::string bt_settings_cmd = "blueman-manager";
+    int bt_pair_window_s = 60;   // only pairings you started in the popup this recently are accepted
+    int bt_reread_ms = 300;      // at most this often re-read BlueZ while signals pour in (scanning)
+    // volume/brightness OSD
+    int osd_w = 280, osd_h = 44, osd_bottom = 96;  // size, gap to the screen bottom
+    int osd_pad = 16, osd_bar_h = 6, osd_gap = 12;
+    int osd_ms = 1200;                             // shown this long after the last change
+    double osd_icon_pt = 14, osd_text_pt = 10;
+    std::string rec_file = "nshot-rec";  // in $XDG_RUNTIME_DIR, written by nshot while recording: "<pid> <start> <path>"; SIGUSR1 stops
+    int icon_gap = 10;       // icon to label in popup rows
+    int line_w = 1;          // borders and separators
+    int gap_artist = 12, gap_progress = 6, gap_times = 10;  // music popup vertical gaps
+    int art_size = 56, art_radius = 8, art_gap = 12;      // album art square
+    int seek_slop = 8;       // grab area above/below the progress bar
+    // behaviour
+    int vol_step = 5, bri_step = 5;  // percent per step
+    double scroll_step = 10;         // wl axis units per step
+    int bat_low = 15;                // % shown in warn colour
+    int bri_min = 1;                 // % floor so the screen never goes black
+    std::string settings_cmd = "nm-connection-editor";
+    std::string art_cache = "nbar/art";  // under $XDG_CACHE_HOME (nlock reads it too)
+    std::string usage_dir = "quickshell";  // under $XDG_DATA_HOME; same file as the old DARK_NIRI tracker, so totals carry over
+    long art_max_bytes = 2 << 20;               // refuse bigger downloads (data budget)
+    int art_timeout_s = 15;
+    // shortcut: Spotify-only swap to its 64px cover (~3 KB instead of ~80 KB), other players fetch their URL as-is
+    std::string spotify_art_big = "ab67616d0000b273", spotify_art_small = "ab67616d00004851";
+} cfg;
+
+int line_h(double pt) { return int(pt * 96.0 / 72.0 * cfg.line_spacing + 0.5); }
+
+// ── state ────────────────────────────────────────────────────────────────────
+struct Ws {
+    uint64_t id; int idx; bool active, focused, occupied; std::string output;
+    bool operator==(const Ws&) const = default;
+};
+struct Music {
+    std::string status, title, artist, trackid, art_url;
+    int64_t len = 0, pos = 0;  // microseconds
+    bool operator==(const Music&) const = default;
+};
+struct Ap {
+    std::string path, ssid; int strength; bool secure, active, saved = false; std::string conn;
+    bool operator==(const Ap&) const = default;
+};
+std::vector<Ws> workspaces;
+Music mus;
+std::vector<Ap> aps;
+struct Past { uint32_t id; std::string app, summary, body; int64_t time; };
+std::vector<Past> notif_hist;
+int notif_count = 0;
+bool dnd_on = false;
+std::string power, net_type, net_name, speed, data_day, data_month, clock_text;
+int vol = -1, bat = -1, bri = -1;
+bool muted = false, charging = false, wifi_on = false;
+bool dirty = true;
+
+template <class T> void set(T& a, const T& b) { if (a != b) { a = b; dirty = true; } }
+
+// ── wayland ──────────────────────────────────────────────────────────────────
+wl_display* dpy;
+wl_compositor* comp;
+wl_shm* shm;
+zwlr_layer_shell_v1* lsh;
+xdg_wm_base* wm;
+wl_seat* seat;
+wl_pointer* ptr;
+wl_surface* surf;
+zwlr_layer_surface_v1* lsurf;
+int W, H;    // logical size (pixels / S)
+int BW, BH;  // bar buffer in pixels
+double S = 1;  // ui scale from the theme (bar, popups, OSD)
+bool configured, hidden, pending_draw;
+Style style = FIXED;
+
+enum Pop { P_NONE, P_MUSIC, P_WIFI, P_NOTIF, P_BT, P_AUDIO, P_CAL };
+wl_surface* psurf;
+xdg_surface* pxs;
+xdg_popup* ppop;
+Pop pop = P_NONE;
+int PW, PH;    // popup, logical
+int PBW, PBH;  // popup buffer in pixels
+bool pconfigured, pdirty;
+
+pa_mainloop* ml;
+pa_mainloop_api* api;
+
+struct Buf { wl_buffer* b = nullptr; void* data = nullptr; size_t size = 0; int w = 0, h = 0; bool busy = false; };
+Buf bufs[2], pbufs[2], obufs[2];
+
+enum Osd { OSD_VOL, OSD_BRI };
+void show_osd(Osd kind);
+
+void buf_free(Buf& b) {
+    if (!b.b) return;
+    wl_buffer_destroy(b.b);
+    munmap(b.data, b.size);
+    b = Buf{};
+}
+
+const wl_buffer_listener buf_lis = {
+    .release = [](void* d, wl_buffer*) {
+        static_cast<Buf*>(d)->busy = false;
+        if (pending_draw) { pending_draw = false; dirty = pdirty = true; }
+    },
+};
+
+Buf* get_buf(Buf* set, int w, int h) {
+    for (Buf* b = set; b != set + 2; b++) {
+        if (b->busy) continue;
+        if (b->b && (b->w != w || b->h != h)) buf_free(*b);
+        if (!b->b) {
+            b->size = size_t(w) * 4 * h;
+            int fd = memfd_create("nbar", MFD_CLOEXEC);
+            if (fd < 0 || ftruncate(fd, b->size) < 0) { if (fd >= 0) close(fd); return nullptr; }
+            b->data = mmap(nullptr, b->size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            if (b->data == MAP_FAILED) { close(fd); *b = Buf{}; return nullptr; }
+            wl_shm_pool* pool = wl_shm_create_pool(shm, fd, b->size);
+            b->b = wl_shm_pool_create_buffer(pool, 0, w, h, w * 4, WL_SHM_FORMAT_ARGB8888);
+            wl_shm_pool_destroy(pool);
+            close(fd);
+            wl_buffer_add_listener(b->b, &buf_lis, b);
+            b->w = w; b->h = h;
+        }
+        return b;
+    }
+    return nullptr;
+}
+
+void bt_scan(bool on);
+void close_popup() {
+    if (pop == P_BT) bt_scan(false);
+    if (ppop) xdg_popup_destroy(ppop);
+    if (pxs) xdg_surface_destroy(pxs);
+    if (psurf) wl_surface_destroy(psurf);
+    ppop = nullptr; pxs = nullptr; psurf = nullptr;
+    pconfigured = false;
+    for (auto& b : pbufs) buf_free(b);
+    if (pop != P_NONE) { pop = P_NONE; dirty = true; }
+}
+
+void destroy_surface() {
+    close_popup();
+    if (lsurf) zwlr_layer_surface_v1_destroy(lsurf);
+    if (surf) wl_surface_destroy(surf);
+    lsurf = nullptr; surf = nullptr; configured = false;
+    for (auto& b : bufs) buf_free(b);
+}
+
+const zwlr_layer_surface_v1_listener lsurf_lis = {
+    .configure = [](void*, zwlr_layer_surface_v1* s, uint32_t serial, uint32_t w, uint32_t h) {
+        zwlr_layer_surface_v1_ack_configure(s, serial);
+        BW = w; BH = h; W = int(w / S); H = int(h / S); configured = true; dirty = true;
+        if (style == FIXED) {  // opaque hint lets the compositor skip blending
+            wl_region* r = wl_compositor_create_region(comp);
+            wl_region_add(r, 0, 0, BW, BH);
+            wl_surface_set_opaque_region(surf, r);
+            wl_region_destroy(r);
+        }
+    },
+    .closed = [](void*, zwlr_layer_surface_v1*) { destroy_surface(); },
+};
+
+void create_surface() {
+    // shortcut: one surface on the compositor's chosen output at scale 1, add per-output surfaces for multi-monitor/HiDPI
+    surf = wl_compositor_create_surface(comp);
+    lsurf = zwlr_layer_shell_v1_get_layer_surface(lsh, surf, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_TOP, "nbar");
+    zwlr_layer_surface_v1_set_anchor(lsurf, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP |
+        ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+    int h = int(cfg.bar_h[style] * S), top = int(cfg.bar_top[style] * S), side = int(cfg.bar_side[style] * S);
+    zwlr_layer_surface_v1_set_size(lsurf, 0, h);
+    zwlr_layer_surface_v1_set_margin(lsurf, top, side, 0, side);
+    zwlr_layer_surface_v1_set_exclusive_zone(lsurf, h);
+    zwlr_layer_surface_v1_add_listener(lsurf, &lsurf_lis, nullptr);
+    wl_surface_commit(surf);
+}
+
+// ── small helpers ────────────────────────────────────────────────────────────
+std::string read_line(const std::string& path) {
+    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return {};
+    char b[256];
+    ssize_t n = read(fd, b, sizeof b - 1);
+    close(fd);
+    if (n <= 0) return {};
+    std::string s(b, n);
+    while (!s.empty() && (s.back() == '\n' || s.back() == ' ')) s.pop_back();
+    return s;
+}
+
+
+std::string esc(const std::string& s) {
+    char* e = g_markup_escape_text(s.c_str(), -1);
+    std::string r(e);
+    g_free(e);
+    return r;
+}
+
+std::string col(uint32_t c, const std::string& s) {
+    char b[8];
+    snprintf(b, sizeof b, "#%06x", c);
+    return std::string("<span foreground=\"") + b + "\">" + s + "</span>";
+}
+
+void spawn(const char* prog) {
+    posix_spawnattr_t a;
+    posix_spawnattr_init(&a);
+    sigset_t none, def;
+    sigemptyset(&none);
+    sigemptyset(&def);
+    sigaddset(&def, SIGCHLD);  // we ignore SIGCHLD to auto-reap; the child must not inherit that
+    posix_spawnattr_setsigmask(&a, &none);
+    posix_spawnattr_setsigdefault(&a, &def);
+    posix_spawnattr_setflags(&a, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSID);
+    char* argv[] = {const_cast<char*>(prog), nullptr};
+    pid_t pid;
+    if (posix_spawnp(&pid, prog, nullptr, &a, argv, environ) != 0) fprintf(stderr, "nbar: cannot run %s\n", prog);
+    posix_spawnattr_destroy(&a);
+}
+
+// Formats match the old DARK_NIRI tracker (net_tracker.rs / sysinfo.sh).
+std::string fmt_bytes(uint64_t b) {
+    char s[32];
+    double f = b;
+    if (f >= 1073741824.0) snprintf(s, sizeof s, "%.3f GB", f / 1073741824.0);
+    else if (f >= 1048576.0) snprintf(s, sizeof s, "%.1f MB", f / 1048576.0);
+    else if (f >= 1024.0) snprintf(s, sizeof s, "%.0f KB", f / 1024.0);
+    else snprintf(s, sizeof s, "%llu B", (unsigned long long)b);
+    return s;
+}
+
+std::string fmt_speed(uint64_t b) {
+    char s[32];
+    if (b >= 1048576) snprintf(s, sizeof s, "%.1f MB/s", b / 1048576.0);
+    else if (b >= 1024) snprintf(s, sizeof s, "%.0f KB/s", b / 1024.0);
+    else snprintf(s, sizeof s, "%llu B/s", (unsigned long long)b);
+    return s;
+}
+
+// Compact byte count for a narrow bar: 512B, 2K, 3.1M, 1.50G
+std::string fmt_short(uint64_t b) {
+    char s[16];
+    double f = b;
+    if (f >= 1073741824.0) snprintf(s, sizeof s, "%.2fG", f / 1073741824.0);
+    else if (f >= 1048576.0) snprintf(s, sizeof s, "%.1fM", f / 1048576.0);
+    else if (f >= 1024.0) snprintf(s, sizeof s, "%.0fK", f / 1024.0);
+    else snprintf(s, sizeof s, "%lluB", (unsigned long long)b);
+    return s;
+}
+
+std::string first_word(const std::string& s) { return s.substr(0, s.find(' ')); }  // the icon of "icon label"
+
+std::string fmt_time(int64_t us) {
+    char s[16];
+    int64_t t = std::max<int64_t>(us, 0) / 1000000;
+    snprintf(s, sizeof s, "%lld:%02lld", (long long)(t / 60), (long long)(t % 60));
+    return s;
+}
+
+// ── network usage (same file + logic as DARK_NIRI net_tracker, so totals carry over) ──
+struct Usage {
+    std::string boot_id, date, month;
+    uint64_t day = 0, mon = 0;
+    std::map<std::string, uint64_t> ifaces;
+} usage;
+const std::string usage_dir = data_home() + "/" + cfg.usage_dir;
+const std::string usage_path = usage_dir + "/network_usage.json";
+
+uint64_t apply_usage(Usage& u, const std::map<std::string, uint64_t>& totals,
+                     const std::string& boot, const std::string& date, const std::string& month) {
+    bool new_boot = u.boot_id != boot;
+    if (u.date != date) { u.day = 0; u.date = date; }
+    if (u.month != month) { u.mon = 0; u.month = month; }
+    uint64_t d = 0;
+    for (auto& [name, t] : totals) {
+        auto it = u.ifaces.find(name);
+        if (it == u.ifaces.end()) { u.ifaces[name] = t; continue; }  // new iface: baseline only
+        d += new_boot ? t : (t >= it->second ? t - it->second : t);  // reboot / counter reset
+        it->second = t;
+    }
+    u.boot_id = boot;
+    u.day += d;
+    u.mon += d;
+    return d;
+}
+
+void load_usage() {
+    std::ifstream f(usage_path);
+    json j = json::parse(f, nullptr, false);
+    if (j.is_discarded() || !j.is_object()) return;
+    try {
+        usage.boot_id = j.value("boot_id", "");
+        usage.date = j.value("date", "");
+        usage.month = j.value("month", "");
+        usage.day = j.value("day_bytes", uint64_t(0));
+        usage.mon = j.value("month_bytes", uint64_t(0));
+        if (j.contains("ifaces") && j["ifaces"].is_object())
+            for (auto& [k, v] : j["ifaces"].items()) usage.ifaces[k] = v.get<uint64_t>();
+    } catch (const json::exception& e) {
+        fprintf(stderr, "nbar: bad %s: %s\n", usage_path.c_str(), e.what());
+    }
+}
+
+void save_usage() {
+    json j = {{"boot_id", usage.boot_id}, {"date", usage.date}, {"month", usage.month},
+              {"day_bytes", usage.day}, {"month_bytes", usage.mon}, {"ifaces", usage.ifaces}};
+    std::error_code ec;
+    fs::create_directories(usage_dir, ec);
+    std::string tmp = usage_path + ".tmp";
+    {
+        std::ofstream o(tmp);
+        o << j.dump(2);
+        if (!o) return;
+    }
+    rename(tmp.c_str(), usage_path.c_str());
+}
+
+bool is_physical(const fs::path& p) {
+    std::string n = p.filename();
+    for (auto pre : {"lo", "docker", "veth", "virbr", "br-", "tun", "wg", "tailscale", "dummy", "zt"})
+        if (n.starts_with(pre)) return false;
+    if (fs::exists(p / "device")) return true;
+    for (auto pre : {"wlan", "wlp", "enp", "eth", "eno", "usb", "enx", "wwan", "wwp"})
+        if (n.starts_with(pre)) return true;
+    return false;
+}
+
+uint64_t prev_rx, prev_tx, rate_rx, rate_tx;  // last speed in bytes/s, for the compact text
+double prev_t;
+int ticks;
+
+void tick_net() {
+    std::map<std::string, uint64_t> totals;
+    uint64_t rx = 0, tx = 0;
+    std::error_code ec;
+    for (auto& e : fs::directory_iterator("/sys/class/net", ec)) {
+        if (!is_physical(e.path())) continue;
+        uint64_t r = strtoull(read_line(e.path() / "statistics/rx_bytes").c_str(), nullptr, 10);
+        uint64_t t = strtoull(read_line(e.path() / "statistics/tx_bytes").c_str(), nullptr, 10);
+        totals[e.path().filename()] = r + t;
+        rx += r; tx += t;
+    }
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    double now = ts.tv_sec + ts.tv_nsec / 1e9, dt = now - prev_t;
+    if (prev_t > 0 && dt > 0.05) {
+        uint64_t dr = rx >= prev_rx ? rx - prev_rx : 0, dtx = tx >= prev_tx ? tx - prev_tx : 0;
+        rate_rx = dr / dt;
+        rate_tx = dtx / dt;
+        set(speed, col(pal.muted, txt.down) + " " + fmt_speed(dr / dt) + "  " + col(pal.muted, txt.up) + " " + fmt_speed(dtx / dt));
+    }
+    prev_rx = rx; prev_tx = tx; prev_t = now;
+
+    time_t t = time(nullptr);
+    char date[16], month[8];
+    strftime(date, sizeof date, "%Y-%m-%d", localtime(&t));
+    strftime(month, sizeof month, "%Y-%m", localtime(&t));
+    apply_usage(usage, totals, read_line("/proc/sys/kernel/random/boot_id"), date, month);
+    set(data_day, fmt_bytes(usage.day));
+    set(data_month, fmt_bytes(usage.mon));
+    // Baselines are saved with the totals, so a crash between saves loses nothing.
+    if (++ticks % 60 == 0) save_usage();
+}
+
+// ── battery, backlight, clock ────────────────────────────────────────────────
+std::string bat_dir, bl_dir, bl_name;
+pid_t rec_pid;
+std::string rec_text;  // "mm:ss" while nshot records, empty otherwise
+int bl_max;
+
+void tick_misc() {
+    char b[64];
+    time_t t = time(nullptr);
+    strftime(b, sizeof b, txt.clock_fmt.c_str(), localtime(&t));
+    set(clock_text, std::string(b));
+    if (!bat_dir.empty()) {
+        std::string c = read_line(bat_dir + "/capacity");
+        set(bat, c.empty() ? -1 : atoi(c.c_str()));
+        set(charging, read_line(bat_dir + "/status") == "Charging");
+    }
+    if (bl_max > 0) set(bri, int(atoi(read_line(bl_dir + "/brightness").c_str()) * 100.0 / bl_max + 0.5));
+    std::istringstream rec(read_line(runtime_dir() + "/" + cfg.rec_file));
+    long start = 0;
+    rec_pid = 0;
+    rec >> rec_pid >> start;
+    std::string r;
+    if (rec_pid > 0 && kill(rec_pid, 0) == 0) {
+        long e = std::max(0L, long(t) - start);
+        char b[32];
+        snprintf(b, sizeof b, "%02ld:%02ld", e / 60, e % 60);
+        r = b;
+    } else rec_pid = 0;
+    set(rec_text, r);
+}
+
+// ── niri IPC ─────────────────────────────────────────────────────────────────
+int niri_connect() {
+    const char* p = getenv("NIRI_SOCKET");
+    if (!p) return -1;
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    sockaddr_un a{};
+    a.sun_family = AF_UNIX;
+    strncpy(a.sun_path, p, sizeof a.sun_path - 1);
+    if (fd < 0 || connect(fd, (sockaddr*)&a, sizeof a) < 0) { if (fd >= 0) close(fd); return -1; }
+    return fd;
+}
+
+void niri_send(int fd, const std::string& req) {
+    std::string s = req + "\n";
+    if (write(fd, s.data(), s.size()) < 0) perror("nbar: niri write");
+}
+
+void niri_focus(uint64_t id) {
+    int fd = niri_connect();
+    if (fd < 0) return;
+    niri_send(fd, R"({"Action":{"FocusWorkspace":{"reference":{"Id":)" + std::to_string(id) + "}}}}");
+    char b[64];
+    (void)!read(fd, b, sizeof b);  // wait for the reply so niri handles it before we close
+    close(fd);
+}
+
+std::string niri_buf;
+
+void niri_event(const std::string& line) {
+    json j = json::parse(line, nullptr, false);
+    if (j.is_discarded() || !j.is_object()) return;
+    try {
+        if (j.contains("WorkspacesChanged")) {
+            std::vector<Ws> v;
+            for (auto& w : j["WorkspacesChanged"]["workspaces"])
+                v.push_back({w["id"], w["idx"], w["is_active"], w["is_focused"], !w["active_window_id"].is_null(),
+                             w["output"].is_string() ? w["output"].get<std::string>() : ""});
+            std::sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.output != b.output ? a.output < b.output : a.idx < b.idx; });
+            set(workspaces, v);
+        } else if (j.contains("WorkspaceActivated")) {
+            uint64_t id = j["WorkspaceActivated"]["id"];
+            bool focused = j["WorkspaceActivated"]["focused"];
+            auto it = std::find_if(workspaces.begin(), workspaces.end(), [&](auto& w) { return w.id == id; });
+            if (it == workspaces.end()) return;
+            std::string out = it->output;
+            for (auto& w : workspaces) {
+                if (w.output == out) w.active = w.id == id;
+                if (focused) w.focused = w.id == id;
+            }
+            dirty = true;
+        } else if (j.contains("WorkspaceActiveWindowChanged")) {
+            auto& e = j["WorkspaceActiveWindowChanged"];
+            uint64_t id = e["workspace_id"];
+            for (auto& w : workspaces)
+                if (w.id == id) set(w.occupied, !e["active_window_id"].is_null());
+        }
+    } catch (const json::exception& e) {
+        fprintf(stderr, "nbar: niri event: %s\n", e.what());
+    }
+}
+
+void niri_cb(pa_mainloop_api* a, pa_io_event* e, int fd, pa_io_event_flags_t, void*) {
+    char b[16384];
+    ssize_t n = read(fd, b, sizeof b);
+    if (n <= 0) { a->io_free(e); close(fd); return; }  // niri gone; wayland will exit us too
+    niri_buf.append(b, n);
+    for (size_t p; (p = niri_buf.find('\n')) != std::string::npos;) {
+        niri_event(niri_buf.substr(0, p));
+        niri_buf.erase(0, p + 1);
+    }
+}
+
+// ── pulseaudio (volume) ──────────────────────────────────────────────────────
+pa_context* pctx;
+pa_cvolume sink_cv;
+std::string sink_name;
+void pulse_connect();
+
+void sink_cb(pa_context*, const pa_sink_info* i, int eol, void*) {
+    if (eol || !i) return;
+    sink_cv = i->volume;
+    sink_name = i->name;
+    int v = int((pa_cvolume_avg(&i->volume) * 100.0 + PA_VOLUME_NORM / 2) / PA_VOLUME_NORM);
+    bool changed = vol >= 0 && (v != vol || bool(i->mute) != muted);  // vol < 0: first read after (re)connect
+    set(vol, v);
+    set(muted, bool(i->mute));
+    if (changed) show_osd(OSD_VOL);
+}
+
+void query_sink() { pa_operation_unref(pa_context_get_sink_info_by_name(pctx, "@DEFAULT_SINK@", sink_cb, nullptr)); }
+
+// Popup lists: outputs, inputs (without monitors), playing apps. Built in temp vectors, swapped in at end-of-list.
+struct AudioItem {
+    uint32_t index;
+    std::string name, label;  // pulse name (for defaults), what we show
+    int vol;                  // percent
+    bool mute;
+    uint8_t channels;
+    bool operator==(const AudioItem&) const = default;
+};
+std::vector<AudioItem> sinks, sources, apps, sinks_tmp, sources_tmp, apps_tmp;
+std::string default_sink, default_source;
+void popup_resize();
+
+int percent(const pa_cvolume& v) { return int((pa_cvolume_avg(&v) * 100.0 + PA_VOLUME_NORM / 2) / PA_VOLUME_NORM); }
+
+void refresh_audio() {
+    if (!pctx) return;
+    pa_operation_unref(pa_context_get_server_info(pctx, [](pa_context*, const pa_server_info* i, void*) {
+        if (!i) return;
+        set(default_sink, std::string(i->default_sink_name ? i->default_sink_name : ""));
+        set(default_source, std::string(i->default_source_name ? i->default_source_name : ""));
+    }, nullptr));
+    pa_operation_unref(pa_context_get_sink_info_list(pctx, [](pa_context*, const pa_sink_info* i, int eol, void*) {
+        if (eol) { set(sinks, sinks_tmp); sinks_tmp.clear(); popup_resize(); return; }
+        sinks_tmp.push_back({i->index, i->name, i->description ? i->description : i->name, percent(i->volume), bool(i->mute), i->volume.channels});
+    }, nullptr));
+    pa_operation_unref(pa_context_get_source_info_list(pctx, [](pa_context*, const pa_source_info* i, int eol, void*) {
+        if (eol) { set(sources, sources_tmp); sources_tmp.clear(); popup_resize(); return; }
+        if (i->monitor_of_sink != PA_INVALID_INDEX) return;  // "Monitor of …" sources are not microphones
+        sources_tmp.push_back({i->index, i->name, i->description ? i->description : i->name, percent(i->volume), bool(i->mute), i->volume.channels});
+    }, nullptr));
+    pa_operation_unref(pa_context_get_sink_input_info_list(pctx, [](pa_context*, const pa_sink_input_info* i, int eol, void*) {
+        if (eol) { set(apps, apps_tmp); apps_tmp.clear(); popup_resize(); return; }
+        const char* app = pa_proplist_gets(i->proplist, PA_PROP_APPLICATION_NAME);
+        apps_tmp.push_back({i->index, i->name ? i->name : "", app ? app : (i->name ? i->name : "?"), percent(i->volume), bool(i->mute), i->volume.channels});
+    }, nullptr));
+}
+
+pa_cvolume cvolume(uint8_t channels, int pct) {
+    pa_cvolume cv;
+    pa_cvolume_set(&cv, channels ? channels : 2, pa_volume_t(std::clamp(pct, 0, 100) * double(PA_VOLUME_NORM) / 100));
+    return cv;
+}
+
+// which: 0 output (default sink), 1 input (default source), 2 app
+void audio_set_volume(int which, int idx, int pct) {
+    if (!pctx) return;
+    if (which == 2 && size_t(idx) < apps.size()) {
+        pa_cvolume cv = cvolume(apps[idx].channels, pct);
+        pa_operation_unref(pa_context_set_sink_input_volume(pctx, apps[idx].index, &cv, nullptr, nullptr));
+        return;
+    }
+    auto& list = which == 0 ? sinks : sources;
+    const std::string& def = which == 0 ? default_sink : default_source;
+    for (auto& d : list) {
+        if (d.name != def) continue;
+        pa_cvolume cv = cvolume(d.channels, pct);
+        if (which == 0) pa_operation_unref(pa_context_set_sink_volume_by_index(pctx, d.index, &cv, nullptr, nullptr));
+        else pa_operation_unref(pa_context_set_source_volume_by_index(pctx, d.index, &cv, nullptr, nullptr));
+    }
+}
+
+void audio_toggle_mute(int which, int idx) {
+    if (!pctx) return;
+    if (which == 2 && size_t(idx) < apps.size()) {
+        pa_operation_unref(pa_context_set_sink_input_mute(pctx, apps[idx].index, !apps[idx].mute, nullptr, nullptr));
+        return;
+    }
+    auto& list = which == 0 ? sinks : sources;
+    const std::string& def = which == 0 ? default_sink : default_source;
+    for (auto& d : list)
+        if (d.name == def) {
+            if (which == 0) pa_operation_unref(pa_context_set_sink_mute_by_index(pctx, d.index, !d.mute, nullptr, nullptr));
+            else pa_operation_unref(pa_context_set_source_mute_by_index(pctx, d.index, !d.mute, nullptr, nullptr));
+        }
+}
+
+void audio_set_default(int which, int idx) {  // PipeWire moves the streams that follow the default
+    auto& list = which == 0 ? sinks : sources;
+    if (!pctx || size_t(idx) >= list.size()) return;
+    if (which == 0) pa_operation_unref(pa_context_set_default_sink(pctx, list[idx].name.c_str(), nullptr, nullptr));
+    else pa_operation_unref(pa_context_set_default_source(pctx, list[idx].name.c_str(), nullptr, nullptr));
+}
+
+void pulse_state(pa_context* c, void*) {
+    switch (pa_context_get_state(c)) {
+    case PA_CONTEXT_READY:
+        pa_context_set_subscribe_callback(c, [](pa_context*, pa_subscription_event_type_t, uint32_t, void*) {
+            query_sink();
+            if (pop == P_AUDIO) refresh_audio();
+        }, nullptr);
+        pa_operation_unref(pa_context_subscribe(c, pa_subscription_mask_t(PA_SUBSCRIPTION_MASK_SINK | PA_SUBSCRIPTION_MASK_SERVER |
+            PA_SUBSCRIPTION_MASK_SOURCE | PA_SUBSCRIPTION_MASK_SINK_INPUT), nullptr, nullptr));
+        query_sink();
+        break;
+    case PA_CONTEXT_FAILED:
+    case PA_CONTEXT_TERMINATED: {
+        set(vol, -1);
+        pa_context_unref(c);
+        pctx = nullptr;
+        timeval tv;
+        gettimeofday(&tv, nullptr);
+        tv.tv_sec += 2;
+        api->time_new(api, &tv, [](pa_mainloop_api* a, pa_time_event* e, const timeval*, void*) { a->time_free(e); pulse_connect(); }, nullptr);
+        break;
+    }
+    default: break;
+    }
+}
+
+void pulse_connect() {
+    pctx = pa_context_new(api, "nbar");
+    pa_context_set_state_callback(pctx, pulse_state, nullptr);
+    pa_context_connect(pctx, nullptr, PA_CONTEXT_NOFAIL, nullptr);
+}
+
+void volume_step(int dir) {
+    if (!pctx || sink_name.empty()) return;
+    pa_cvolume cv = sink_cv;
+    pa_volume_t step = PA_VOLUME_NORM * cfg.vol_step / 100;
+    if (dir > 0) pa_cvolume_inc_clamp(&cv, step, PA_VOLUME_NORM);
+    else pa_cvolume_dec(&cv, step);
+    pa_operation_unref(pa_context_set_sink_volume_by_name(pctx, sink_name.c_str(), &cv, nullptr, nullptr));
+}
+
+void volume_mute() {
+    if (pctx && !sink_name.empty())
+        pa_operation_unref(pa_context_set_sink_mute_by_name(pctx, sink_name.c_str(), !muted, nullptr, nullptr));
+}
+
+// ── D-Bus: music (playerctld), power profiles, NetworkManager, logind ────────
+std::unique_ptr<sdbus::IConnection> sbus, ybus;
+std::unique_ptr<sdbus::IProxy> mpris, ppd, nm, wdev, login;
+std::string wifi_dev;
+constexpr const char* PLAYER = "org.mpris.MediaPlayer2.Player";
+constexpr const char* PPD = "net.hadess.PowerProfiles";
+constexpr const char* NM = "org.freedesktop.NetworkManager";
+constexpr const char* WIFI = "org.freedesktop.NetworkManager.Device.Wireless";
+using Props = std::map<std::string, sdbus::Variant>;
+using ConnSettings = std::map<std::string, Props>;
+
+int64_t as_int(const sdbus::Variant& v) {  // players disagree on the integer type
+    if (v.containsValueOfType<int64_t>()) return v.get<int64_t>();
+    if (v.containsValueOfType<uint64_t>()) return v.get<uint64_t>();
+    if (v.containsValueOfType<int32_t>()) return v.get<int32_t>();
+    if (v.containsValueOfType<uint32_t>()) return v.get<uint32_t>();
+    return 0;
+}
+
+void read_pos() {
+    try {
+        sdbus::Variant p = mpris->getProperty("Position").onInterface(PLAYER);
+        Music m = mus;
+        m.pos = as_int(p);
+        set(mus, m);
+    } catch (const sdbus::Error&) {}
+}
+
+// ── album art: cached on disk, fetched once on a worker thread ───────────────
+cairo_surface_t* art;
+std::string art_for, art_pending, art_failed;
+int art_efd = -1;
+
+std::string art_path(const std::string& url) {
+    return cache_home() + "/" + cfg.art_cache + "/" + std::to_string(std::hash<std::string>{}(url));
+}
+
+void download(const std::string& url, const std::string& path) {  // runs on a worker thread
+    std::error_code ec;
+    fs::create_directories(fs::path(path).parent_path(), ec);
+    std::string part = path + ".part";
+    FILE* f = fopen(part.c_str(), "wb");
+    if (!f) return;
+    CURL* c = curl_easy_init();
+    curl_easy_setopt(c, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(c, CURLOPT_WRITEDATA, f);
+    curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(c, CURLOPT_FAILONERROR, 1L);
+    curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(c, CURLOPT_TIMEOUT, long(cfg.art_timeout_s));
+    curl_easy_setopt(c, CURLOPT_MAXFILESIZE_LARGE, curl_off_t(cfg.art_max_bytes));
+    bool ok = curl_easy_perform(c) == CURLE_OK;
+    curl_easy_cleanup(c);
+    fclose(f);
+    if (ok) rename(part.c_str(), path.c_str());
+    else remove(part.c_str());
+}
+
+void ensure_art() {
+    const std::string& u = mus.art_url;
+    if (u == art_for) return;
+    if (art) { cairo_surface_destroy(art); art = nullptr; }
+    art_for = u;
+    pdirty = true;
+    if (u.starts_with("file://")) {
+        if (char* fn = g_filename_from_uri(u.c_str(), nullptr, nullptr)) { art = load_image(fn); g_free(fn); }
+        return;
+    }
+    if (!u.starts_with("http") || u == art_failed) return;
+    std::string path = art_path(u);
+    if ((art = load_image(path)) || art_pending == u || !art_pending.empty()) return;
+    art_pending = u;
+    std::string fetch = u;
+    if (auto i = fetch.find(cfg.spotify_art_big); i != std::string::npos)
+        fetch.replace(i, cfg.spotify_art_big.size(), cfg.spotify_art_small);
+    // shortcut: cache never shrinks (~3 KB per Spotify song), add pruning if it ever matters
+    std::thread([fetch, path] {
+        download(fetch, path);
+        uint64_t one = 1;
+        (void)!write(art_efd, &one, sizeof one);
+    }).detach();
+}
+
+void art_done_cb(pa_mainloop_api*, pa_io_event*, int fd, pa_io_event_flags_t, void*) {
+    uint64_t v;
+    (void)!read(fd, &v, sizeof v);
+    if (!fs::exists(art_path(art_pending))) art_failed = art_pending;  // don't retry a broken URL
+    art_pending.clear();
+    art_for.clear();  // force ensure_art to look again
+    ensure_art();
+}
+
+// ── seeking ──────────────────────────────────────────────────────────────────
+bool seeking;
+int64_t seek_pos;
+double seek_x0, seek_w;
+
+void seek_update(double x) {
+    seek_pos = int64_t(std::clamp((x - seek_x0) / seek_w, 0.0, 1.0) * mus.len);
+    pdirty = true;
+}
+
+void seek_commit() {
+    seeking = false;
+    try {
+        mpris->callMethod("SetPosition").onInterface(PLAYER).withArguments(sdbus::ObjectPath{mus.trackid}, seek_pos);
+    } catch (const sdbus::Error&) {  // player without a valid trackid: relative seek instead
+        try { mpris->callMethod("Seek").onInterface(PLAYER).withArguments(int64_t(seek_pos - mus.pos)); }
+        catch (const sdbus::Error& e) { fprintf(stderr, "nbar: seek: %s\n", e.what()); }
+    }
+    Music m = mus;
+    m.pos = seek_pos;
+    set(mus, m);
+}
+
+void read_music() {
+    Music m;
+    try {
+        sdbus::Variant st = mpris->getProperty("PlaybackStatus").onInterface(PLAYER);
+        m.status = st.get<std::string>();
+        if (m.status == "Stopped") m.status.clear();
+        if (!m.status.empty()) {
+            sdbus::Variant md = mpris->getProperty("Metadata").onInterface(PLAYER);
+            auto meta = md.get<Props>();
+            if (auto it = meta.find("xesam:title"); it != meta.end() && it->second.containsValueOfType<std::string>())
+                m.title = it->second.get<std::string>();
+            if (auto it = meta.find("xesam:artist"); it != meta.end()) {
+                if (it->second.containsValueOfType<std::vector<std::string>>()) {
+                    auto a = it->second.get<std::vector<std::string>>();
+                    if (!a.empty()) m.artist = a[0];
+                } else if (it->second.containsValueOfType<std::string>()) m.artist = it->second.get<std::string>();
+            }
+            if (auto it = meta.find("mpris:length"); it != meta.end()) m.len = as_int(it->second);
+            if (auto it = meta.find("mpris:trackid"); it != meta.end()) {
+                if (it->second.containsValueOfType<sdbus::ObjectPath>()) m.trackid = it->second.get<sdbus::ObjectPath>();
+                else if (it->second.containsValueOfType<std::string>()) m.trackid = it->second.get<std::string>();
+            }
+            if (auto it = meta.find("mpris:artUrl"); it != meta.end() && it->second.containsValueOfType<std::string>())
+                m.art_url = it->second.get<std::string>();
+            m.pos = mus.pos;
+        }
+    } catch (const sdbus::Error&) {}  // no player: hide the module
+    set(mus, m);
+    if (m.status.empty() && pop == P_MUSIC) close_popup();
+    if (pop == P_MUSIC) { read_pos(); ensure_art(); }
+}
+
+void read_power() {
+    std::string p;
+    try {
+        sdbus::Variant v = ppd->getProperty("ActiveProfile").onInterface(PPD);
+        p = v.get<std::string>();
+    } catch (const sdbus::Error&) {}
+    set(power, p);
+}
+
+void read_net() {
+    std::string type = "none", name;
+    try {
+        sdbus::Variant we = nm->getProperty("WirelessEnabled").onInterface(NM);
+        set(wifi_on, we.get<bool>());
+        sdbus::Variant pc = nm->getProperty("PrimaryConnection").onInterface(NM);
+        auto path = pc.get<sdbus::ObjectPath>();
+        if (path != "/") {
+            auto ac = sdbus::createProxy(*ybus, sdbus::ServiceName{NM}, path);
+            sdbus::Variant id = ac->getProperty("Id").onInterface("org.freedesktop.NetworkManager.Connection.Active");
+            sdbus::Variant ty = ac->getProperty("Type").onInterface("org.freedesktop.NetworkManager.Connection.Active");
+            name = id.get<std::string>();
+            std::string t = ty.get<std::string>();
+            type = t == "802-11-wireless" ? "wifi" : t == "802-3-ethernet" ? "ethernet" : "other";
+        }
+    } catch (const sdbus::Error&) {}
+    set(net_type, type);
+    set(net_name, name);
+}
+
+std::unique_ptr<sdbus::IProxy> nmset;
+std::map<std::string, std::string> saved;  // ssid -> settings connection path
+
+void read_saved() {
+    std::map<std::string, std::string> m;
+    try {
+        std::vector<sdbus::ObjectPath> conns;
+        nmset->callMethod("ListConnections").onInterface("org.freedesktop.NetworkManager.Settings").storeResultsTo(conns);
+        for (auto& c : conns) {
+            ConnSettings s;
+            auto cp = sdbus::createProxy(*ybus, sdbus::ServiceName{NM}, c);
+            try { cp->callMethod("GetSettings").onInterface("org.freedesktop.NetworkManager.Settings.Connection").storeResultsTo(s); }
+            catch (const sdbus::Error&) { continue; }  // profiles of other users are not readable
+            auto w = s.find("802-11-wireless");
+            if (w == s.end() || !w->second.count("ssid")) continue;
+            auto b = w->second["ssid"].get<std::vector<uint8_t>>();
+            m[std::string(b.begin(), b.end())] = c;
+        }
+    } catch (const sdbus::Error& e) { fprintf(stderr, "nbar: saved networks: %s\n", e.what()); }
+    saved = m;
+}
+
+void read_aps() {
+    if (!wdev) return;
+    std::vector<Ap> v;
+    try {
+        std::vector<sdbus::ObjectPath> paths;
+        wdev->callMethod("GetAllAccessPoints").onInterface(WIFI).storeResultsTo(paths);
+        sdbus::Variant act = wdev->getProperty("ActiveAccessPoint").onInterface(WIFI);
+        auto active = act.get<sdbus::ObjectPath>();
+        for (auto& p : paths) {
+            Props pr;
+            auto ap = sdbus::createProxy(*ybus, sdbus::ServiceName{NM}, p);
+            ap->callMethod("GetAll").onInterface("org.freedesktop.DBus.Properties")
+                .withArguments(std::string("org.freedesktop.NetworkManager.AccessPoint")).storeResultsTo(pr);
+            auto ssid = pr["Ssid"].get<std::vector<uint8_t>>();
+            if (ssid.empty()) continue;  // hidden network
+            Ap a{p, std::string(ssid.begin(), ssid.end()), pr["Strength"].get<uint8_t>(),
+                 pr["Flags"].get<uint32_t>() || pr["WpaFlags"].get<uint32_t>() || pr["RsnFlags"].get<uint32_t>(), p == active};
+            if (auto it = saved.find(a.ssid); it != saved.end()) { a.saved = true; a.conn = it->second; }
+            auto same = std::find_if(v.begin(), v.end(), [&](auto& o) { return o.ssid == a.ssid; });
+            if (same == v.end()) v.push_back(a);
+            else if (a.active || (!same->active && a.strength > same->strength)) *same = a;
+        }
+    } catch (const sdbus::Error& e) { fprintf(stderr, "nbar: wifi list: %s\n", e.what()); }
+    std::sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.active != b.active ? a.active : a.strength > b.strength; });
+    if (v.size() > size_t(cfg.wifi_rows)) v.resize(cfg.wifi_rows);
+    set(aps, v);
+}
+
+void wifi_scan() {
+    if (!wdev) return;
+    try {
+        wdev->callMethodAsync("RequestScan").onInterface(WIFI).withArguments(Props{})
+            .uponReplyInvoke([](std::optional<sdbus::Error>) {});  // "scan too frequent" is fine to ignore
+    } catch (const sdbus::Error&) {}
+}
+
+void wifi_toggle() {
+    try { nm->setProperty("WirelessEnabled").onInterface(NM).toValue(!wifi_on); }
+    catch (const sdbus::Error& e) { fprintf(stderr, "nbar: wifi toggle: %s\n", e.what()); }
+}
+
+void wifi_connect(const Ap& ap) {
+    auto log = [](std::optional<sdbus::Error> e) { if (e) fprintf(stderr, "nbar: wifi connect: %s\n", e->what()); };
+    try {
+        if (ap.saved)
+            nm->callMethodAsync("ActivateConnection").onInterface(NM)
+                .withArguments(sdbus::ObjectPath{ap.conn}, sdbus::ObjectPath{wifi_dev}, sdbus::ObjectPath{ap.path})
+                .uponReplyInvoke([log](std::optional<sdbus::Error> e, sdbus::ObjectPath) { log(e); });
+        else  // unknown network: NM builds the profile, nm-applet's secret agent asks for the password
+            nm->callMethodAsync("AddAndActivateConnection").onInterface(NM)
+                .withArguments(ConnSettings{}, sdbus::ObjectPath{wifi_dev}, sdbus::ObjectPath{ap.path})
+                .uponReplyInvoke([log](std::optional<sdbus::Error> e, sdbus::ObjectPath, sdbus::ObjectPath) { log(e); });
+    } catch (const sdbus::Error& e) { fprintf(stderr, "nbar: wifi connect: %s\n", e.what()); }
+}
+
+void wifi_forget(const Ap& ap) {
+    if (!ap.saved) return;
+    try {
+        auto cp = sdbus::createProxy(*ybus, sdbus::ServiceName{NM}, sdbus::ObjectPath{ap.conn});
+        cp->callMethod("Delete").onInterface("org.freedesktop.NetworkManager.Settings.Connection");
+    } catch (const sdbus::Error& e) { fprintf(stderr, "nbar: wifi forget: %s\n", e.what()); }
+}
+
+void brightness_step(int dir) {
+    if (!login || bl_max <= 0) return;
+    int cur = atoi(read_line(bl_dir + "/brightness").c_str());
+    int v = std::clamp(cur + dir * bl_max * cfg.bri_step / 100, std::max(1, bl_max * cfg.bri_min / 100), bl_max);
+    try {
+        login->callMethod("SetBrightness").onInterface("org.freedesktop.login1.Session")
+            .withArguments(std::string("backlight"), bl_name, uint32_t(v));
+        set(bri, int(v * 100.0 / bl_max + 0.5));
+        show_osd(OSD_BRI);
+    } catch (const sdbus::Error& e) { fprintf(stderr, "nbar: brightness: %s\n", e.what()); }
+}
+
+void power_cycle() {
+    if (!ppd || power.empty()) return;
+    std::string next = power == "power-saver" ? "balanced" : power == "balanced" ? "performance" : "power-saver";
+    try { ppd->setProperty("ActiveProfile").onInterface(PPD).toValue(next); }
+    catch (const sdbus::Error& e) { fprintf(stderr, "nbar: power profile: %s\n", e.what()); }
+}
+
+void mpris_call(const char* m) {
+    try { mpris->callMethod(m).onInterface(PLAYER); }
+    catch (const sdbus::Error&) {}
+}
+
+// nnotify (notify/) owns the history and DND state; the bar only mirrors it.
+std::unique_ptr<sdbus::IProxy> notifd;
+constexpr const char* NOTIF_OWN = "org.niridots.Notifications";
+
+// ── Bluetooth (BlueZ) ────────────────────────────────────────────────────────
+struct BtDev {
+    std::string path, name, icon;
+    bool paired = false, connected = false, trusted = false;
+    int rssi = -1000, battery = -1;
+    bool operator==(const BtDev&) const = default;
+};
+std::vector<BtDev> bt_devs;
+std::string bt_adapter;  // object path, empty = no adapter
+bool bt_powered = false, bt_scanning = false, bt_stale = false;
+std::set<std::string> bt_busy;  // devices with a connect / pair in flight
+std::string bt_pairing;         // device the user asked to pair, accepted by our agent for a short while
+time_t bt_pairing_at;
+std::map<std::string, std::unique_ptr<sdbus::IProxy>> bt_proxies;  // kept alive for async calls
+std::unique_ptr<sdbus::IProxy> bluez_root;
+std::unique_ptr<sdbus::IObject> bt_agent;
+int64_t bt_last_read;
+constexpr const char* BLUEZ = "org.bluez";
+using Managed = std::map<sdbus::ObjectPath, std::map<std::string, std::map<std::string, sdbus::Variant>>>;
+
+int64_t mono_ms() {
+    timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+sdbus::IProxy& bt_proxy(const std::string& path) {
+    auto& p = bt_proxies[path];
+    if (!p) p = sdbus::createProxy(*ybus, sdbus::ServiceName{BLUEZ}, sdbus::ObjectPath{path});
+    return *p;
+}
+
+template <class T> T prop(const std::map<std::string, sdbus::Variant>& m, const char* k, T def) {
+    auto it = m.find(k);
+    return it != m.end() && it->second.containsValueOfType<T>() ? it->second.get<T>() : def;
+}
+
+void read_bt() {
+    bt_last_read = mono_ms();
+    bt_stale = false;
+    std::vector<BtDev> v;
+    std::string adapter;
+    bool powered = false;
+    try {
+        Managed objs;
+        bluez_root->callMethod("GetManagedObjects").onInterface("org.freedesktop.DBus.ObjectManager").storeResultsTo(objs);
+        for (auto& [path, ifs] : objs) {
+            if (auto a = ifs.find("org.bluez.Adapter1"); a != ifs.end() && adapter.empty()) {
+                adapter = path;
+                powered = prop(a->second, "Powered", false);
+            }
+            auto d = ifs.find("org.bluez.Device1");
+            if (d == ifs.end()) continue;
+            BtDev b{path, prop<std::string>(d->second, "Alias", ""), prop<std::string>(d->second, "Icon", "")};
+            b.paired = prop(d->second, "Paired", false);
+            b.connected = prop(d->second, "Connected", false);
+            b.trusted = prop(d->second, "Trusted", false);
+            b.rssi = prop<int16_t>(d->second, "RSSI", -1000);
+            if (auto bat = ifs.find("org.bluez.Battery1"); bat != ifs.end()) b.battery = prop<uint8_t>(bat->second, "Percentage", 255);
+            if (b.battery == 255) b.battery = -1;
+            bool named = !b.name.empty() && b.name != path.substr(path.rfind("dev_") + 4);  // unnamed ones show their address
+            if (b.paired || (named && b.rssi > -1000)) v.push_back(b);
+        }
+    } catch (const sdbus::Error&) {}  // bluetoothd not running: no module
+    std::sort(v.begin(), v.end(), [](auto& a, auto& b) {
+        if (a.connected != b.connected) return a.connected;
+        if (a.paired != b.paired) return a.paired;
+        return a.rssi > b.rssi;
+    });
+    if (v.size() > size_t(cfg.bt_rows)) v.resize(cfg.bt_rows);
+    set(bt_adapter, adapter);
+    set(bt_powered, powered);
+    set(bt_devs, v);
+}
+
+void bt_changed() {  // any BlueZ signal; scanning sends many, so re-read at most every bt_reread_ms (the tick catches up)
+    if (mono_ms() - bt_last_read >= cfg.bt_reread_ms) read_bt();
+    else bt_stale = true;
+}
+
+void bt_scan(bool on) {
+    if (bt_adapter.empty() || on == bt_scanning || (on && !bt_powered)) return;
+    bt_scanning = on;
+    try {
+        bt_proxy(bt_adapter).callMethodAsync(on ? "StartDiscovery" : "StopDiscovery").onInterface("org.bluez.Adapter1")
+            .uponReplyInvoke([](std::optional<sdbus::Error>) {});  // "already discovering" etc. don't matter
+    } catch (const sdbus::Error&) {}
+}
+
+void bt_power(bool on) {
+    try { bt_proxy(bt_adapter).setProperty("Powered").onInterface("org.bluez.Adapter1").toValue(on); }
+    catch (const sdbus::Error& e) { fprintf(stderr, "nbar: bluetooth power: %s\n", e.what()); }
+}
+
+void bt_call(const std::string& path, const char* method, std::function<void()> then = nullptr) {
+    bt_busy.insert(path);
+    dirty = true;
+    try {
+        bt_proxy(path).callMethodAsync(method).onInterface("org.bluez.Device1").withTimeout(std::chrono::seconds(30))
+            .uponReplyInvoke([path, method, then](std::optional<sdbus::Error> e) {
+                bt_busy.erase(path);
+                if (e) fprintf(stderr, "nbar: bluetooth %s: %s\n", method, e->what());
+                else if (then) then();
+                read_bt();
+                dirty = true;
+            });
+    } catch (const sdbus::Error& e) { bt_busy.erase(path); fprintf(stderr, "nbar: bluetooth %s: %s\n", method, e.what()); }
+}
+
+void bt_click(const BtDev& d) {
+    if (bt_busy.count(d.path)) return;
+    if (d.connected) { bt_call(d.path, "Disconnect"); return; }
+    if (d.paired) { bt_call(d.path, "Connect"); return; }
+    bt_pairing = d.path;  // our agent accepts this one pairing for bt_pair_window_s
+    bt_pairing_at = time(nullptr);
+    std::string path = d.path;
+    bt_call(path, "Pair", [path] {
+        try { bt_proxy(path).setProperty("Trusted").onInterface("org.bluez.Device1").toValue(true); }  // reconnects on its own later
+        catch (const sdbus::Error&) {}
+        bt_call(path, "Connect");
+    });
+}
+
+// Pairing agent: BlueZ asks it to confirm pairings. Only a pairing the user just started from the popup is
+// accepted, so nobody nearby can pair with this machine behind your back.
+void bt_register_agent() {
+    auto allowed = [](const sdbus::ObjectPath& dev) {
+        return dev == bt_pairing && time(nullptr) - bt_pairing_at <= cfg.bt_pair_window_s;
+    };
+    auto reject = [] { throw sdbus::Error(sdbus::Error::Name{"org.bluez.Error.Rejected"}, "not started from niri-dots"); };
+    sdbus::ObjectPath path{"/org/niridots/bluetooth_agent"};
+    bt_agent = sdbus::createObject(*ybus, path);
+    bt_agent->addVTable(
+        sdbus::registerMethod("Release").implementedAs([] {}),
+        sdbus::registerMethod("RequestPinCode").implementedAs([reject](const sdbus::ObjectPath&) -> std::string { reject(); return ""; }),
+        sdbus::registerMethod("DisplayPinCode").implementedAs([](const sdbus::ObjectPath&, const std::string&) {}),
+        sdbus::registerMethod("RequestPasskey").implementedAs([reject](const sdbus::ObjectPath&) -> uint32_t { reject(); return 0; }),
+        sdbus::registerMethod("DisplayPasskey").implementedAs([](const sdbus::ObjectPath&, uint32_t, uint16_t) {}),
+        sdbus::registerMethod("RequestConfirmation").implementedAs([allowed, reject](const sdbus::ObjectPath& d, uint32_t) { if (!allowed(d)) reject(); }),
+        sdbus::registerMethod("RequestAuthorization").implementedAs([allowed, reject](const sdbus::ObjectPath& d) { if (!allowed(d)) reject(); }),
+        sdbus::registerMethod("AuthorizeService").implementedAs([allowed, reject](const sdbus::ObjectPath& d, const std::string&) {
+            bool trusted = false;
+            for (auto& b : bt_devs) if (b.path == d) trusted = b.trusted;
+            if (!trusted && !allowed(d)) reject();
+        }),
+        sdbus::registerMethod("Cancel").implementedAs([] {}))
+        .forInterface("org.bluez.Agent1");
+    auto mgr = sdbus::createProxy(*ybus, sdbus::ServiceName{BLUEZ}, sdbus::ObjectPath{"/org/bluez"});
+    mgr->callMethod("RegisterAgent").onInterface("org.bluez.AgentManager1").withArguments(path, std::string("NoInputNoOutput"));
+    mgr->callMethod("RequestDefaultAgent").onInterface("org.bluez.AgentManager1").withArguments(path);
+}
+
+void read_notif_history() {
+    std::vector<Past> v;
+    try {
+        std::vector<sdbus::Struct<uint32_t, std::string, std::string, std::string, int64_t>> h;
+        notifd->callMethod("History").onInterface(NOTIF_OWN).storeResultsTo(h);
+        for (auto& [id, app, summary, body, t] : h) {
+            if (v.size() == size_t(cfg.notif_rows)) break;
+            v.push_back({id, app, summary, body, t});
+        }
+    } catch (const sdbus::Error& e) { fprintf(stderr, "nbar: notifications: %s\n", e.what()); }
+    notif_hist = v;
+    dirty = true;
+}
+
+void notif_call(const char* method, bool arg = false) {  // starts nnotify via D-Bus activation if needed
+    try {
+        if (std::string(method) == "SetDnd") notifd->callMethod(method).onInterface(NOTIF_OWN).withArguments(arg);
+        else notifd->callMethod(method).onInterface(NOTIF_OWN);
+    } catch (const sdbus::Error& e) { fprintf(stderr, "nbar: notifications: %s\n", e.what()); }
+}
+
+void bus_pump() {
+    try {
+        if (sbus) while (sbus->processPendingEvent()) {}
+        if (ybus) while (ybus->processPendingEvent()) {}
+    } catch (const sdbus::Error& e) {
+        fprintf(stderr, "nbar: dbus: %s\n", e.what());
+    }
+}
+
+void bus_watch(sdbus::IConnection& c) {
+    auto pd = c.getEventLoopPollData();
+    auto cb = [](pa_mainloop_api*, pa_io_event*, int fd, pa_io_event_flags_t, void* efd) {
+        if (efd) { uint64_t v; (void)!read(fd, &v, sizeof v); }  // drain the wakeup eventfd
+        bus_pump();
+    };
+    api->io_new(api, pd.fd, PA_IO_EVENT_INPUT, cb, nullptr);
+    if (pd.eventFd >= 0) {
+        fcntl(pd.eventFd, F_SETFL, fcntl(pd.eventFd, F_GETFL) | O_NONBLOCK);
+        api->io_new(api, pd.eventFd, PA_IO_EVENT_INPUT, cb, (void*)1);
+    }
+}
+
+template <class F> void on_props(sdbus::IProxy& p, F f) {
+    p.uponSignal("PropertiesChanged").onInterface("org.freedesktop.DBus.Properties")
+        .call([f](const std::string&, const Props&, const std::vector<std::string>&) { f(); });
+}
+
+void dbus_init() {
+    try {
+        sbus = sdbus::createSessionBusConnection();
+        mpris = sdbus::createProxy(*sbus, sdbus::ServiceName{"org.mpris.MediaPlayer2.playerctld"}, sdbus::ObjectPath{"/org/mpris/MediaPlayer2"});
+        on_props(*mpris, read_music);
+        notifd = sdbus::createProxy(*sbus, sdbus::ServiceName{"org.freedesktop.Notifications"}, sdbus::ObjectPath{"/org/freedesktop/Notifications"});
+        notifd->uponSignal("Changed").onInterface(NOTIF_OWN).call([](bool d, uint32_t n) {
+            set(dnd_on, d);
+            set(notif_count, int(n));
+            if (pop == P_NOTIF) read_notif_history();
+        });
+        bus_watch(*sbus);
+        read_music();
+        bool running = false;  // ask the daemon only if it is up, so the bar never starts it at login
+        auto dbus = sdbus::createProxy(*sbus, sdbus::ServiceName{"org.freedesktop.DBus"}, sdbus::ObjectPath{"/org/freedesktop/DBus"});
+        dbus->callMethod("NameHasOwner").onInterface("org.freedesktop.DBus").withArguments(std::string("org.freedesktop.Notifications")).storeResultsTo(running);
+        if (running) {
+            bool d; uint32_t n;
+            notifd->callMethod("State").onInterface(NOTIF_OWN).storeResultsTo(d, n);
+            set(dnd_on, d);
+            set(notif_count, int(n));
+        }
+    } catch (const sdbus::Error& e) { fprintf(stderr, "nbar: session bus: %s\n", e.what()); }
+    try {
+        ybus = sdbus::createSystemBusConnection();
+        ppd = sdbus::createProxy(*ybus, sdbus::ServiceName{PPD}, sdbus::ObjectPath{"/net/hadess/PowerProfiles"});
+        nm = sdbus::createProxy(*ybus, sdbus::ServiceName{NM}, sdbus::ObjectPath{"/org/freedesktop/NetworkManager"});
+        login = sdbus::createProxy(*ybus, sdbus::ServiceName{"org.freedesktop.login1"}, sdbus::ObjectPath{"/org/freedesktop/login1/session/auto"});
+        on_props(*ppd, read_power);
+        on_props(*nm, read_net);
+        bus_watch(*ybus);
+        read_power();
+        read_net();
+    } catch (const sdbus::Error& e) { fprintf(stderr, "nbar: system bus: %s\n", e.what()); }
+    try {
+        std::vector<sdbus::ObjectPath> devs;
+        if (nm) nm->callMethod("GetDevices").onInterface(NM).storeResultsTo(devs);
+        for (auto& d : devs) {
+            auto p = sdbus::createProxy(*ybus, sdbus::ServiceName{NM}, d);
+            sdbus::Variant t = p->getProperty("DeviceType").onInterface("org.freedesktop.NetworkManager.Device");
+            if (t.get<uint32_t>() != 2) continue;  // NM_DEVICE_TYPE_WIFI
+            wifi_dev = d;
+            wdev = std::move(p);
+            on_props(*wdev, [] { if (pop == P_WIFI) read_aps(); });
+            break;
+        }
+        nmset = sdbus::createProxy(*ybus, sdbus::ServiceName{NM}, sdbus::ObjectPath{"/org/freedesktop/NetworkManager/Settings"});
+        for (auto sig : {"NewConnection", "ConnectionRemoved"})
+            nmset->uponSignal(sig).onInterface("org.freedesktop.NetworkManager.Settings")
+                .call([](const sdbus::ObjectPath&) { if (pop == P_WIFI) { read_saved(); read_aps(); } });
+    } catch (const sdbus::Error& e) { fprintf(stderr, "nbar: wifi device: %s\n", e.what()); }
+    try {
+        bluez_root = sdbus::createProxy(*ybus, sdbus::ServiceName{BLUEZ}, sdbus::ObjectPath{"/"});
+        ybus->addMatch("type='signal',sender='org.bluez'", [](sdbus::Message) { bt_changed(); });
+        read_bt();
+        if (!bt_adapter.empty()) bt_register_agent();
+    } catch (const sdbus::Error& e) { fprintf(stderr, "nbar: bluetooth: %s\n", e.what()); }
+}
+
+// ── drawing ──────────────────────────────────────────────────────────────────
+enum Act { NONE, WS, MUSIC, VOL, BRI, NET, NOTIF, POWER, REC, BT, CLOCK };
+struct Seg { std::string text; Act act = NONE; uint64_t arg = 0; bool dot = false, on = false; uint32_t c = 0; int maxw = 0, w = 0;
+            int drop = 0;          // > 0: may be hidden when the bar is too narrow, highest first
+            std::string compact;   // shorter text used before anything is hidden
+};
+using Group = std::vector<Seg>;
+struct Hit { int x0, x1; Act act; uint64_t arg; };
+std::vector<Hit> hits;
+
+enum PAct { PA_PREV, PA_PLAY, PA_NEXT, PA_SEEK, PA_WIFI_TOGGLE, PA_CONNECT, PA_FORGET, PA_SETTINGS, PA_DND, PA_CLEAR, PA_BT_POWER, PA_BT_DEV, PA_BT_SETTINGS, PA_SINK, PA_SOURCE, PA_MUTE, PA_VOL, PA_CAL_PREV, PA_CAL_NEXT, PA_CAL_TODAY };
+struct PHit { double x0, y0, x1, y1; PAct act; int idx; };
+std::vector<PHit> phits;
+
+// Lays out markup; maxw <= 0 means no width limit. Returns the pixel size.
+std::pair<int, int> layout(PangoLayout* L, const std::string& markup, int maxw = 0) {
+    pango_layout_set_width(L, maxw > 0 ? maxw * PANGO_SCALE : -1);
+    pango_layout_set_markup(L, markup.c_str(), -1);
+    int w, h;
+    pango_layout_get_pixel_size(L, &w, &h);
+    return {w, h};
+}
+
+void show(cairo_t* cr, PangoLayout* L, double x, double y, uint32_t c) {
+    rgb(cr, c);
+    cairo_move_to(cr, x, y);
+    pango_cairo_show_layout(cr, L);
+}
+
+int gap(const Seg& a, const Seg& b) { return a.dot && b.dot ? cfg.ws_gap : cfg.seg_gap; }
+
+bool music_visible() { return mus.status == "Playing" || (pop == P_MUSIC && !mus.status.empty()); }
+
+void build(std::vector<Group>& left, std::vector<Group>& center, std::vector<Group>& right) {
+    Group ws;
+    for (auto& w : workspaces)
+        ws.push_back({.act = WS, .arg = w.id, .dot = true, .on = w.active,
+                      .c = w.active ? pal.accent : w.occupied ? pal.text : pal.muted});
+    if (!ws.empty() && bar_shows("workspaces")) left.push_back(ws);
+    if (music_visible() && bar_shows("music")) {
+        std::string m = mus.title.empty() ? mus.status : mus.title;
+        if (!mus.artist.empty()) m += " — " + mus.artist;
+        left.push_back({{.text = col(pal.accent, txt.music) + "  " + esc(m), .act = MUSIC, .maxw = cfg.music_max_w}});
+    }
+
+    if (!rec_text.empty()) center.push_back({{.text = txt.rec + " " + rec_text, .act = REC, .c = pal.warn}});  // click stops
+    if (bar_shows("clock")) center.push_back({{.text = "<b>" + clock_text + "</b>", .act = CLOCK}});
+
+    Group net;
+    if (!speed.empty() && bar_shows("speed"))
+        net.push_back({.text = speed, .drop = 1, .compact = col(pal.muted, txt.down) + fmt_short(rate_rx) + " " + col(pal.muted, txt.up) + fmt_short(rate_tx)});
+    if (bar_shows("data"))
+        net.push_back({.text = col(pal.muted, txt.today) + " " + data_day + "  " + col(pal.muted, txt.month) + " " + data_month, .drop = 2,
+                       .compact = fmt_short(usage.day) + col(pal.muted, txt.short_sep) + fmt_short(usage.mon)});
+    if (!net.empty()) right.push_back(net);
+
+    Group av;
+    if (vol >= 0 && bar_shows("volume"))
+        av.push_back({.text = muted ? col(pal.muted, txt.vol_muted) : txt.vol + " " + std::to_string(vol) + "%", .act = VOL});
+    if (bri >= 0 && bar_shows("brightness")) av.push_back({.text = txt.bri + " " + std::to_string(bri) + "%", .act = BRI});
+    if (!bar_shows("network")) {}
+    else if (net_type == "none") av.push_back({.text = col(pal.muted, txt.offline), .act = NET});
+    else {
+        const std::string& icon = net_type == "wifi" ? txt.wifi : net_type == "ethernet" ? txt.ethernet : txt.other_net;
+        av.push_back({.text = icon + " " + esc(net_name), .act = NET, .compact = icon});
+    }
+    if (!bt_adapter.empty() && bar_shows("bluetooth")) {
+        std::string name;
+        for (auto& d : bt_devs) if (d.connected) { name = d.name; break; }
+        std::string t = !bt_powered ? col(pal.muted, txt.bt_off) : name.empty() ? txt.bt_on : txt.bt_connected_icon + " " + esc(name);
+        av.push_back({.text = t, .act = BT, .compact = !bt_powered ? col(pal.muted, txt.bt_off) : name.empty() ? txt.bt_on : txt.bt_connected_icon});
+    }
+    if (!av.empty()) right.push_back(av);
+
+    Group sys;
+    if (bar_shows("notifications")) {
+        std::string b = dnd_on ? txt.bell_dnd : txt.bell;
+        if (notif_count > 0) b += " " + std::to_string(notif_count);
+        sys.push_back({.text = dnd_on ? col(pal.muted, b) : b, .act = NOTIF});
+    }
+    if (!power.empty() && bar_shows("power")) {
+        std::string p = power == "power-saver" ? txt.saver : power == "performance" ? col(pal.accent, txt.turbo) : txt.balanced;
+        std::string icon = power == "power-saver" ? first_word(txt.saver) : power == "performance" ? col(pal.accent, first_word(txt.turbo)) : first_word(txt.balanced);
+        sys.push_back({.text = p, .act = POWER, .compact = icon});
+    }
+    if (bat >= 0 && bar_shows("battery")) {
+        int n = txt.battery.size();
+        std::string t = (charging ? txt.charging : txt.battery[std::clamp(bat * n / 100, 0, n - 1)]) + " " + std::to_string(bat) + "%";
+        sys.push_back({.text = charging ? col(pal.accent, t) : bat <= cfg.bat_low ? col(pal.warn, t) : t});
+    }
+    if (!sys.empty()) right.push_back(sys);
+}
+
+void draw() {
+    dirty = false;
+    if (!configured || hidden || W <= 0) return;
+    Buf* b = get_buf(bufs, BW, BH);
+    if (!b) { pending_draw = true; return; }
+    bool pills = style == MINIMAL;
+    int inner = pills ? cfg.pill_pad : 0, ggap = pills ? cfg.pill_gap : cfg.group_gap;
+
+    cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, BW, BH, BW * 4);
+    cairo_t* cr = cairo_create(cs);
+    cairo_scale(cr, S, S);
+    cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+    cairo_set_source_rgba(cr, 0, 0, 0, 0);
+    cairo_paint(cr);
+    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+    rgb(cr, pal.surface);
+    if (style == FIXED) cairo_paint(cr);
+    else if (style == FLOATING) { round_rect(cr, 0, 0, W, H, cfg.bar_radius); cairo_fill(cr); }
+
+    PangoLayout* L = pango_cairo_create_layout(cr);
+    set_font(L, cfg.text_pt);
+    pango_layout_set_ellipsize(L, PANGO_ELLIPSIZE_END);
+
+    std::vector<Group> sec[3];
+    build(sec[0], sec[1], sec[2]);
+    auto width = [&](Group& gr) {
+        int w = 2 * inner;
+        for (size_t i = 0; i < gr.size(); i++) {
+            Seg& s = gr[i];
+            s.w = s.dot ? (s.on ? cfg.ws_active_w : cfg.ws_dot) : layout(L, s.text, s.maxw).first;
+            w += s.w + (i ? gap(gr[i - 1], s) : 0);
+        }
+        return w;
+    };
+    int total[3], centre_l = 0;
+    int pad = cfg.bar_pad[style];
+    bool compacted = false;
+    for (;;) {  // too wide: slide the clock into free space, then shorten items, then hide the least important
+        for (int k = 0; k < 3; k++) {
+            total[k] = 0;
+            for (size_t i = 0; i < sec[k].size(); i++) total[k] += width(sec[k][i]) + (i ? ggap : 0);
+        }
+        int left_end = pad + total[0] + ggap, right_start = W - pad - total[2] - ggap;
+        centre_l = std::min((W - total[1]) / 2, right_start - total[1]);
+        if (centre_l >= left_end) break;
+        if (!compacted) {
+            compacted = true;
+            for (auto& sec_k : sec)
+                for (auto& gr : sec_k)
+                    for (auto& sg : gr) if (!sg.compact.empty()) sg.text = sg.compact;
+            continue;
+        }
+        Seg* worst = nullptr;
+        Group* owner = nullptr;
+        for (auto& sec_k : sec)
+            for (auto& gr : sec_k)
+                for (auto& sg : gr)
+                    if (sg.drop > 0 && (!worst || sg.drop > worst->drop)) { worst = &sg; owner = &gr; }
+        if (!worst) break;  // nothing left to hide
+        owner->erase(owner->begin() + (worst - owner->data()));
+        for (auto& sec_k : sec) sec_k.erase(std::remove_if(sec_k.begin(), sec_k.end(), [](auto& g) { return g.empty(); }), sec_k.end());
+    }
+
+    hits.clear();
+    int start[3] = {pad, centre_l, W - pad - total[2]};
+    for (int k = 0; k < 3; k++) {
+        int x = start[k];
+        for (auto& gr : sec[k]) {
+            int gw = 2 * inner;
+            for (size_t i = 0; i < gr.size(); i++) gw += gr[i].w + (i ? gap(gr[i - 1], gr[i]) : 0);
+            if (pills) { rgb(cr, pal.surface); round_rect(cr, x, 0, gw, H, H / 2.0); cairo_fill(cr); }
+            int sx = x + inner;
+            for (size_t i = 0; i < gr.size(); i++) {
+                Seg& s = gr[i];
+                if (i) sx += gap(gr[i - 1], s);
+                if (s.dot) {
+                    rgb(cr, s.c);
+                    round_rect(cr, sx, (H - cfg.ws_dot) / 2.0, s.w, cfg.ws_dot, cfg.ws_dot / 2.0);
+                    cairo_fill(cr);
+                } else {
+                    auto [w, h] = layout(L, s.text, s.maxw);
+                    show(cr, L, sx, (H - h) / 2.0, s.c ? s.c : pal.text);
+                }
+                if (s.act != NONE) hits.push_back({sx - cfg.hit_slop, sx + s.w + cfg.hit_slop, s.act, s.arg});
+                sx += s.w;
+            }
+            x += gw + ggap;
+        }
+    }
+    g_object_unref(L);
+    cairo_destroy(cr);
+    cairo_surface_destroy(cs);
+
+    wl_surface_attach(surf, b->b, 0, 0);
+    wl_surface_damage_buffer(surf, 0, 0, BW, BH);
+    wl_surface_commit(surf);
+    b->busy = true;
+}
+
+// ── popups ───────────────────────────────────────────────────────────────────
+int popup_height(Pop p) {
+    if (p == P_MUSIC)
+        return 2 * cfg.popup_pad + cfg.art_size + cfg.gap_artist + cfg.progress_h + cfg.gap_progress +
+               line_h(cfg.small_pt) + cfg.gap_times + cfg.btn;
+    if (p == P_NOTIF) return cfg.popup_pad + 2 * cfg.row_h + cfg.notif_rows * cfg.notif_row_h + 2 * cfg.line_w;
+    if (p == P_BT) return cfg.popup_pad + (cfg.bt_rows + 2) * cfg.row_h + 2 * cfg.line_w;  // header + devices + footer
+    if (p == P_CAL) return 2 * cfg.popup_pad + 2 * cfg.row_h + 6 * cfg.cal_cell;  // title, weekdays, 6 weeks
+    if (p == P_AUDIO) {  // follows the lists: sections are header + devices + volume row
+        int devs = std::min<int>(sinks.size(), cfg.audio_max_devices) + std::min<int>(sources.size(), cfg.audio_max_devices);
+        int a = std::min<int>(apps.size(), cfg.audio_max_apps);
+        return cfg.popup_pad + (2 + (a ? 1 : 0)) * cfg.audio_header_h + (devs + 2 + a) * cfg.row_h;
+    }
+    return cfg.popup_pad + (cfg.wifi_rows + 2) * cfg.row_h + 2 * cfg.line_w;  // header + rows + footer + 2 separators
+}
+
+void draw_music(cairo_t* cr, PangoLayout* L) {
+    int p = cfg.popup_pad, cw = PW - 2 * p, as = cfg.art_size;
+    double y = p;
+    round_rect(cr, p, y, as, as, cfg.art_radius);
+    if (art) {
+        int w = cairo_image_surface_get_width(art), h = cairo_image_surface_get_height(art);
+        double k = double(as) / std::min(w, h);  // cover: fill the square, crop the overflow
+        cairo_save(cr);
+        cairo_clip(cr);
+        cairo_translate(cr, p + (as - w * k) / 2, y + (as - h * k) / 2);
+        cairo_scale(cr, k, k);
+        cairo_set_source_surface(cr, art, 0, 0);
+        cairo_paint(cr);
+        cairo_restore(cr);
+    } else {
+        rgb(cr, pal.border);
+        cairo_fill(cr);
+        set_font(L, cfg.title_pt);
+        auto [w, h] = layout(L, txt.music);
+        show(cr, L, p + (as - w) / 2.0, y + (as - h) / 2.0, pal.muted);
+    }
+    int tx = p + as + cfg.art_gap, tw = cw - as - cfg.art_gap;
+    double ty = y + (as - line_h(cfg.title_pt) - line_h(cfg.popup_pt)) / 2.0;
+    set_font(L, cfg.title_pt, true);
+    layout(L, esc(mus.title.empty() ? txt.unknown_title : mus.title), tw);
+    show(cr, L, tx, ty, pal.text);
+    set_font(L, cfg.popup_pt);
+    layout(L, esc(mus.artist), tw);
+    show(cr, L, tx, ty + line_h(cfg.title_pt), pal.muted);
+    y += as + cfg.gap_artist;
+
+    int64_t pos = seeking ? seek_pos : mus.pos;
+    double frac = mus.len > 0 ? std::clamp(double(pos) / mus.len, 0.0, 1.0) : 0;
+    rgb(cr, pal.border);
+    round_rect(cr, p, y, cw, cfg.progress_h, cfg.progress_h / 2.0);
+    cairo_fill(cr);
+    if (frac > 0) {
+        rgb(cr, pal.accent);
+        round_rect(cr, p, y, std::max<double>(cfg.progress_h, cw * frac), cfg.progress_h, cfg.progress_h / 2.0);
+        cairo_fill(cr);
+    }
+    seek_x0 = p; seek_w = cw;
+    if (mus.len > 0) phits.push_back({double(p), y - cfg.seek_slop, double(p + cw), y + cfg.progress_h + cfg.seek_slop, PA_SEEK, 0});
+    y += cfg.progress_h + cfg.gap_progress;
+    set_font(L, cfg.small_pt);
+    layout(L, fmt_time(pos));
+    show(cr, L, p, y, pal.muted);
+    int lw = layout(L, mus.len > 0 ? fmt_time(mus.len) : "--:--").first;
+    show(cr, L, PW - p - lw, y, pal.muted);
+    y += line_h(cfg.small_pt) + cfg.gap_times;
+
+    std::string icons[] = {txt.prev, mus.status == "Playing" ? txt.pause : txt.play, txt.next};
+    PAct acts[] = {PA_PREV, PA_PLAY, PA_NEXT};
+    double bx = (PW - 3 * cfg.btn - 2 * cfg.btn_gap) / 2.0;
+    set_font(L, cfg.title_pt);
+    for (int i = 0; i < 3; i++) {
+        double x = bx + i * (cfg.btn + cfg.btn_gap);
+        if (i == 1) {
+            rgb(cr, pal.accent);
+            cairo_arc(cr, x + cfg.btn / 2.0, y + cfg.btn / 2.0, cfg.btn / 2.0, 0, 2 * M_PI);
+            cairo_fill(cr);
+        }
+        auto [w, h] = layout(L, icons[i]);
+        show(cr, L, x + (cfg.btn - w) / 2.0, y + (cfg.btn - h) / 2.0, i == 1 ? pal.surface : pal.text);
+        phits.push_back({x, y, x + cfg.btn, y + cfg.btn, acts[i], 0});
+    }
+}
+
+void draw_switch(cairo_t* cr, double x, double y, bool on) {
+    double r = cfg.switch_h / 2.0;
+    rgb(cr, on ? pal.accent : pal.border);
+    round_rect(cr, x, y, cfg.switch_w, cfg.switch_h, r);
+    cairo_fill(cr);
+    rgb(cr, pal.text);
+    cairo_arc(cr, on ? x + cfg.switch_w - r : x + r, y + r, r - cfg.switch_inset, 0, 2 * M_PI);
+    cairo_fill(cr);
+}
+
+std::string fmt_ago(int64_t t) {
+    int64_t d = std::max<int64_t>(0, time(nullptr) - t);
+    if (d < 60) return txt.now;
+    return std::to_string(d < 3600 ? d / 60 : d < 86400 ? d / 3600 : d / 86400) + (d < 3600 ? txt.minutes : d < 86400 ? txt.hours : txt.days);
+}
+
+void draw_notifs(cairo_t* cr, PangoLayout* L) {
+    int p = cfg.popup_pad, rh = cfg.row_h, nh = cfg.notif_row_h;
+    double y = p / 2.0;
+    auto separator = [&] { rgb(cr, pal.border); cairo_rectangle(cr, p, y, PW - 2 * p, cfg.line_w); cairo_fill(cr); y += cfg.line_w; };
+
+    set_font(L, cfg.popup_pt, true);
+    auto [tw, th] = layout(L, txt.notif_title);
+    show(cr, L, p, y + (rh - th) / 2.0, pal.text);
+    double sx = PW - p - cfg.switch_w;
+    draw_switch(cr, sx, y + (rh - cfg.switch_h) / 2.0, dnd_on);
+    set_font(L, cfg.small_pt);
+    auto [dw, dh] = layout(L, txt.dnd_label);
+    show(cr, L, sx - cfg.icon_gap - dw, y + (rh - dh) / 2.0, pal.muted);
+    phits.push_back({sx - cfg.icon_gap - dw, y, double(PW), y + rh, PA_DND, 0});
+    y += rh;
+    separator();
+
+    double list_y = y;
+    if (notif_hist.empty()) {
+        set_font(L, cfg.popup_pt);
+        auto [w, h] = layout(L, txt.no_notifs);
+        show(cr, L, p, y + (rh - h) / 2.0, pal.muted);
+    }
+    int lh = line_h(cfg.popup_pt), sh = line_h(cfg.small_pt);
+    for (auto& n : notif_hist) {
+        double ty = y + (nh - lh - sh) / 2.0;
+        set_font(L, cfg.small_pt);
+        auto [aw, ah] = layout(L, fmt_ago(n.time));
+        show(cr, L, PW - p - aw, ty, pal.muted);
+        set_font(L, cfg.popup_pt, true);
+        layout(L, esc(n.summary.empty() ? n.app : n.summary), PW - 2 * p - aw - cfg.icon_gap);
+        show(cr, L, p, ty, pal.text);
+        set_font(L, cfg.small_pt);
+        layout(L, esc(n.body.empty() ? n.app : n.body), PW - 2 * p);
+        show(cr, L, p, ty + lh, pal.muted);
+        y += nh;
+    }
+    y = list_y + cfg.notif_rows * nh;
+    separator();
+    set_font(L, cfg.popup_pt);
+    auto [fw, fh] = layout(L, txt.clear_all);
+    show(cr, L, p, y + (rh - fh) / 2.0, pal.muted);
+    phits.push_back({0, y, double(PW), y + rh, PA_CLEAR, 0});
+}
+
+// popup volume drag: which slider is held and its track
+struct VolDrag { bool on = false; int which = 0, idx = 0; double x0 = 0, x1 = 1; } vdrag;
+
+void draw_audio(cairo_t* cr, PangoLayout* L) {
+    int p = cfg.popup_pad, rh = cfg.row_h, hh = cfg.audio_header_h;
+    double y = p / 2.0;
+    auto header = [&](const std::string& t) {
+        set_font(L, cfg.small_pt, true);
+        auto [w, h] = layout(L, t);
+        show(cr, L, p, y + (hh - h) / 2.0, pal.muted);
+        y += hh;
+    };
+    // one volume row: mute icon, slider, percent; which 0/1/2 = output / input / app idx
+    auto slider = [&](int which, int idx, const std::string& icon, const std::string& name, int v, bool mute) {
+        set_font(L, cfg.popup_pt);
+        auto [iw, ih] = layout(L, icon);
+        show(cr, L, p, y + (rh - ih) / 2.0, mute ? pal.muted : pal.text);
+        phits.push_back({0, y, double(p + iw + cfg.icon_gap / 2), y + rh, PA_MUTE, which * 1000 + idx});
+        double x0 = p + iw + cfg.icon_gap;
+        if (!name.empty()) {
+            layout(L, esc(name), cfg.app_name_w);
+            show(cr, L, x0, y + (rh - ih) / 2.0, mute ? pal.muted : pal.text);
+            x0 += cfg.app_name_w + cfg.icon_gap;
+        }
+        double x1 = PW - p - cfg.vol_pct_w, cy = y + rh / 2.0, t = std::clamp(v / 100.0, 0.0, 1.0);
+        round_rect(cr, x0, cy - cfg.vol_track_h / 2.0, x1 - x0, cfg.vol_track_h, cfg.vol_track_h / 2.0);
+        rgb(cr, pal.border);
+        cairo_fill(cr);
+        round_rect(cr, x0, cy - cfg.vol_track_h / 2.0, std::max<double>(cfg.vol_track_h, (x1 - x0) * t), cfg.vol_track_h, cfg.vol_track_h / 2.0);
+        rgb(cr, mute ? pal.muted : pal.accent);
+        cairo_fill(cr);
+        cairo_new_sub_path(cr);
+        cairo_arc(cr, x0 + (x1 - x0) * t, cy, cfg.vol_knob / 2.0, 0, 2 * M_PI);
+        rgb(cr, pal.text);
+        cairo_fill(cr);
+        auto [pw, ph] = layout(L, std::to_string(v) + "%");
+        show(cr, L, PW - p - pw, y + (rh - ph) / 2.0, pal.muted);
+        phits.push_back({x0 - cfg.vol_knob, y, x1 + cfg.vol_knob, y + rh, PA_VOL, which * 1000 + idx});
+        y += rh;
+    };
+    auto devices = [&](const std::vector<AudioItem>& list, const std::string& def, PAct act) {
+        set_font(L, cfg.popup_pt);
+        for (int i = 0; i < std::min<int>(list.size(), cfg.audio_max_devices); i++) {
+            bool on = list[i].name == def;
+            double cx = p + cfg.radio / 2.0, cy = y + rh / 2.0;
+            cairo_new_sub_path(cr);  // no line from the last text position
+            cairo_arc(cr, cx, cy, cfg.radio / 2.0, 0, 2 * M_PI);
+            rgb(cr, on ? pal.accent : pal.muted);
+            if (on) cairo_fill(cr);
+            else { cairo_set_line_width(cr, cfg.line_w * 1.5); cairo_stroke(cr); }
+            auto [w, h] = layout(L, esc(list[i].label), PW - 2 * p - cfg.radio - cfg.icon_gap);
+            show(cr, L, p + cfg.radio + cfg.icon_gap, y + (rh - h) / 2.0, on ? pal.text : pal.muted);
+            phits.push_back({0, y, double(PW), y + rh, act, i});
+            y += rh;
+        }
+    };
+    auto current = [](const std::vector<AudioItem>& list, const std::string& def) {
+        for (auto& d : list) if (d.name == def) return d;
+        return AudioItem{0, "", "", 0, false, 2};
+    };
+
+    header(txt.audio_output);
+    devices(sinks, default_sink, PA_SINK);
+    AudioItem out = current(sinks, default_sink);
+    slider(0, 0, out.mute ? txt.vol_muted.substr(0, txt.vol_muted.find(' ')) : txt.vol, "", out.vol, out.mute);
+    header(txt.audio_input);
+    devices(sources, default_source, PA_SOURCE);
+    AudioItem in = current(sources, default_source);
+    slider(1, 0, in.mute ? txt.mic_muted : txt.mic, "", in.vol, in.mute);
+    if (!apps.empty()) {
+        header(txt.audio_apps);
+        for (int i = 0; i < std::min<int>(apps.size(), cfg.audio_max_apps); i++)
+            slider(2, i, apps[i].mute ? txt.app_muted : txt.app, apps[i].label, apps[i].vol, apps[i].mute);
+    }
+}
+
+void vol_drag(double x) {
+    if (!vdrag.on) return;
+    int v = int(std::round(std::clamp((x - vdrag.x0) / (vdrag.x1 - vdrag.x0), 0.0, 1.0) * 100));
+    audio_set_volume(vdrag.which, vdrag.idx, v);
+}
+
+// ── calendar ──
+int cal_offset;  // months from the current one
+
+// Grid cell of the 1st (0 = first column) for a month, with weeks starting on week_start (0 Sun … 6 Sat).
+int first_cell(int year, unsigned month, int week_start) {
+    using namespace std::chrono;
+    unsigned wd = weekday{sys_days{year_month_day{std::chrono::year{year}, std::chrono::month{month}, day{1}}}}.c_encoding();
+    return (int(wd) - week_start + 7) % 7;
+}
+
+int month_days(int year, unsigned month) {
+    using namespace std::chrono;
+    return int(unsigned(year_month_day_last{std::chrono::year{year}, month_day_last{std::chrono::month{month}}}.day()));
+}
+
+void draw_cal(cairo_t* cr, PangoLayout* L) {
+    time_t now = time(nullptr);
+    tm today = *localtime(&now);
+    int mon0 = today.tm_mon + cal_offset;  // shown month, 0-based; may run past either end of the year
+    int year = today.tm_year + 1900 + (mon0 >= 0 ? mon0 / 12 : (mon0 - 11) / 12), month = ((mon0 % 12) + 12) % 12 + 1;
+    int p = cfg.popup_pad, rh = cfg.row_h, c = cfg.cal_cell;
+    double gx = (PW - 7 * c) / 2.0, y = p;
+
+    tm first{};
+    first.tm_year = year - 1900;
+    first.tm_mon = month - 1;
+    first.tm_mday = 1;
+    char title[64];
+    strftime(title, sizeof title, txt.cal_title_fmt.c_str(), &first);
+    set_font(L, cfg.popup_pt, true);
+    auto [tw, th] = layout(L, title);
+    show(cr, L, gx, y + (rh - th) / 2.0, cal_offset ? pal.accent : pal.text);
+    phits.push_back({gx, y, gx + tw, y + rh, PA_CAL_TODAY, 0});  // click the title: back to today
+    set_font(L, cfg.title_pt);
+    auto [nw, nh] = layout(L, txt.cal_next);
+    double nx = gx + 7 * c - nw;
+    show(cr, L, nx, y + (rh - nh) / 2.0, pal.text);
+    phits.push_back({nx - cfg.hit_slop * 2.0, y, nx + nw + cfg.hit_slop * 2.0, y + rh, PA_CAL_NEXT, 0});
+    auto [pw, ph] = layout(L, txt.cal_prev);
+    double px0 = nx - cfg.icon_gap * 2 - pw;
+    show(cr, L, px0, y + (rh - ph) / 2.0, pal.text);
+    phits.push_back({px0 - cfg.hit_slop * 2.0, y, px0 + pw + cfg.hit_slop * 2.0, y + rh, PA_CAL_PREV, 0});
+    y += rh;
+
+    set_font(L, cfg.small_pt, true);
+    for (int i = 0; i < 7; i++) {
+        auto [w, h] = layout(L, txt.weekdays[i]);
+        show(cr, L, gx + i * c + (c - w) / 2.0, y + (rh - h) / 2.0, pal.muted);
+    }
+    y += rh;
+
+    int start = first_cell(year, month, cfg.week_start), days = month_days(year, month);
+    int prev_days = month_days(month == 1 ? year - 1 : year, month == 1 ? 12 : month - 1);
+    bool this_month = year == today.tm_year + 1900 && month == today.tm_mon + 1;
+    set_font(L, cfg.popup_pt);
+    for (int cell = 0; cell < 42; cell++) {
+        int d = cell - start + 1;
+        bool inside = d >= 1 && d <= days;
+        int shown = inside ? d : d < 1 ? prev_days + d : d - days;
+        double cx = gx + (cell % 7) * c, cy = y + (cell / 7) * c;
+        bool is_today = inside && this_month && d == today.tm_mday;
+        if (is_today) {
+            cairo_new_sub_path(cr);
+            cairo_arc(cr, cx + c / 2.0, cy + c / 2.0, cfg.cal_today_r, 0, 2 * M_PI);
+            rgb(cr, pal.accent);
+            cairo_fill(cr);
+        }
+        auto [w, h] = layout(L, std::to_string(shown));
+        show(cr, L, cx + (c - w) / 2.0, cy + (c - h) / 2.0, is_today ? pal.surface : inside ? pal.text : pal.muted);
+    }
+}
+
+void draw_bt(cairo_t* cr, PangoLayout* L) {
+    int p = cfg.popup_pad, rh = cfg.row_h;
+    double y = p / 2.0;
+    auto separator = [&] { rgb(cr, pal.border); cairo_rectangle(cr, p, y, PW - 2 * p, cfg.line_w); cairo_fill(cr); y += cfg.line_w; };
+    set_font(L, cfg.popup_pt, true);
+    auto [tw, th] = layout(L, txt.bt_title);
+    show(cr, L, p, y + (rh - th) / 2.0, pal.text);
+    double sx = PW - p - cfg.switch_w;
+    draw_switch(cr, sx, y + (rh - cfg.switch_h) / 2.0, bt_powered);
+    phits.push_back({sx - cfg.hit_slop, y, double(PW), y + rh, PA_BT_POWER, 0});
+    y += rh;
+    separator();
+
+    set_font(L, cfg.popup_pt);
+    double list_y = y;
+    if (!bt_powered || bt_devs.empty()) {
+        auto [w, h] = layout(L, bt_powered ? txt.bt_searching : txt.bt_disabled);
+        show(cr, L, p, y + (rh - h) / 2.0, pal.muted);
+    }
+    for (size_t i = 0; bt_powered && i < bt_devs.size(); i++, y += rh) {
+        const BtDev& d = bt_devs[i];
+        auto it = txt.bt_icons.find(d.icon);
+        auto [iw, ih] = layout(L, it != txt.bt_icons.end() ? it->second : txt.bt_on);
+        show(cr, L, p, y + (rh - ih) / 2.0, d.connected ? pal.accent : pal.text);
+        char bat[32] = "";
+        if (d.battery >= 0) snprintf(bat, sizeof bat, txt.bt_battery.c_str(), d.battery);
+        std::string right = bt_busy.count(d.path) ? txt.bt_busy : d.connected ? (bat[0] ? std::string(bat) : txt.bt_connected) : d.paired ? txt.bt_paired : "";
+        int rw = right.empty() ? 0 : layout(L, esc(right)).first;
+        if (rw) show(cr, L, PW - p - rw, y + (rh - ih) / 2.0, pal.muted);
+        int nx = p + iw + cfg.icon_gap;
+        auto [nw, nh] = layout(L, esc(d.name), PW - p - nx - rw - cfg.icon_gap);
+        show(cr, L, nx, y + (rh - nh) / 2.0, d.connected ? pal.accent : pal.text);
+        phits.push_back({0, y, double(PW), y + rh, PA_BT_DEV, int(i)});
+    }
+    y = list_y + cfg.bt_rows * rh;
+    separator();
+    auto [fw, fh] = layout(L, txt.bt_settings);
+    show(cr, L, p, y + (rh - fh) / 2.0, pal.muted);
+    phits.push_back({0, y, double(PW), y + rh, PA_BT_SETTINGS, 0});
+}
+
+void draw_wifi(cairo_t* cr, PangoLayout* L) {
+    int p = cfg.popup_pad, rh = cfg.row_h;
+    double y = p / 2.0;
+    auto separator = [&] { rgb(cr, pal.border); cairo_rectangle(cr, p, y, PW - 2 * p, cfg.line_w); cairo_fill(cr); y += cfg.line_w; };
+
+    set_font(L, cfg.popup_pt, true);
+    auto [tw, th] = layout(L, txt.wifi_title);
+    show(cr, L, p, y + (rh - th) / 2.0, pal.text);
+    double sx = PW - p - cfg.switch_w;
+    draw_switch(cr, sx, y + (rh - cfg.switch_h) / 2.0, wifi_on);
+    phits.push_back({sx - cfg.hit_slop, y, double(PW), y + rh, PA_WIFI_TOGGLE, 0});
+    y += rh;
+    separator();
+
+    set_font(L, cfg.popup_pt);
+    double list_y = y;
+    if (!wifi_on || aps.empty()) {
+        auto [w, h] = layout(L, wifi_on ? txt.scanning : txt.wifi_off);
+        show(cr, L, p, y + (rh - h) / 2.0, pal.muted);
+    }
+    for (size_t i = 0; wifi_on && i < aps.size(); i++, y += rh) {
+        const Ap& a = aps[i];
+        int n = txt.signal.size();
+        auto [iw, ih] = layout(L, txt.signal[std::clamp(a.strength * n / 100, 0, n - 1)]);
+        show(cr, L, p, y + (rh - ih) / 2.0, a.active ? pal.accent : pal.text);
+        int fx = PW - p;  // right edge, moving left
+        if (a.saved) {
+            auto [fw, fh] = layout(L, txt.forget);
+            fx -= fw;
+            show(cr, L, fx, y + (rh - fh) / 2.0, pal.muted);
+            phits.push_back({fx - cfg.hit_slop * 2.0, y, double(PW), y + rh, PA_FORGET, int(i)});  // before the row hit so it wins
+            fx -= cfg.icon_gap;
+        }
+        std::string right = a.active ? col(pal.muted, txt.connected) : a.secure ? col(pal.muted, txt.lock) : "";
+        int rw = right.empty() ? 0 : layout(L, right).first;
+        if (rw) { fx -= rw; show(cr, L, fx, y + (rh - ih) / 2.0, pal.text); }
+        int nx = p + iw + cfg.icon_gap;
+        auto [nw, nh] = layout(L, esc(a.ssid), fx - nx - cfg.icon_gap);
+        show(cr, L, nx, y + (rh - nh) / 2.0, a.active ? pal.accent : pal.text);
+        if (!a.active) phits.push_back({0, y, double(PW), y + rh, PA_CONNECT, int(i)});
+    }
+    y = list_y + cfg.wifi_rows * rh;
+    separator();
+    auto [fw, fh] = layout(L, txt.settings);
+    show(cr, L, p, y + (rh - fh) / 2.0, pal.muted);
+    phits.push_back({0, y, double(PW), y + rh, PA_SETTINGS, 0});
+}
+
+void draw_popup() {
+    pdirty = false;
+    if (!pconfigured || !psurf) return;
+    Buf* b = get_buf(pbufs, PBW, PBH);
+    if (!b) { pending_draw = true; return; }
+    cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, PBW, PBH, PBW * 4);
+    cairo_t* cr = cairo_create(cs);
+    cairo_scale(cr, S, S);
+    cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+    cairo_set_source_rgba(cr, 0, 0, 0, 0);
+    cairo_paint(cr);
+    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+    round_rect(cr, cfg.line_w / 2.0, cfg.line_w / 2.0, PW - cfg.line_w, PH - cfg.line_w, cfg.popup_radius);
+    rgb(cr, pal.surface);
+    cairo_fill_preserve(cr);
+    rgb(cr, pal.border);
+    cairo_set_line_width(cr, cfg.line_w);
+    cairo_stroke(cr);
+
+    PangoLayout* L = pango_cairo_create_layout(cr);
+    pango_layout_set_ellipsize(L, PANGO_ELLIPSIZE_END);
+    phits.clear();
+    if (pop == P_MUSIC) draw_music(cr, L);
+    else if (pop == P_NOTIF) draw_notifs(cr, L);
+    else if (pop == P_BT) draw_bt(cr, L);
+    else if (pop == P_AUDIO) draw_audio(cr, L);
+    else if (pop == P_CAL) draw_cal(cr, L);
+    else draw_wifi(cr, L);
+    g_object_unref(L);
+    cairo_destroy(cr);
+    cairo_surface_destroy(cs);
+
+    wl_surface_attach(psurf, b->b, 0, 0);
+    wl_surface_damage_buffer(psurf, 0, 0, PBW, PBH);
+    wl_surface_commit(psurf);
+    b->busy = true;
+}
+
+const xdg_surface_listener pxs_lis = {
+    .configure = [](void*, xdg_surface* s, uint32_t serial) {
+        xdg_surface_ack_configure(s, serial);
+        pconfigured = true;
+        pdirty = true;
+    },
+};
+
+const xdg_popup_listener ppop_lis = {
+    .configure = [](void*, xdg_popup*, int32_t, int32_t, int32_t w, int32_t h) {
+        if (w > 0) { PBW = w; PW = int(w / S); }
+        if (h > 0) { PBH = h; PH = int(h / S); }
+    },
+    .popup_done = [](void*, xdg_popup*) { close_popup(); },
+    .repositioned = [](void*, xdg_popup*, uint32_t) {},
+};
+
+Hit popup_anchor;
+uint32_t reposition_token;
+
+xdg_positioner* popup_positioner() {
+    xdg_positioner* p = xdg_wm_base_create_positioner(wm);
+    xdg_positioner_set_size(p, PBW, PBH);  // positioner works in surface pixels
+    xdg_positioner_set_anchor_rect(p, int(popup_anchor.x0 * S), 0, std::max(1, int((popup_anchor.x1 - popup_anchor.x0) * S)), BH);
+    xdg_positioner_set_anchor(p, XDG_POSITIONER_ANCHOR_BOTTOM);
+    xdg_positioner_set_gravity(p, XDG_POSITIONER_GRAVITY_BOTTOM);
+    xdg_positioner_set_constraint_adjustment(p, XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_X);
+    xdg_positioner_set_offset(p, 0, int(cfg.popup_offset * S));
+    return p;
+}
+
+// The audio popup grows / shrinks with its lists (xdg_popup.reposition, xdg-shell v3).
+void popup_resize() {
+    if (pop != P_AUDIO || !ppop || xdg_popup_get_version(ppop) < XDG_POPUP_REPOSITION_SINCE_VERSION) { dirty = true; return; }
+    int h = popup_height(P_AUDIO);
+    if (h == PH) { dirty = true; return; }
+    PH = h;
+    PBH = int(PH * S);
+    xdg_positioner* p = popup_positioner();
+    xdg_popup_reposition(ppop, p, ++reposition_token);
+    xdg_positioner_destroy(p);
+}
+
+void open_popup(Pop kind, const Hit& h, uint32_t serial) {
+    bool same = pop == kind;
+    close_popup();
+    if (same || !wm || !lsurf) return;  // tapping the same module again closes it
+    pop = kind;
+    PW = kind == P_MUSIC ? cfg.music_w : kind == P_NOTIF ? cfg.notif_w : kind == P_BT ? cfg.bt_w : kind == P_AUDIO ? cfg.audio_w : kind == P_CAL ? 2 * cfg.popup_pad + 7 * cfg.cal_cell : cfg.wifi_w;
+    popup_anchor = h;
+    PH = popup_height(kind);
+    PBW = int(PW * S);
+    PBH = int(PH * S);
+    psurf = wl_compositor_create_surface(comp);
+    pxs = xdg_wm_base_get_xdg_surface(wm, psurf);
+    xdg_surface_add_listener(pxs, &pxs_lis, nullptr);
+    xdg_positioner* p = popup_positioner();
+    ppop = xdg_surface_get_popup(pxs, nullptr, p);
+    xdg_positioner_destroy(p);
+    xdg_popup_add_listener(ppop, &ppop_lis, nullptr);
+    zwlr_layer_surface_v1_get_popup(lsurf, ppop);
+    if (seat) xdg_popup_grab(ppop, seat, serial);  // grab: a click anywhere else closes it
+    wl_surface_commit(psurf);
+    if (kind == P_WIFI) { wifi_scan(); read_saved(); read_aps(); }
+    else if (kind == P_NOTIF) read_notif_history();
+    else if (kind == P_BT) { read_bt(); bt_scan(true); }
+    else if (kind == P_AUDIO) refresh_audio();
+    else if (kind == P_CAL) cal_offset = 0;
+    else { read_pos(); ensure_art(); }
+    dirty = true;
+}
+
+// ── input ────────────────────────────────────────────────────────────────────
+wl_surface* ptr_surf;
+double px, py, scroll_acc;
+
+const Hit* hit_at(double x) {
+    for (auto& h : hits) if (x >= h.x0 && x <= h.x1) return &h;
+    return nullptr;
+}
+
+void popup_click() {
+    for (auto& h : phits) {
+        if (px < h.x0 || px > h.x1 || py < h.y0 || py > h.y1) continue;
+        switch (h.act) {
+        case PA_PREV: mpris_call("Previous"); break;
+        case PA_PLAY: mpris_call("PlayPause"); break;
+        case PA_NEXT: mpris_call("Next"); break;
+        case PA_SEEK: seeking = true; seek_update(px); break;
+        case PA_WIFI_TOGGLE: wifi_toggle(); break;
+        case PA_CONNECT: if (size_t(h.idx) < aps.size()) wifi_connect(aps[h.idx]); close_popup(); break;
+        case PA_FORGET: if (size_t(h.idx) < aps.size()) wifi_forget(aps[h.idx]); break;
+        case PA_SETTINGS: spawn(cfg.settings_cmd.c_str()); close_popup(); break;
+        case PA_DND: notif_call("SetDnd", !dnd_on); break;
+        case PA_CLEAR: notif_call("Clear"); break;
+        case PA_BT_POWER: bt_power(!bt_powered); break;
+        case PA_BT_DEV: if (size_t(h.idx) < bt_devs.size()) bt_click(bt_devs[h.idx]); break;
+        case PA_BT_SETTINGS: spawn(cfg.bt_settings_cmd.c_str()); close_popup(); break;
+        case PA_SINK: audio_set_default(0, h.idx); break;
+        case PA_SOURCE: audio_set_default(1, h.idx); break;
+        case PA_CAL_PREV: cal_offset--; pdirty = true; break;
+        case PA_CAL_NEXT: cal_offset++; pdirty = true; break;
+        case PA_CAL_TODAY: cal_offset = 0; pdirty = true; break;
+        case PA_MUTE: audio_toggle_mute(h.idx / 1000, h.idx % 1000); break;
+        case PA_VOL:
+            vdrag = {true, h.idx / 1000, h.idx % 1000, h.x0 + cfg.vol_knob, h.x1 - cfg.vol_knob};
+            vol_drag(px);
+            break;
+        }
+        return;
+    }
+}
+
+void bar_click(uint32_t button, uint32_t serial) {
+    const Hit* h = hit_at(px);
+    if (!h) return;
+    switch (h->act) {
+    case WS: niri_focus(h->arg); break;
+    case MUSIC: if (button == BTN_RIGHT) mpris_call("Next"); else open_popup(P_MUSIC, *h, serial); break;
+    case NET: open_popup(P_WIFI, *h, serial); break;
+    case NOTIF: open_popup(P_NOTIF, *h, serial); break;
+    case BT: open_popup(P_BT, *h, serial); break;
+    case CLOCK: open_popup(P_CAL, *h, serial); break;
+    case VOL: if (button == BTN_RIGHT) volume_mute(); else open_popup(P_AUDIO, *h, serial); break;
+    case POWER: power_cycle(); break;
+    case REC: if (rec_pid > 0) kill(rec_pid, SIGUSR1); break;  // nshot stops the recorder (and kills it if it hangs)
+    default: break;
+    }
+}
+
+const wl_pointer_listener ptr_lis = {
+    .enter = [](void*, wl_pointer*, uint32_t, wl_surface* s, wl_fixed_t x, wl_fixed_t y) {
+        ptr_surf = s; px = wl_fixed_to_double(x) / S; py = wl_fixed_to_double(y) / S;
+    },
+    .leave = [](void*, wl_pointer*, uint32_t, wl_surface*) { if (seeking) seek_commit(); ptr_surf = nullptr; },
+    .motion = [](void*, wl_pointer*, uint32_t, wl_fixed_t x, wl_fixed_t y) {
+        px = wl_fixed_to_double(x) / S; py = wl_fixed_to_double(y) / S;
+        if (seeking) seek_update(px);  // drag the progress bar
+        vol_drag(px);                  // or a volume slider
+    },
+    .button = [](void*, wl_pointer*, uint32_t serial, uint32_t, uint32_t button, uint32_t st) {
+        if (st == WL_POINTER_BUTTON_STATE_RELEASED) { if (seeking) seek_commit(); vdrag.on = false; return; }
+        if (!ptr_surf) return;
+        if (ptr_surf == psurf) popup_click();
+        else if (ptr_surf == surf) bar_click(button, serial);
+    },
+    .axis = [](void*, wl_pointer*, uint32_t, uint32_t axis, wl_fixed_t v) {
+        if (axis != WL_POINTER_AXIS_VERTICAL_SCROLL) return;
+        if (ptr_surf && ptr_surf == psurf && pop == P_CAL) {  // wheel over the calendar: months
+            scroll_acc += wl_fixed_to_double(v);
+            for (; scroll_acc >= cfg.scroll_step; scroll_acc -= cfg.scroll_step) { cal_offset++; pdirty = true; }
+            for (; scroll_acc <= -cfg.scroll_step; scroll_acc += cfg.scroll_step) { cal_offset--; pdirty = true; }
+            return;
+        }
+        if (ptr_surf != surf) return;
+        const Hit* h = hit_at(px);
+        if (!h || (h->act != VOL && h->act != BRI)) return;
+        auto step = h->act == VOL ? volume_step : brightness_step;
+        scroll_acc += wl_fixed_to_double(v);
+        for (; scroll_acc >= cfg.scroll_step; scroll_acc -= cfg.scroll_step) step(-1);  // touchpads send many small steps
+        for (; scroll_acc <= -cfg.scroll_step; scroll_acc += cfg.scroll_step) step(1);
+    },
+    .frame = [](void*, wl_pointer*) {},
+    .axis_source = [](void*, wl_pointer*, uint32_t) {},
+    .axis_stop = [](void*, wl_pointer*, uint32_t, uint32_t) {},
+    .axis_discrete = [](void*, wl_pointer*, uint32_t, int32_t) {},
+    .axis_value120 = [](void*, wl_pointer*, uint32_t, int32_t) {},
+    .axis_relative_direction = [](void*, wl_pointer*, uint32_t, uint32_t) {},
+    .warp = [](void*, wl_pointer*, wl_fixed_t, wl_fixed_t) {},
+};
+
+const wl_seat_listener seat_lis = {
+    .capabilities = [](void*, wl_seat* s, uint32_t caps) {
+        if ((caps & WL_SEAT_CAPABILITY_POINTER) && !ptr) { ptr = wl_seat_get_pointer(s); wl_pointer_add_listener(ptr, &ptr_lis, nullptr); }
+        else if (!(caps & WL_SEAT_CAPABILITY_POINTER) && ptr) { wl_pointer_destroy(ptr); ptr = nullptr; }
+    },
+    .name = [](void*, wl_seat*, const char*) {},
+};
+
+const xdg_wm_base_listener wm_lis = {
+    .ping = [](void*, xdg_wm_base* w, uint32_t serial) { xdg_wm_base_pong(w, serial); },
+};
+
+const wl_registry_listener reg_lis = {
+    .global = [](void*, wl_registry* r, uint32_t name, const char* iface, uint32_t ver) {
+        std::string i = iface;
+        if (i == wl_compositor_interface.name) comp = (wl_compositor*)wl_registry_bind(r, name, &wl_compositor_interface, 4);
+        else if (i == wl_shm_interface.name) shm = (wl_shm*)wl_registry_bind(r, name, &wl_shm_interface, 1);
+        else if (i == zwlr_layer_shell_v1_interface.name) lsh = (zwlr_layer_shell_v1*)wl_registry_bind(r, name, &zwlr_layer_shell_v1_interface, std::min(ver, 4u));
+        else if (i == xdg_wm_base_interface.name) {
+            wm = (xdg_wm_base*)wl_registry_bind(r, name, &xdg_wm_base_interface, std::min(ver, 3u));
+            xdg_wm_base_add_listener(wm, &wm_lis, nullptr);
+        } else if (i == wl_seat_interface.name && !seat) {
+            seat = (wl_seat*)wl_registry_bind(r, name, &wl_seat_interface, std::min(ver, 5u));
+            wl_seat_add_listener(seat, &seat_lis, nullptr);
+        }
+    },
+    .global_remove = [](void*, wl_registry*, uint32_t) {},
+};
+
+// ── style (kept in theme.conf, shared with nsettings) + signals ──────────────
+bool parse_style(const std::string& s);
+void hide_osd();
+
+void save_style() {
+    theme.bar_style = style_names[style];
+    save_theme();
+}
+
+// theme.conf changed (nsettings or a hand edit): new colours/font redraw, new size/style rebuild the surfaces.
+void theme_cb(pa_mainloop_api*, pa_io_event*, int fd, pa_io_event_flags_t, void*) {
+    if (!theme_changed(fd)) return;
+    double old_s = S;
+    Style old_style = style;
+    load_theme();
+    S = ui_scale("bar");
+    parse_style(theme.bar_style);
+    write_niri_theme();  // niri can't read theme.conf: keep its include in step, hand edits included
+    niri_reload();
+    if ((S != old_s || style != old_style) && !hidden) { destroy_surface(); create_surface(); }
+    hide_osd();
+    dirty = true;
+}
+
+bool parse_style(const std::string& s) {
+    for (int i = 0; i < STYLE_COUNT; i++)
+        if (s == style_names[i]) { style = Style(i); return true; }
+    return false;
+}
+
+// ── OSD: own overlay surface, destroyed when hidden ──────────────────────────
+wl_surface* osurf;
+zwlr_layer_surface_v1* olsurf;
+int OW, OH;    // OSD, logical
+int OBW, OBH;  // OSD buffer in pixels
+bool oconfigured, odirty;
+Osd osd_kind;
+pa_time_event* osd_timer;
+
+void hide_osd() {
+    if (olsurf) zwlr_layer_surface_v1_destroy(olsurf);
+    if (osurf) wl_surface_destroy(osurf);
+    olsurf = nullptr; osurf = nullptr; oconfigured = false;
+    for (auto& b : obufs) buf_free(b);
+}
+
+const zwlr_layer_surface_v1_listener olsurf_lis = {
+    .configure = [](void*, zwlr_layer_surface_v1* s, uint32_t serial, uint32_t w, uint32_t h) {
+        zwlr_layer_surface_v1_ack_configure(s, serial);
+        OBW = w; OBH = h; OW = int(w / S); OH = int(h / S); oconfigured = true; odirty = true;
+    },
+    .closed = [](void*, zwlr_layer_surface_v1*) { hide_osd(); },
+};
+
+void show_osd(Osd kind) {
+    if (!lsh || (kind == OSD_VOL ? vol : bri) < 0) return;
+    osd_kind = kind;
+    odirty = true;
+    if (!osurf) {  // overlay layer: visible over fullscreen apps too
+        osurf = wl_compositor_create_surface(comp);
+        olsurf = zwlr_layer_shell_v1_get_layer_surface(lsh, osurf, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "nbar-osd");
+        zwlr_layer_surface_v1_set_anchor(olsurf, ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM);
+        zwlr_layer_surface_v1_set_size(olsurf, int(cfg.osd_w * S), int(cfg.osd_h * S));
+        zwlr_layer_surface_v1_set_margin(olsurf, 0, 0, int(cfg.osd_bottom * S), 0);
+        zwlr_layer_surface_v1_set_exclusive_zone(olsurf, -1);
+        zwlr_layer_surface_v1_add_listener(olsurf, &olsurf_lis, nullptr);
+        wl_region* r = wl_compositor_create_region(comp);  // empty input region: clicks pass through
+        wl_surface_set_input_region(osurf, r);
+        wl_region_destroy(r);
+        wl_surface_commit(osurf);
+    }
+    timeval tv;
+    gettimeofday(&tv, nullptr);
+    tv.tv_sec += cfg.osd_ms / 1000;
+    tv.tv_usec += (cfg.osd_ms % 1000) * 1000;
+    if (tv.tv_usec >= 1000000) { tv.tv_sec++; tv.tv_usec -= 1000000; }
+    if (osd_timer) api->time_restart(osd_timer, &tv);
+    else osd_timer = api->time_new(api, &tv, [](pa_mainloop_api*, pa_time_event*, const timeval*, void*) { hide_osd(); }, nullptr);
+}
+
+void draw_osd() {
+    odirty = false;
+    if (!oconfigured) return;
+    Buf* b = get_buf(obufs, OBW, OBH);
+    if (!b) { pending_draw = true; return; }
+    cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, OBW, OBH, OBW * 4);
+    cairo_t* cr = cairo_create(cs);
+    cairo_scale(cr, S, S);
+    cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+    cairo_set_source_rgba(cr, 0, 0, 0, 0);
+    cairo_paint(cr);
+    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+    double lw = cfg.line_w;
+    round_rect(cr, lw / 2, lw / 2, OW - lw, OH - lw, (OH - lw) / 2);
+    rgb(cr, pal.surface);
+    cairo_fill_preserve(cr);
+    rgb(cr, pal.border);
+    cairo_set_line_width(cr, lw);
+    cairo_stroke(cr);
+
+    bool is_vol = osd_kind == OSD_VOL, off = is_vol && muted;
+    int value = is_vol ? vol : bri;
+    PangoLayout* L = pango_cairo_create_layout(cr);
+    set_font(L, cfg.osd_icon_pt);
+    auto [iw, ih] = layout(L, is_vol ? (muted ? txt.osd_muted : txt.vol) : txt.bri);
+    show(cr, L, cfg.osd_pad, (OH - ih) / 2.0, off ? pal.muted : pal.text);
+    set_font(L, cfg.osd_text_pt);
+    auto [tw, th] = layout(L, std::to_string(value) + "%");
+    show(cr, L, OW - cfg.osd_pad - tw, (OH - th) / 2.0, off ? pal.muted : pal.text);
+    double bx = cfg.osd_pad + iw + cfg.osd_gap, bw = OW - bx - cfg.osd_gap - tw - cfg.osd_pad, by = (OH - cfg.osd_bar_h) / 2.0;
+    double r = cfg.osd_bar_h / 2.0;
+    rgb(cr, pal.border);
+    round_rect(cr, bx, by, bw, cfg.osd_bar_h, r);
+    cairo_fill(cr);
+    if (value > 0) {
+        rgb(cr, off ? pal.muted : pal.accent);
+        round_rect(cr, bx, by, std::max(2 * r, bw * std::min(value, 100) / 100.0), cfg.osd_bar_h, r);
+        cairo_fill(cr);
+    }
+    g_object_unref(L);
+    cairo_destroy(cr);
+    cairo_surface_destroy(cs);
+    wl_surface_attach(osurf, b->b, 0, 0);
+    wl_surface_damage_buffer(osurf, 0, 0, OBW, OBH);
+    wl_surface_commit(osurf);
+    b->busy = true;
+}
+
+void signal_cb(pa_mainloop_api*, pa_io_event*, int fd, pa_io_event_flags_t, void*) {
+    signalfd_siginfo si;
+    if (read(fd, &si, sizeof si) != sizeof si) return;
+    switch (si.ssi_signo) {
+    case SIGUSR1:
+        hidden = !hidden;
+        if (hidden) destroy_surface(); else create_surface();
+        break;
+    case SIGUSR2:
+        style = Style((style + 1) % STYLE_COUNT);
+        save_style();
+        if (!hidden) { destroy_surface(); create_surface(); }
+        break;
+    default:
+        if (int(si.ssi_signo) == SIGRTMIN + 1) {  // brightness keys: re-read now and show the OSD
+            if (bl_max > 0) set(bri, int(atoi(read_line(bl_dir + "/brightness").c_str()) * 100.0 / bl_max + 0.5));
+            show_osd(OSD_BRI);
+        } else pa_mainloop_quit(ml, 0);
+    }
+}
+
+void tick_cb(pa_mainloop_api* a, pa_time_event* e, const timeval*, void*) {
+    tick_misc();
+    tick_net();
+    if (bt_stale) read_bt();  // signals arrived faster than bt_reread_ms
+    if (pop == P_MUSIC) read_pos();  // MPRIS never signals Position, so poll it only while visible
+    timeval tv;
+    gettimeofday(&tv, nullptr);
+    tv.tv_sec += 1; tv.tv_usec = 0;  // align to the next full second so the clock flips on time
+    a->time_restart(e, &tv);
+}
+
+// Runs before every poll: the single place that flushes D-Bus, redraws and sends to Wayland.
+int poll_func(pollfd* fds, unsigned long n, int timeout, void*) {
+    bus_pump();
+    if (dirty) { draw(); if (pop != P_NONE) pdirty = true; }
+    if (pdirty) draw_popup();
+    if (odirty) draw_osd();
+    wl_display_dispatch_pending(dpy);
+    wl_display_flush(dpy);
+    return poll(fds, n, timeout);
+}
+
+void selftest() {
+    Usage u;
+    std::map<std::string, uint64_t> t = {{"wlan0", 1000}};
+    assert(apply_usage(u, t, "b1", "2026-11-27", "2026-11") == 0);  // first sight: baseline only
+    t["wlan0"] = 1500;
+    assert(apply_usage(u, t, "b1", "2026-11-27", "2026-11") == 500);
+    t["wlan0"] = 200;  // counter reset (reconnect)
+    assert(apply_usage(u, t, "b1", "2026-11-27", "2026-11") == 200);
+    t["wlan0"] = 300;  // reboot: whole counter since boot counts
+    assert(apply_usage(u, t, "b2", "2026-11-28", "2026-11") == 300 && u.day == 300 && u.mon == 1000);
+    t["wlan0"] = 400;
+    assert(apply_usage(u, t, "b2", "2026-12-01", "2026-12") == 100 && u.day == 100 && u.mon == 100);
+    assert(fmt_bytes(512) == "512 B" && fmt_bytes(2048) == "2 KB" && fmt_bytes(3u << 20) == "3.0 MB");
+    assert(fmt_bytes(1610612736) == "1.500 GB" && fmt_speed(1536) == "2 KB/s");
+    assert(fmt_short(512) == "512B" && fmt_short(2048) == "2K" && fmt_short(3u << 20) == "3.0M" && fmt_short(1610612736) == "1.50G");
+    assert(first_word("󰌪 saver") == "󰌪" && first_word("x") == "x");
+    assert(first_cell(2026, 11, 1) == 6 && first_cell(2026, 11, 0) == 0);  // 1 Nov 2026 is a Sunday
+    assert(first_cell(2026, 12, 1) == 1 && month_days(2026, 2) == 28 && month_days(2028, 2) == 29 && month_days(2026, 12) == 31);
+    assert(fmt_time(0) == "0:00" && fmt_time(83'500'000) == "1:23" && fmt_time(-5) == "0:00");
+    puts("selftest ok");
+}
+
+int main(int argc, char** argv) {
+    bool style_set = false;
+    for (int i = 1; i < argc; i++) {
+        std::string a = argv[i];
+        if (a == "--selftest") { selftest(); return 0; }
+        if (a == "--style" && i + 1 < argc && parse_style(argv[++i])) { style_set = true; continue; }
+        fprintf(stderr, "usage: nbar [--style fixed|floating|minimal] [--selftest]\n");
+        return 2;
+    }
+    load_theme();
+    S = ui_scale("bar");
+    std::string old_style = state_home() + "/nbar/style";  // where the style lived before theme.conf
+    if (!fs::exists(theme_path()) && fs::exists(old_style)) {
+        theme.bar_style = read_line(old_style);
+        save_theme();
+    }
+    if (!style_set) parse_style(theme.bar_style);
+    write_niri_theme();
+    niri_reload();
+
+    signal(SIGCHLD, SIG_IGN);  // auto-reap spawned apps
+    sigset_t ss;
+    sigemptyset(&ss);
+    for (int s : {SIGUSR1, SIGUSR2, SIGTERM, SIGINT, SIGHUP, SIGRTMIN + 1}) sigaddset(&ss, s);
+    sigprocmask(SIG_BLOCK, &ss, nullptr);
+    int sfd = signalfd(-1, &ss, SFD_CLOEXEC);
+
+    dpy = wl_display_connect(nullptr);
+    if (!dpy) { fprintf(stderr, "nbar: cannot connect to wayland\n"); return 1; }
+    wl_registry_add_listener(wl_display_get_registry(dpy), &reg_lis, nullptr);
+    wl_display_roundtrip(dpy);
+    if (!comp || !shm || !lsh) { fprintf(stderr, "nbar: compositor lacks wl_shm or layer-shell\n"); return 1; }
+
+    ml = pa_mainloop_new();
+    api = pa_mainloop_get_api(ml);
+    pa_mainloop_set_poll_func(ml, poll_func, nullptr);
+    api->io_new(api, wl_display_get_fd(dpy), pa_io_event_flags_t(PA_IO_EVENT_INPUT | PA_IO_EVENT_HANGUP | PA_IO_EVENT_ERROR),
+        [](pa_mainloop_api*, pa_io_event*, int, pa_io_event_flags_t f, void*) {
+            if ((f & (PA_IO_EVENT_HANGUP | PA_IO_EVENT_ERROR)) || wl_display_dispatch(dpy) < 0) pa_mainloop_quit(ml, 1);
+        }, nullptr);
+    api->io_new(api, sfd, PA_IO_EVENT_INPUT, signal_cb, nullptr);
+    if (int tfd = watch_theme(); tfd >= 0) api->io_new(api, tfd, PA_IO_EVENT_INPUT, theme_cb, nullptr);
+
+    if (int nfd = niri_connect(); nfd >= 0) {
+        niri_send(nfd, "\"EventStream\"");
+        api->io_new(api, nfd, PA_IO_EVENT_INPUT, niri_cb, nullptr);
+    } else fprintf(stderr, "nbar: no niri socket, workspaces disabled\n");
+
+    std::error_code ec;
+    for (auto& e : fs::directory_iterator("/sys/class/power_supply", ec))
+        if (e.path().filename().string().starts_with("BAT")) { bat_dir = e.path(); break; }
+    for (auto& e : fs::directory_iterator("/sys/class/backlight", ec)) {
+        bl_dir = e.path();
+        bl_name = e.path().filename();
+        bl_max = atoi(read_line(bl_dir + "/max_brightness").c_str());
+        break;
+    }
+
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+    art_efd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    api->io_new(api, art_efd, PA_IO_EVENT_INPUT, art_done_cb, nullptr);
+    load_usage();
+    dbus_init();
+    pulse_connect();
+    tick_misc();
+    tick_net();
+    timeval tv;
+    gettimeofday(&tv, nullptr);
+    tv.tv_sec += 1; tv.tv_usec = 0;
+    api->time_new(api, &tv, tick_cb, nullptr);
+
+    create_surface();
+    int ret = 0;
+    pa_mainloop_run(ml, &ret);
+    save_usage();
+    return ret;
+}

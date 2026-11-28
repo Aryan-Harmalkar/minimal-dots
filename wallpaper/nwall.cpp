@@ -1,0 +1,600 @@
+// nwall: wallpaper for niri-dots.
+//   nwall            daemon: draws the current wallpaper on the background layer, then idles
+//   nwall set FILE   switch wallpaper (starts the daemon if needed)
+//   nwall pick       thumbnail picker (Mod+T); a second Mod+T closes it
+#include <cairo.h>
+#include <pango/pangocairo.h>
+#include <wayland-client.h>
+#include <xkbcommon/xkbcommon.h>
+#include "image.hpp"
+#include "xdg.hpp"
+#include "font.hpp"
+#include "theme.hpp"
+#define namespace namespace_  // the generated header uses a C++ keyword as a parameter name
+#include "wlr-layer-shell-unstable-v1-client-protocol.h"
+#undef namespace
+
+#include <algorithm>
+#include <cassert>
+#include <cerrno>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <random>
+#include <string>
+#include <vector>
+#include <fcntl.h>
+#include <linux/input-event-codes.h>
+#include <malloc.h>
+#include <poll.h>
+#include <signal.h>
+#include <spawn.h>
+#include <sys/file.h>
+#include <sys/mman.h>
+#include <sys/signalfd.h>
+#include <sys/timerfd.h>
+#include <unistd.h>
+
+namespace fs = std::filesystem;
+
+// ── config: every text, text size and pixel size lives here (colours: common/theme.hpp) ──
+struct Strings {
+    std::string title = "Wallpapers", empty = "No images in the wallpaper folders";
+} txt;
+
+struct Config {
+    std::vector<std::string> dirs = {user_dir("PICTURES", "Pictures") + "/Wallpapers", home_dir() + "/Wallpapers"};
+    std::vector<std::string> exts = {".jpg", ".jpeg", ".png"};
+    std::string state = "nwall";         // under $XDG_STATE_HOME, holds "current" (nlock reads it)
+    std::string thumbs = "nwall/thumbs"; // under $XDG_CACHE_HOME
+    double title_pt = 12, name_pt = 9;
+    int cols = 4, rows = 3;
+    int thumb_w = 240, thumb_h = 135;
+    int gap = 12, pad = 16;
+    int header_h = 36, footer_h = 28;
+    int radius = 14, thumb_radius = 8;
+    int sel_w = 2, line_w = 1, mark = 8;  // selection border, panel border, current-wallpaper dot
+} cfg;
+
+// ── shared helpers ───────────────────────────────────────────────────────────
+std::string state_file() { return state_home() + "/" + cfg.state + "/current"; }
+
+std::string lower(std::string s) {
+    for (auto& c : s) c = std::tolower((unsigned char)c);
+    return s;
+}
+
+std::vector<std::string> list_images() {
+    std::vector<std::string> v;
+    for (auto& d : cfg.dirs) {
+        std::error_code ec;
+        for (auto& e : fs::directory_iterator(d, ec)) {
+            std::string ext = lower(e.path().extension());
+            if (e.is_regular_file() && std::find(cfg.exts.begin(), cfg.exts.end(), ext) != cfg.exts.end())
+                v.push_back(e.path());
+        }
+    }
+    std::sort(v.begin(), v.end());
+    return v;
+}
+
+std::string read_current() {
+    std::ifstream f(state_file());
+    std::string p;
+    std::getline(f, p);
+    return p;
+}
+
+bool write_current(const std::string& p) {
+    std::error_code ec;
+    fs::create_directories(fs::path(state_file()).parent_path(), ec);
+    std::string tmp = state_file() + ".tmp";
+    {
+        std::ofstream o(tmp);
+        o << p << "\n";
+        if (!o) return false;
+    }
+    return rename(tmp.c_str(), state_file().c_str()) == 0;
+}
+
+std::string lock_path(const char* name) {
+    return runtime_dir() + "/" + name;
+}
+
+// Returns the lock fd if we got it, -1 if another process holds it (its pid in *holder).
+int take_lock(const char* name, pid_t* holder) {
+    int fd = open(lock_path(name).c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd < 0) return -2;  // cannot lock: behave as if alone
+    if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
+        std::string pid = std::to_string(getpid());
+        if (ftruncate(fd, 0) == 0 && pwrite(fd, pid.data(), pid.size(), 0) < 0) perror("nwall: lock");
+        return fd;
+    }
+    char b[16] = {};
+    *holder = pread(fd, b, sizeof b - 1, 0) > 0 ? atoi(b) : 0;
+    close(fd);
+    return -1;
+}
+
+void start_daemon(const char* self) {
+    posix_spawnattr_t a;
+    posix_spawnattr_init(&a);
+    posix_spawnattr_setflags(&a, POSIX_SPAWN_SETSID);
+    char* argv[] = {const_cast<char*>(self), nullptr};
+    pid_t pid;
+    if (posix_spawn(&pid, self, nullptr, &a, argv, environ) != 0) perror("nwall: start daemon");
+    posix_spawnattr_destroy(&a);
+}
+
+// Save the choice and tell the daemon (or start it).
+int set_wallpaper(const std::string& file, const char* self) {
+    std::error_code ec;
+    std::string p = fs::canonical(file, ec);
+    if (ec || !fs::is_regular_file(p)) { fprintf(stderr, "nwall: no such file: %s\n", file.c_str()); return 1; }
+    if (!write_current(p)) { fprintf(stderr, "nwall: cannot write %s\n", state_file().c_str()); return 1; }
+    pid_t holder = 0;
+    int fd = take_lock("nwall.lock", &holder);
+    if (fd >= 0) { close(fd); start_daemon(self); }  // nobody drawing yet
+    else if (holder > 0) kill(holder, SIGUSR1);
+    return 0;
+}
+
+// ── wayland basics shared by daemon and picker ───────────────────────────────
+wl_display* dpy;
+wl_compositor* comp;
+wl_shm* shm;
+zwlr_layer_shell_v1* lsh;
+wl_seat* seat;
+wl_surface* surf;
+zwlr_layer_surface_v1* lsurf;
+int W, H;
+bool configured, dirty, running = true;
+double S = 1;    // ui scale from the theme; W/H are logical, BW/BH the buffer in pixels
+int BW, BH;
+
+struct Buf { wl_buffer* b = nullptr; void* data = nullptr; size_t size = 0; int w = 0, h = 0; bool busy = false; };
+
+void buf_free(Buf& b) {
+    if (!b.b) return;
+    wl_buffer_destroy(b.b);
+    munmap(b.data, b.size);
+    b = Buf{};
+}
+
+const wl_buffer_listener buf_lis = {
+    .release = [](void* d, wl_buffer*) { static_cast<Buf*>(d)->busy = false; },
+};
+
+bool buf_alloc(Buf& b, int w, int h) {
+    b.size = size_t(w) * 4 * h;
+    int fd = memfd_create("nwall", MFD_CLOEXEC);
+    if (fd < 0 || ftruncate(fd, b.size) < 0) { if (fd >= 0) close(fd); return false; }
+    b.data = mmap(nullptr, b.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (b.data == MAP_FAILED) { close(fd); b = Buf{}; return false; }
+    wl_shm_pool* pool = wl_shm_create_pool(shm, fd, b.size);
+    b.b = wl_shm_pool_create_buffer(pool, 0, w, h, w * 4, WL_SHM_FORMAT_ARGB8888);
+    wl_shm_pool_destroy(pool);
+    close(fd);
+    wl_buffer_add_listener(b.b, &buf_lis, &b);
+    b.w = w; b.h = h;
+    return true;
+}
+
+const zwlr_layer_surface_v1_listener lsurf_lis = {
+    .configure = [](void*, zwlr_layer_surface_v1* s, uint32_t serial, uint32_t w, uint32_t h) {
+        zwlr_layer_surface_v1_ack_configure(s, serial);
+        if (int(w) != BW || int(h) != BH || !configured) dirty = true;
+        BW = w; BH = h; W = int(w / S); H = int(h / S); configured = true;
+    },
+    .closed = [](void*, zwlr_layer_surface_v1*) { running = false; },
+};
+
+void seat_caps(wl_seat* s, uint32_t caps);
+const wl_seat_listener seat_lis = {
+    .capabilities = [](void*, wl_seat* s, uint32_t caps) { seat_caps(s, caps); },
+    .name = [](void*, wl_seat*, const char*) {},
+};
+
+const wl_registry_listener reg_lis = {
+    .global = [](void*, wl_registry* r, uint32_t name, const char* iface, uint32_t ver) {
+        std::string i = iface;
+        if (i == wl_compositor_interface.name) comp = (wl_compositor*)wl_registry_bind(r, name, &wl_compositor_interface, 4);
+        else if (i == wl_shm_interface.name) shm = (wl_shm*)wl_registry_bind(r, name, &wl_shm_interface, 1);
+        else if (i == zwlr_layer_shell_v1_interface.name) lsh = (zwlr_layer_shell_v1*)wl_registry_bind(r, name, &zwlr_layer_shell_v1_interface, std::min(ver, 4u));
+        else if (i == wl_seat_interface.name && !seat) {
+            seat = (wl_seat*)wl_registry_bind(r, name, &wl_seat_interface, std::min(ver, 5u));
+            wl_seat_add_listener(seat, &seat_lis, nullptr);
+        }
+    },
+    .global_remove = [](void*, wl_registry*, uint32_t) {},
+};
+
+bool connect_wayland() {
+    dpy = wl_display_connect(nullptr);
+    if (!dpy) { fprintf(stderr, "nwall: cannot connect to wayland\n"); return false; }
+    wl_registry_add_listener(wl_display_get_registry(dpy), &reg_lis, nullptr);
+    wl_display_roundtrip(dpy);
+    if (!comp || !shm || !lsh) { fprintf(stderr, "nwall: compositor lacks wl_shm or layer-shell\n"); return false; }
+    return true;
+}
+
+// Runs the wayland loop plus one extra fd; on_extra is called when it is readable.
+template <class Draw, class Extra> void run_loop(int extra_fd, Draw draw, Extra on_extra) {
+    while (running) {
+        wl_display_dispatch_pending(dpy);
+        if (dirty && configured) draw();
+        while (wl_display_prepare_read(dpy) != 0) wl_display_dispatch_pending(dpy);
+        wl_display_flush(dpy);
+        pollfd fds[2] = {{wl_display_get_fd(dpy), POLLIN, 0}, {extra_fd, POLLIN, 0}};
+        if (poll(fds, extra_fd >= 0 ? 2 : 1, -1) < 0) {
+            wl_display_cancel_read(dpy);
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (fds[0].revents & POLLIN) { if (wl_display_read_events(dpy) < 0) break; }
+        else wl_display_cancel_read(dpy);
+        if (fds[0].revents & (POLLERR | POLLHUP)) break;
+        if (extra_fd >= 0 && (fds[1].revents & POLLIN)) on_extra();
+    }
+    wl_display_flush(dpy);
+}
+
+// ── daemon ───────────────────────────────────────────────────────────────────
+Buf wall;
+std::string wall_path;
+
+void draw_wallpaper() {
+    dirty = false;
+    // decode only as big as the screen needs, then drop the decoded image right away
+    cairo_surface_t* img = load_image(wall_path, W);
+    Buf next;
+    if (!buf_alloc(next, W, H)) { if (img) cairo_surface_destroy(img); return; }
+    cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)next.data, CAIRO_FORMAT_ARGB32, W, H, W * 4);
+    if (img) img = to_cover(img, W, H);
+    cairo_t* cr = cairo_create(cs);
+    if (img) cairo_set_source_surface(cr, img, 0, 0);
+    else rgb(cr, pal.surface);  // unreadable file: plain background
+    cairo_paint(cr);
+    cairo_destroy(cr);
+    cairo_surface_destroy(cs);
+    if (img) cairo_surface_destroy(img);
+    malloc_trim(0);  // give the decode buffers back to the system
+
+    wl_region* r = wl_compositor_create_region(comp);
+    wl_region_add(r, 0, 0, W, H);
+    wl_surface_set_opaque_region(surf, r);
+    wl_region_destroy(r);
+    wl_surface_attach(surf, next.b, 0, 0);
+    wl_surface_damage_buffer(surf, 0, 0, W, H);
+    wl_surface_commit(surf);
+    buf_free(wall);  // the new commit replaced it
+    wall = next;
+    wall.busy = true;
+    wl_buffer_set_user_data(wall.b, &wall);  // keep the release listener pointing at the live Buf
+}
+
+void load_choice() {
+    wall_path = read_current();
+    if (!wall_path.empty() && fs::is_regular_file(wall_path)) return;
+    auto imgs = list_images();  // first run or file deleted: pick one at random
+    if (imgs.empty()) { wall_path.clear(); return; }
+    std::mt19937 rng(std::random_device{}());
+    wall_path = imgs[rng() % imgs.size()];
+    write_current(wall_path);
+}
+
+int daemon_main() {
+    pid_t holder = 0;
+    if (take_lock("nwall.lock", &holder) == -1) return 0;  // already drawing
+    sigset_t ss;
+    sigemptyset(&ss);
+    for (int s : {SIGUSR1, SIGTERM, SIGINT, SIGHUP}) sigaddset(&ss, s);
+    sigprocmask(SIG_BLOCK, &ss, nullptr);
+    int sfd = signalfd(-1, &ss, SFD_CLOEXEC);
+    if (!connect_wayland()) return 1;
+    load_choice();
+
+    surf = wl_compositor_create_surface(comp);
+    lsurf = zwlr_layer_shell_v1_get_layer_surface(lsh, surf, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND, "nwall");
+    zwlr_layer_surface_v1_set_anchor(lsurf, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
+        ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+    zwlr_layer_surface_v1_set_exclusive_zone(lsurf, -1);  // reach under the bar too
+    zwlr_layer_surface_v1_add_listener(lsurf, &lsurf_lis, nullptr);
+    wl_surface_commit(surf);
+
+    // shortcut: one surface on the compositor's chosen output at scale 1, add per-output surfaces for multi-monitor/HiDPI
+    run_loop(sfd, draw_wallpaper, [&] {
+        signalfd_siginfo si;
+        if (read(sfd, &si, sizeof si) != sizeof si) return;
+        if (si.ssi_signo == SIGUSR1) { load_choice(); dirty = true; }
+        else running = false;
+    });
+    return 0;
+}
+
+// ── picker ───────────────────────────────────────────────────────────────────
+std::vector<std::string> imgs;
+std::map<int, cairo_surface_t*> thumbs;
+int sel, scroll, grid_y0;
+std::string current;
+const char* self_path;
+
+std::string thumb_file(const std::string& p) {
+    std::error_code ec;
+    auto t = fs::last_write_time(p, ec).time_since_epoch().count();
+    return cache_home() + "/" + cfg.thumbs + "/" + std::to_string(std::hash<std::string>{}(p + std::to_string(t))) + ".png";
+}
+
+cairo_surface_t* thumb_for(int i) {
+    if (auto it = thumbs.find(i); it != thumbs.end()) return it->second;
+    std::string tf = thumb_file(imgs[i]);
+    cairo_surface_t* s = load_image(tf);
+    if (!s && (s = to_cover(load_image(imgs[i], cfg.thumb_w), cfg.thumb_w, cfg.thumb_h))) {
+        std::error_code ec;
+        fs::create_directories(fs::path(tf).parent_path(), ec);
+        cairo_surface_write_to_png(s, tf.c_str());  // shortcut: cache never shrinks, ~50 KB per wallpaper
+    }
+    return thumbs[i] = s;
+}
+
+int panel_w() { return 2 * cfg.pad + cfg.cols * cfg.thumb_w + (cfg.cols - 1) * cfg.gap; }
+int panel_h() { return 2 * cfg.pad + cfg.header_h + cfg.rows * cfg.thumb_h + (cfg.rows - 1) * cfg.gap + cfg.footer_h; }
+
+Buf pbufs[2];
+
+void draw_picker() {
+    dirty = false;
+    Buf* b = nullptr;
+    for (auto& x : pbufs) if (!x.busy) { b = &x; break; }
+    if (!b) { dirty = true; return; }
+    if (b->b && (b->w != BW || b->h != BH)) buf_free(*b);
+    if (!b->b && !buf_alloc(*b, BW, BH)) return;
+    cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, BW, BH, BW * 4);
+    cairo_t* cr = cairo_create(cs);
+    cairo_scale(cr, S, S);
+    cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+    cairo_set_source_rgba(cr, 0, 0, 0, 0);
+    cairo_paint(cr);
+    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+    double lw = cfg.line_w;
+    round_rect(cr, lw / 2, lw / 2, W - lw, H - lw, cfg.radius);
+    rgb(cr, pal.surface);
+    cairo_fill_preserve(cr);
+    rgb(cr, pal.border);
+    cairo_set_line_width(cr, lw);
+    cairo_stroke(cr);
+
+    PangoLayout* L = pango_cairo_create_layout(cr);
+    pango_layout_set_ellipsize(L, PANGO_ELLIPSIZE_MIDDLE);
+    int p = cfg.pad, tw, th;
+    set_font(L, cfg.title_pt, true);
+    pango_layout_set_text(L, (txt.title + "  " + std::to_string(imgs.size())).c_str(), -1);
+    pango_layout_get_pixel_size(L, &tw, &th);
+    rgb(cr, pal.text);
+    cairo_move_to(cr, p, p + (cfg.header_h - th) / 2.0);
+    pango_cairo_show_layout(cr, L);
+
+    grid_y0 = p + cfg.header_h;
+    if (imgs.empty()) {
+        set_font(L, cfg.name_pt);
+        pango_layout_set_text(L, txt.empty.c_str(), -1);
+        rgb(cr, pal.muted);
+        cairo_move_to(cr, p, grid_y0);
+        pango_cairo_show_layout(cr, L);
+    }
+    for (int r = 0; r < cfg.rows; r++)
+        for (int c = 0; c < cfg.cols; c++) {
+            int i = (scroll + r) * cfg.cols + c;
+            if (i >= int(imgs.size())) break;
+            double x = p + c * (cfg.thumb_w + cfg.gap), y = grid_y0 + r * (cfg.thumb_h + cfg.gap);
+            cairo_save(cr);
+            round_rect(cr, x, y, cfg.thumb_w, cfg.thumb_h, cfg.thumb_radius);
+            cairo_clip(cr);
+            if (cairo_surface_t* t = thumb_for(i)) { cairo_set_source_surface(cr, t, x, y); cairo_paint(cr); }
+            else { rgb(cr, pal.border); cairo_paint(cr); }
+            cairo_restore(cr);
+            if (imgs[i] == current) {
+                rgb(cr, pal.accent);
+                cairo_arc(cr, x + cfg.thumb_w - 2 * cfg.mark, y + 2 * cfg.mark, cfg.mark / 2.0, 0, 2 * M_PI);
+                cairo_fill(cr);
+            }
+            if (i == sel) {
+                double s = cfg.sel_w;
+                round_rect(cr, x - s / 2, y - s / 2, cfg.thumb_w + s, cfg.thumb_h + s, cfg.thumb_radius + s / 2);
+                rgb(cr, pal.accent);
+                cairo_set_line_width(cr, s);
+                cairo_stroke(cr);
+            }
+        }
+    if (sel < int(imgs.size())) {
+        set_font(L, cfg.name_pt);
+        pango_layout_set_width(L, (W - 2 * p) * PANGO_SCALE);
+        pango_layout_set_text(L, fs::path(imgs[sel]).filename().c_str(), -1);
+        pango_layout_get_pixel_size(L, &tw, &th);
+        rgb(cr, pal.muted);
+        cairo_move_to(cr, p, H - p - cfg.footer_h + (cfg.footer_h - th) / 2.0);
+        pango_cairo_show_layout(cr, L);
+    }
+    g_object_unref(L);
+    cairo_destroy(cr);
+    cairo_surface_destroy(cs);
+    wl_surface_attach(surf, b->b, 0, 0);
+    wl_surface_damage_buffer(surf, 0, 0, BW, BH);
+    wl_surface_commit(surf);
+    b->busy = true;
+}
+
+void move_sel(int d) {
+    if (imgs.empty()) return;
+    sel = std::clamp(sel + d, 0, int(imgs.size()) - 1);
+    int row = sel / cfg.cols;
+    if (row < scroll) scroll = row;
+    if (row >= scroll + cfg.rows) scroll = row - cfg.rows + 1;
+    dirty = true;
+}
+
+void choose(int i) {
+    if (i < 0 || i >= int(imgs.size())) return;
+    set_wallpaper(imgs[i], self_path);
+    running = false;
+}
+
+int hit(double x, double y) {
+    int c = int((x - cfg.pad) / (cfg.thumb_w + cfg.gap)), r = int((y - grid_y0) / (cfg.thumb_h + cfg.gap));
+    if (x < cfg.pad || y < grid_y0 || c >= cfg.cols || r >= cfg.rows) return -1;
+    int i = (scroll + r) * cfg.cols + c;
+    return i < int(imgs.size()) ? i : -1;
+}
+
+xkb_context* xkb = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+xkb_keymap* keymap;
+xkb_state* kstate;
+int rep_fd = -1, rep_rate = 25, rep_delay = 600;
+uint32_t rep_key;
+
+void handle_key(uint32_t code) {
+    switch (xkb_state_key_get_one_sym(kstate, code)) {
+    case XKB_KEY_Escape: case XKB_KEY_q: running = false; break;
+    case XKB_KEY_Return: case XKB_KEY_KP_Enter: case XKB_KEY_space: choose(sel); break;
+    case XKB_KEY_Left: case XKB_KEY_h: case XKB_KEY_ISO_Left_Tab: move_sel(-1); break;
+    case XKB_KEY_Right: case XKB_KEY_l: case XKB_KEY_Tab: move_sel(1); break;
+    case XKB_KEY_Up: case XKB_KEY_k: move_sel(-cfg.cols); break;
+    case XKB_KEY_Down: case XKB_KEY_j: move_sel(cfg.cols); break;
+    case XKB_KEY_Page_Up: move_sel(-cfg.cols * cfg.rows); break;
+    case XKB_KEY_Page_Down: move_sel(cfg.cols * cfg.rows); break;
+    case XKB_KEY_Home: move_sel(-sel); break;
+    case XKB_KEY_End: move_sel(int(imgs.size())); break;
+    default: break;
+    }
+}
+
+void set_repeat(uint32_t code) {
+    itimerspec t{};
+    if (code && rep_rate > 0) {
+        t.it_value = {rep_delay / 1000, (rep_delay % 1000) * 1000000L};
+        t.it_interval = {0, 1000000000L / rep_rate};
+    }
+    rep_key = code;
+    timerfd_settime(rep_fd, 0, &t, nullptr);
+}
+
+const wl_keyboard_listener kb_lis = {
+    .keymap = [](void*, wl_keyboard*, uint32_t fmt, int32_t fd, uint32_t size) {
+        if (fmt == WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1) {
+            void* m = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+            if (m != MAP_FAILED) {
+                if (kstate) xkb_state_unref(kstate);
+                if (keymap) xkb_keymap_unref(keymap);
+                keymap = xkb_keymap_new_from_string(xkb, (const char*)m, XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
+                kstate = keymap ? xkb_state_new(keymap) : nullptr;
+                munmap(m, size);
+            }
+        }
+        close(fd);
+    },
+    .enter = [](void*, wl_keyboard*, uint32_t, wl_surface*, wl_array*) {},
+    .leave = [](void*, wl_keyboard*, uint32_t, wl_surface*) { set_repeat(0); },
+    .key = [](void*, wl_keyboard*, uint32_t, uint32_t, uint32_t key, uint32_t st) {
+        if (!kstate) return;
+        uint32_t code = key + 8;  // evdev to xkb keycode
+        if (st == WL_KEYBOARD_KEY_STATE_PRESSED) {
+            handle_key(code);
+            set_repeat(xkb_keymap_key_repeats(keymap, code) ? code : 0);
+        } else if (code == rep_key) set_repeat(0);
+    },
+    .modifiers = [](void*, wl_keyboard*, uint32_t, uint32_t dep, uint32_t lat, uint32_t lock, uint32_t group) {
+        if (kstate) xkb_state_update_mask(kstate, dep, lat, lock, 0, 0, group);
+    },
+    .repeat_info = [](void*, wl_keyboard*, int32_t rate, int32_t delay) { rep_rate = rate; rep_delay = delay; },
+};
+
+double px, py;
+const wl_pointer_listener ptr_lis = {
+    .enter = [](void*, wl_pointer*, uint32_t, wl_surface*, wl_fixed_t x, wl_fixed_t y) { px = wl_fixed_to_double(x) / S; py = wl_fixed_to_double(y) / S; },
+    .leave = [](void*, wl_pointer*, uint32_t, wl_surface*) {},
+    .motion = [](void*, wl_pointer*, uint32_t, wl_fixed_t x, wl_fixed_t y) {
+        px = wl_fixed_to_double(x) / S; py = wl_fixed_to_double(y) / S;
+        if (int i = hit(px, py); i >= 0 && i != sel) { sel = i; dirty = true; }
+    },
+    .button = [](void*, wl_pointer*, uint32_t, uint32_t, uint32_t button, uint32_t st) {
+        if (st == WL_POINTER_BUTTON_STATE_PRESSED && button == BTN_LEFT) choose(hit(px, py));
+    },
+    .axis = [](void*, wl_pointer*, uint32_t, uint32_t axis, wl_fixed_t v) {
+        if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL) move_sel(wl_fixed_to_double(v) > 0 ? cfg.cols : -cfg.cols);
+    },
+    .frame = [](void*, wl_pointer*) {},
+    .axis_source = [](void*, wl_pointer*, uint32_t) {},
+    .axis_stop = [](void*, wl_pointer*, uint32_t, uint32_t) {},
+    .axis_discrete = [](void*, wl_pointer*, uint32_t, int32_t) {},
+    .axis_value120 = [](void*, wl_pointer*, uint32_t, int32_t) {},
+    .axis_relative_direction = [](void*, wl_pointer*, uint32_t, uint32_t) {},
+    .warp = [](void*, wl_pointer*, wl_fixed_t, wl_fixed_t) {},
+};
+
+bool picker_input;
+wl_keyboard* kb;
+wl_pointer* ptr;
+
+void seat_caps(wl_seat* s, uint32_t caps) {
+    if (!picker_input) return;  // the daemon takes no input
+    if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && !kb) { kb = wl_seat_get_keyboard(s); wl_keyboard_add_listener(kb, &kb_lis, nullptr); }
+    if ((caps & WL_SEAT_CAPABILITY_POINTER) && !ptr) { ptr = wl_seat_get_pointer(s); wl_pointer_add_listener(ptr, &ptr_lis, nullptr); }
+}
+
+int picker_main() {
+    pid_t holder = 0;
+    if (take_lock("nwall-pick.lock", &holder) == -1) {  // second Mod+T closes the open picker
+        if (holder > 0) kill(holder, SIGTERM);
+        return 0;
+    }
+    picker_input = true;
+    load_theme();
+    S = ui_scale("wallpaper");
+    if (!connect_wayland()) return 1;
+    imgs = list_images();
+    current = read_current();
+    if (auto it = std::find(imgs.begin(), imgs.end(), current); it != imgs.end()) move_sel(int(it - imgs.begin()));
+
+    surf = wl_compositor_create_surface(comp);
+    lsurf = zwlr_layer_shell_v1_get_layer_surface(lsh, surf, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "nwall-pick");
+    zwlr_layer_surface_v1_set_size(lsurf, int(panel_w() * S), int(panel_h() * S));
+    zwlr_layer_surface_v1_set_keyboard_interactivity(lsurf, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
+    zwlr_layer_surface_v1_add_listener(lsurf, &lsurf_lis, nullptr);
+    wl_surface_commit(surf);
+
+    rep_fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
+    run_loop(rep_fd, draw_picker, [] {
+        uint64_t n = 0;
+        (void)!read(rep_fd, &n, sizeof n);
+        for (uint64_t k = 0; k < n && rep_key && running; k++) handle_key(rep_key);
+    });
+    return 0;
+}
+
+void selftest() {
+    imgs = std::vector<std::string>(30, "x");
+    sel = scroll = 0;
+    move_sel(cfg.cols * cfg.rows);  // past the visible rows: scroll follows
+    assert(sel == cfg.cols * cfg.rows && scroll == sel / cfg.cols - cfg.rows + 1);
+    move_sel(100);
+    assert(sel == 29);
+    move_sel(-100);
+    assert(sel == 0 && scroll == 0);
+    grid_y0 = 100;
+    assert(hit(cfg.pad + 1, grid_y0 + 1) == 0 && hit(cfg.pad + cfg.thumb_w + cfg.gap + 1, grid_y0 + 1) == 1);
+    assert(hit(0, 0) == -1);
+    puts("selftest ok");
+}
+
+int main(int argc, char** argv) {
+    static std::string exe = fs::read_symlink("/proc/self/exe").string();  // absolute, for respawning the daemon
+    self_path = exe.c_str();
+    std::string cmd = argc > 1 ? argv[1] : "";
+    if (cmd.empty()) return daemon_main();
+    if (cmd == "set" && argc > 2) return set_wallpaper(argv[2], self_path);
+    if (cmd == "pick") return picker_main();
+    if (cmd == "--selftest") { selftest(); return 0; }
+    fprintf(stderr, "usage: nwall [set FILE | pick]\n");
+    return 2;
+}
