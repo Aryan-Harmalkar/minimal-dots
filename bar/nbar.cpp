@@ -75,6 +75,7 @@ struct Strings {
     std::string bell = "󰂚", bell_dnd = "󰂛", notif_title = "Notifications", dnd_label = "Do not disturb";
     std::string no_notifs = "No notifications", clear_all = "󰎟  Clear all", now = "now", minutes = "m", hours = "h", days = "d";
     std::string charging = "󰂄";
+    std::string bat_title = "Battery low", bat_body = "%d%% left, plug in the charger", bat_icon = "battery-caution";
     std::vector<std::string> battery = {"󰁺", "󰁻", "󰁼", "󰁽", "󰁾", "󰁿", "󰂀", "󰂁", "󰂂", "󰁹"};  // low to full
     std::vector<std::string> signal = {"󰤯", "󰤟", "󰤢", "󰤥", "󰤨"};                          // weak to strong
 } txt;
@@ -134,6 +135,9 @@ struct Config {
     int vol_step = 5, bri_step = 5;  // percent per step
     double scroll_step = 10;         // wl axis units per step
     int bat_low = 15;                // % shown in warn colour
+    std::vector<int> bat_warn = {20, 10, 5};  // notify at each; the last also keeps a warning on screen until plugged in
+    int bat_sticky_from = 10;        // notifications at or below this stay until dismissed
+    int bat_suspend = 3;             // suspend at this % while discharging, 0 = never
     int bri_min = 1;                 // % floor so the screen never goes black
     std::string settings_cmd = "nm-connection-editor";
     std::string art_cache = "nbar/art";  // under $XDG_CACHE_HOME (nlock reads it too)
@@ -205,7 +209,7 @@ pa_mainloop_api* api;
 struct Buf { wl_buffer* b = nullptr; void* data = nullptr; size_t size = 0; int w = 0, h = 0; bool busy = false; };
 Buf bufs[2], pbufs[2], obufs[2];
 
-enum Osd { OSD_VOL, OSD_BRI };
+enum Osd { OSD_VOL, OSD_BRI, OSD_BAT };
 void show_osd(Osd kind);
 
 void buf_free(Buf& b) {
@@ -485,6 +489,39 @@ pid_t rec_pid;
 std::string rec_text;  // "mm:ss" while nshot records, empty otherwise
 int bl_max;
 
+// Highest warning reached at `pct`: index into cfg.bat_warn, -1 = none yet.
+int bat_level(int pct) {
+    int l = -1;
+    for (size_t i = 0; i < cfg.bat_warn.size(); i++) if (pct <= cfg.bat_warn[i]) l = int(i);
+    return l;
+}
+
+int bat_warned = -1;  // per discharge: each level warns once; plugging in resets
+bool bat_alarm, bat_slept;
+void show_osd(Osd kind);
+void hide_osd();
+void bat_notify(int pct);
+void bat_suspend_now();
+
+void check_battery() {
+    if (bat < 0) return;
+    if (charging) {
+        if (bat_alarm) hide_osd();
+        bat_warned = -1;
+        bat_alarm = bat_slept = false;
+        return;
+    }
+    int l = bat_level(bat);
+    if (l > bat_warned) {
+        bat_warned = l;
+        bat_notify(bat);
+        if (l == int(cfg.bat_warn.size()) - 1) { bat_alarm = true; show_osd(OSD_BAT); }
+    }
+    static int shown = -1;
+    if (bat_alarm && bat != shown) { shown = bat; show_osd(OSD_BAT); }  // keep its percentage current
+    if (cfg.bat_suspend > 0 && bat <= cfg.bat_suspend && !bat_slept) { bat_slept = true; bat_suspend_now(); }
+}
+
 void tick_misc() {
     char b[64];
     time_t t = time(nullptr);
@@ -494,6 +531,7 @@ void tick_misc() {
         std::string c = read_line(bat_dir + "/capacity");
         set(bat, c.empty() ? -1 : atoi(c.c_str()));
         set(charging, read_line(bat_dir + "/status") == "Charging");
+        check_battery();
     }
     if (bl_max > 0) set(bri, int(atoi(read_line(bl_dir + "/brightness").c_str()) * 100.0 / bl_max + 0.5));
     std::istringstream rec(read_line(runtime_dir() + "/" + cfg.rec_file));
@@ -1218,6 +1256,26 @@ void bus_watch(sdbus::IConnection& c) {
 template <class F> void on_props(sdbus::IProxy& p, F f) {
     p.uponSignal("PropertiesChanged").onInterface("org.freedesktop.DBus.Properties")
         .call([f](const std::string&, const Props&, const std::vector<std::string>&) { f(); });
+}
+
+void bat_notify(int pct) {
+    if (!notifd) return;
+    char body[96];
+    snprintf(body, sizeof body, txt.bat_body.c_str(), pct);
+    int32_t timeout = pct <= cfg.bat_sticky_from ? 0 : -1;  // 0 = until dismissed
+    try {
+        notifd->callMethodAsync("Notify").onInterface("org.freedesktop.Notifications")
+            .withArguments(std::string("nbar"), uint32_t(0), txt.bat_icon, txt.bat_title, std::string(body),
+                           std::vector<std::string>{}, std::map<std::string, sdbus::Variant>{{"urgency", sdbus::Variant(uint8_t(2))}}, timeout)
+            .uponReplyInvoke([](std::optional<sdbus::Error>, uint32_t) {});
+    } catch (const sdbus::Error& e) { fprintf(stderr, "nbar: battery notify: %s\n", e.what()); }
+}
+
+void bat_suspend_now() {  // nidle locks the screen before the sleep goes through
+    try {
+        auto mgr = sdbus::createProxy(*ybus, sdbus::ServiceName{"org.freedesktop.login1"}, sdbus::ObjectPath{"/org/freedesktop/login1"});
+        mgr->callMethod("Suspend").onInterface("org.freedesktop.login1.Manager").withArguments(false);
+    } catch (const sdbus::Error& e) { fprintf(stderr, "nbar: battery suspend: %s\n", e.what()); }
 }
 
 void dbus_init() {
@@ -2152,7 +2210,7 @@ const zwlr_layer_surface_v1_listener olsurf_lis = {
 };
 
 void show_osd(Osd kind) {
-    if (!lsh || (kind == OSD_VOL ? vol : bri) < 0) return;
+    if (!lsh || (kind == OSD_VOL ? vol : kind == OSD_BRI ? bri : bat) < 0) return;
     osd_kind = kind;
     odirty = true;
     if (!osurf) {  // overlay layer: visible over fullscreen apps too
@@ -2168,13 +2226,17 @@ void show_osd(Osd kind) {
         wl_region_destroy(r);
         wl_surface_commit(osurf);
     }
+    if (kind == OSD_BAT) return;  // stays until plugged in
     timeval tv;
     gettimeofday(&tv, nullptr);
     tv.tv_sec += cfg.osd_ms / 1000;
     tv.tv_usec += (cfg.osd_ms % 1000) * 1000;
     if (tv.tv_usec >= 1000000) { tv.tv_sec++; tv.tv_usec -= 1000000; }
     if (osd_timer) api->time_restart(osd_timer, &tv);
-    else osd_timer = api->time_new(api, &tv, [](pa_mainloop_api*, pa_time_event*, const timeval*, void*) { hide_osd(); }, nullptr);
+    else osd_timer = api->time_new(api, &tv, [](pa_mainloop_api*, pa_time_event*, const timeval*, void*) {
+        if (bat_alarm) { osd_kind = OSD_BAT; odirty = true; }  // a volume change covered the battery warning: back to it
+        else hide_osd();
+    }, nullptr);
 }
 
 void draw_osd() {
@@ -2197,12 +2259,12 @@ void draw_osd() {
     cairo_set_line_width(cr, lw);
     cairo_stroke(cr);
 
-    bool is_vol = osd_kind == OSD_VOL, off = is_vol && muted;
-    int value = is_vol ? vol : bri;
+    bool is_vol = osd_kind == OSD_VOL, is_bat = osd_kind == OSD_BAT, off = is_vol && muted;
+    int value = is_vol ? vol : is_bat ? bat : bri;
     PangoLayout* L = pango_cairo_create_layout(cr);
     set_font(L, cfg.osd_icon_pt);
-    auto [iw, ih] = layout(L, is_vol ? (muted ? txt.osd_muted : txt.vol) : txt.bri);
-    show(cr, L, cfg.osd_pad, (OH - ih) / 2.0, off ? pal.muted : pal.text);
+    auto [iw, ih] = layout(L, is_vol ? (muted ? txt.osd_muted : txt.vol) : is_bat ? txt.battery[0] : txt.bri);
+    show(cr, L, cfg.osd_pad, (OH - ih) / 2.0, off ? pal.muted : is_bat ? pal.warn : pal.text);
     set_font(L, cfg.osd_text_pt);
     auto [tw, th] = layout(L, std::to_string(value) + "%");
     show(cr, L, OW - cfg.osd_pad - tw, (OH - th) / 2.0, off ? pal.muted : pal.text);
@@ -2212,7 +2274,7 @@ void draw_osd() {
     round_rect(cr, bx, by, bw, cfg.osd_bar_h, r);
     cairo_fill(cr);
     if (value > 0) {
-        rgb(cr, off ? pal.muted : pal.accent);
+        rgb(cr, off ? pal.muted : is_bat ? pal.warn : pal.accent);
         round_rect(cr, bx, by, std::max(2 * r, bw * std::min(value, 100) / 100.0), cfg.osd_bar_h, r);
         cairo_fill(cr);
     }
@@ -2284,6 +2346,7 @@ void selftest() {
     assert(fmt_bytes(1610612736) == "1.500 GB" && fmt_speed(1536) == "2 KB/s");
     assert(fmt_short(512) == "512B" && fmt_short(2048) == "2K" && fmt_short(3u << 20) == "3.0M" && fmt_short(1610612736) == "1.50G");
     assert(first_word("󰌪 saver") == "󰌪" && first_word("x") == "x");
+    assert(bat_level(80) == -1 && bat_level(20) == 0 && bat_level(11) == 0 && bat_level(10) == 1 && bat_level(5) == 2 && bat_level(1) == 2);
     assert(first_cell(2026, 11, 1) == 6 && first_cell(2026, 11, 0) == 0);  // 1 Nov 2026 is a Sunday
     assert(first_cell(2026, 12, 1) == 1 && month_days(2026, 2) == 28 && month_days(2028, 2) == 29 && month_days(2026, 12) == 31);
     assert(fmt_time(0) == "0:00" && fmt_time(83'500'000) == "1:23" && fmt_time(-5) == "0:00");

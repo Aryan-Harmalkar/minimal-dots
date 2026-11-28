@@ -158,6 +158,9 @@ Album art is cached in `~/.cache/nbar/art`. New secured networks ask for the pas
   prev/play/next; right click: next), network opens a Wi-Fi popup (on/off, tap a network to switch or connect,
   trash icon forgets a saved network, Network settings), volume mutes,
   power mode cycles. Scroll on volume or brightness: ±5%.
+- Low battery (discharging): notification at 20 %, 10 % and 5 % (from 10 % they stay until dismissed); at 5 % a red
+  warning also stays on screen until you plug in; at 3 % it suspends (locked first by nidle). `cfg.bat_warn`,
+  `cfg.bat_suspend` (0 = never).
 - Calendar: click the clock. Month grid (weeks start on `cfg.week_start`), today highlighted; ‹ › or the wheel
   change month, clicking the title jumps back to today.
 - Audio: click volume for a popup: choose output and input device, their volume sliders (drag) and mute,
