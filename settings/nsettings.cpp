@@ -11,7 +11,7 @@
 #include <xkbcommon/xkbcommon.h>
 #include "font.hpp"
 #include "image.hpp"
-#include "night.hpp"
+#include "theme.hpp"
 #define namespace namespace_  // the generated header uses a C++ keyword as a parameter name
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
 #undef namespace
@@ -82,13 +82,8 @@ struct Strings {
     std::string bar_card = "Style", bar_style = "Bar style", items_card = "Items";
     std::string styles[3] = {"Fixed", "Floating", "Minimal"};
     const char* style_keys[3] = {"fixed", "floating", "minimal"};
-    std::string night_card = "Night light", night = "Night light", night_desc = "Warmer colours in the evening";
-    std::string night_schedule = "Schedule", night_schedules[3] = {"Sunset to sunrise", "Custom", "Always"};
-    const char* night_keys[3] = {"sun", "hours", "always"};
-    std::string night_from = "From", night_to = "To", night_warmth = "Warmth", kelvin_fmt = "%d K", clock_fmt = "%H:%M";
-    std::string sun_fmt = "Sunset %s  ·  sunrise %s", no_location = "Set night.latitude / longitude in theme.conf";
     std::string modules[MODULE_COUNT] = {"Workspaces", "Music", "Clock", "Network speed", "Data usage", "Volume",
-                                         "Brightness", "Night light", "Network", "Bluetooth", "Notifications", "Power mode", "Battery"};
+                                         "Brightness", "Network", "Bluetooth", "Notifications", "Power mode", "Battery"};
     // wallpaper
     std::string wall_card = "Current wallpaper", change_wall = "Change…", no_wall = "No wallpaper set";
     // notifications
@@ -127,7 +122,6 @@ struct Config {
     std::vector<uint32_t> accents = {0x7aa2f7, 0xbb9af7, 0x7dcfff, 0x9ece6a, 0xe0af68, 0xff9e64, 0xf7768e, 0xc0caf5};
     std::vector<double> display_scales = {0.75, 1.0, 1.25, 1.5, 1.75, 2.0};
     std::vector<int> lock_minutes = {0, 1, 2, 3, 5, 10, 15, 30, 60};   // 0 = never
-    int night_step_min = 30, warm_k = 2500, cool_k = 6000, kelvin_step = 100;  // night light sliders
     std::vector<std::string> builtin_prefixes = {"eDP", "LVDS", "DSI"};
     std::string drm_sys = "/sys/class/drm";
 } cfg;
@@ -637,43 +631,6 @@ void output_card(const Output& o) {
     }
 }
 
-void card_night() {
-    double t = card(txt.night_card, 5);
-    double r = label(t, txt.night, txt.night_desc);
-    toggle(r, t, theme.night_enabled, [](bool on) { theme.night_enabled = on; commit(); });
-    double y = t + cfg.row_h;
-    int sched = 0;
-    for (int i = 0; i < 3; i++) if (theme.night_schedule == txt.night_keys[i]) sched = i;
-    std::string desc;
-    double lat, lon;
-    if (sched == 0 && !night_location(lat, lon)) desc = txt.no_location;
-    else if (sched == 0) {
-        SunTimes s = sun_times(lat, lon, local_at(time(nullptr), 0, 12 * 60));
-        auto hm = [](time_t t) { char b[16]; tm l; strftime(b, sizeof b, txt.clock_fmt.c_str(), localtime_r(&t, &l)); return std::string(b); };
-        char b[96];
-        snprintf(b, sizeof b, txt.sun_fmt.c_str(), hm(s.set).c_str(), hm(s.rise).c_str());
-        if (!s.polar) desc = b;
-    }
-    r = label(y, txt.night_schedule, desc);
-    segmented(r, y, {txt.night_schedules[0], txt.night_schedules[1], txt.night_schedules[2]}, sched,
-              [](int i) { theme.night_schedule = txt.night_keys[i]; commit(); });
-    y += cfg.row_h;
-    bool custom = sched == 1;
-    int* ends[2] = {&theme.night_from, &theme.night_to};
-    const std::string* names[2] = {&txt.night_from, &txt.night_to};
-    for (int i = 0; i < 2; i++, y += cfg.row_h) {
-        r = label(y, *names[i], "", !custom);
-        int* v = ends[i];
-        slider(r, y, *v, 0, 24 * 60 - cfg.night_step_min, cfg.night_step_min, fmt_hhmm(*v), [v](double m) { *v = int(m); dirty = true; }, !custom);
-    }
-    r = label(y, txt.night_warmth);
-    char k[16];
-    snprintf(k, sizeof k, txt.kelvin_fmt.c_str(), theme.night_temp);
-    // right = warmer = fewer kelvin
-    slider(r, y, cfg.warm_k + cfg.cool_k - theme.night_temp, cfg.warm_k, cfg.cool_k, cfg.kelvin_step, k,
-           [](double v) { theme.night_temp = int(cfg.warm_k + cfg.cool_k - v); dirty = true; });
-}
-
 void page_display() {
     const Output *in = nullptr, *ex = nullptr;
     for (auto& o : outputs) (o.builtin ? in : ex) = &o;
@@ -709,7 +666,6 @@ void page_display() {
     r = label(y, txt.position, "", !pos_ok);
     std::vector<std::string> ps(txt.positions, txt.positions + 4);
     segmented(r, y, ps, pos_ok ? external_position() : -1, [](int i) { place_external(i); apply_display(); }, std::vector<bool>(4, !pos_ok));
-    card_night();
 }
 
 void page_bar() {

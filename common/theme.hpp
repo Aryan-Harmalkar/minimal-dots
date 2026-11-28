@@ -48,19 +48,12 @@ struct Theme {
     int idle_lock_min = 5;                 // lock after this many idle minutes, 0 = never
     int idle_screen_off_min = 10;          // turn the displays off after this many idle minutes, 0 = never
     bool lock_on_sleep = true;
-    bool night_enabled = false;            // night light (nnight)
-    std::string night_schedule = "sun";    // sun (sunset to sunrise) | hours | always
-    int night_from = 20 * 60, night_to = 7 * 60;  // minutes after midnight, for "hours"
-    int night_temp = 4000;                 // kelvin at full night; 6500 = unchanged
-    double night_lat = NAN, night_lon = NAN;  // sunset location; unset = the timezone's city
     std::map<std::string, OutputPref> outputs;  // by connector name
 };
 inline Theme theme;
 
-inline const char* bar_modules[] = {"workspaces", "music", "clock", "speed", "data", "volume", "brightness", "night",
+inline const char* bar_modules[] = {"workspaces", "music", "clock", "speed", "data", "volume", "brightness",
                                     "network", "bluetooth", "notifications", "power", "battery"};
-inline std::string fmt_hhmm(int min) { char b[8]; snprintf(b, sizeof b, "%02d:%02d", min / 60 % 24, min % 60); return b; }
-
 inline bool bar_shows(const std::string& m) { auto it = theme.bar_show.find(m); return it == theme.bar_show.end() || it->second; }
 
 inline void apply_mode(const std::string& m) {  // swaps every colour except the accent
@@ -126,16 +119,6 @@ inline void load_theme() {
         else if (k == "idle.lock_minutes") theme.idle_lock_min = std::max(0, atoi(v.c_str()));
         else if (k == "idle.lock_on_sleep") theme.lock_on_sleep = yes(v);
         else if (k == "idle.screen_off_minutes") theme.idle_screen_off_min = std::max(0, atoi(v.c_str()));
-        else if (k == "night.enabled") theme.night_enabled = yes(v);
-        else if (k == "night.schedule") theme.night_schedule = v == "hours" || v == "always" ? v : "sun";
-        else if (k == "night.from" || k == "night.to") {
-            int h = 0, m = 0;
-            sscanf(v.c_str(), "%d:%d", &h, &m);
-            (k == "night.from" ? theme.night_from : theme.night_to) = std::clamp(h, 0, 23) * 60 + std::clamp(m, 0, 59);
-        }
-        else if (k == "night.temperature") theme.night_temp = std::clamp(atoi(v.c_str()), 1500, 6500);
-        else if (k == "night.latitude" && !v.empty()) theme.night_lat = std::clamp(atof(v.c_str()), -90.0, 90.0);
-        else if (k == "night.longitude" && !v.empty()) theme.night_lon = std::clamp(atof(v.c_str()), -180.0, 180.0);
         else if (k.rfind("output.", 0) == 0 && k.rfind('.') > 7) {  // output.<name>.<field>; names may contain dots
             std::string name = k.substr(7, k.rfind('.') - 7), field = k.substr(k.rfind('.') + 1);
             OutputPref& o = theme.outputs[name];
@@ -176,14 +159,7 @@ inline bool save_theme() {
     for (auto m : bar_modules) o << "bar.show." << m << " = " << (bar_shows(m) ? "true" : "false") << "\n";
     o << "\nidle.lock_minutes = " << theme.idle_lock_min << "   # 0 = never\n"
       << "idle.lock_on_sleep = " << (theme.lock_on_sleep ? "true" : "false") << "\n"
-      << "idle.screen_off_minutes = " << theme.idle_screen_off_min << "   # 0 = never\n\n"
-      << "night.enabled = " << (theme.night_enabled ? "true" : "false") << "\n"
-      << "night.schedule = " << theme.night_schedule << "   # sun (sunset to sunrise) | hours | always\n"
-      << "night.from = " << fmt_hhmm(theme.night_from) << "   # for hours\n"
-      << "night.to = " << fmt_hhmm(theme.night_to) << "\n"
-      << "night.temperature = " << theme.night_temp << "   # kelvin at night, 6500 = unchanged\n";
-    if (std::isnan(theme.night_lat) || std::isnan(theme.night_lon)) o << "# night.latitude / night.longitude: sunset location, default the timezone's city\n\n";
-    else o << "night.latitude = " << theme.night_lat << "\nnight.longitude = " << theme.night_lon << "\n\n";
+      << "idle.screen_off_minutes = " << theme.idle_screen_off_min << "   # 0 = never\n\n";
     for (auto& [name, op] : theme.outputs) {
         if (!op.mode.empty()) o << "output." << name << ".mode = " << op.mode << "\n";
         if (op.scale > 0) o << "output." << name << ".scale = " << op.scale << "\n";
