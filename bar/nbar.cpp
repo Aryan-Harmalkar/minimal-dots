@@ -81,6 +81,8 @@ struct Strings {
     std::string charging = "󰂄", plugged = "󰚥";  // plugged: on the charger but not charging (held at the limit)
     // side panel
     std::string panel_time_fmt = "%H:%M", panel_date_fmt = "%A, %d %B", panel_settings = "󰒓", panel_power = "󰐥", more = "󰅂";
+    std::string t_sound = "Sound", s_sound = "Outputs & apps", t_cal = "Calendar", cal_fmt = "%a, %d %b", t_sys = "System",
+                sys_fmt = "CPU %d%% · RAM %d%%", t_time = "Screen time", i_cal = "󰃭", p_net = "Network";
     std::string t_wifi = "Wi-Fi", t_bt = "Bluetooth", t_dnd = "Do Not Disturb", t_awake = "Stay awake", t_game = "Game mode", t_power = "Power";
     std::string s_on = "On", s_off = "Off", s_none = "Not connected", s_unavail = "Unavailable", s_awake = "Idle lock paused";
     std::string i_awake = "󰅶", i_awake_off = "󰾪", i_dnd = "󰂛", i_bell_on = "󰂚", i_power = "󰾅", i_wifi_off = "󰖪", i_music = "󰝚";
@@ -2457,7 +2459,7 @@ void open_popup(Pop kind, const Hit& h, uint32_t serial, bool from_panel = false
 
 // ── side panel ───────────────────────────────────────────────────────────────
 enum NAct { NA_WIFI, NA_WIFI_MORE, NA_BT, NA_BT_MORE, NA_DND, NA_AWAKE, NA_GAME, NA_POWER, NA_VOL, NA_BRI, NA_PREV, NA_PLAY, NA_NEXT,
-            NA_CLEAR, NA_SETTINGS, NA_POWERMENU };
+            NA_CLEAR, NA_SETTINGS, NA_POWERMENU, NA_SOUND, NA_CAL, NA_SYS, NA_TIME };
 struct NHit { double x0, y0, x1, y1; NAct act; };
 std::vector<NHit> nhits;
 struct { bool on = false, bri = false; double x0 = 0, x1 = 1; } ndrag;  // slider being dragged
@@ -2636,14 +2638,21 @@ void draw_panel() {
     std::string bt_name;
     for (auto& d : bt_devs) if (d.connected) { bt_name = d.name; break; }
     int pi = power == "power-saver" ? 0 : power == "performance" ? 2 : 1;
+    char calb[32], sysb[48];
+    strftime(calb, sizeof calb, txt.cal_fmt.c_str(), localtime(&now));
+    snprintf(sysb, sizeof sysb, txt.sys_fmt.c_str(), std::max(cpu_pct, 0), std::max(mem_pct, 0));
     struct Tile { std::string icon, title, sub; bool on; NAct act, more; bool has_more; };
-    std::vector<Tile> all = {
+    std::vector<Tile> all = {  // same order as the first PANEL_TILES of panel_items
         {wifi_on ? txt.wifi : txt.i_wifi_off, txt.t_wifi, !wifi_on ? txt.s_off : net_type == "wifi" ? net_name : txt.s_none, wifi_on, NA_WIFI, NA_WIFI_MORE, true},
         {bt_powered ? txt.bt_on : txt.bt_off, txt.t_bt, bt_adapter.empty() ? txt.s_unavail : !bt_powered ? txt.s_off : bt_name.empty() ? txt.s_on : bt_name, bt_powered, NA_BT, NA_BT_MORE, !bt_adapter.empty()},
         {dnd_on ? txt.i_dnd : txt.i_bell_on, txt.t_dnd, dnd_on ? txt.s_on : txt.s_off, dnd_on, NA_DND, NA_DND, false},
         {awake ? txt.i_awake : txt.i_awake_off, txt.t_awake, awake ? txt.s_awake : txt.s_off, awake, NA_AWAKE, NA_AWAKE, false},
         {txt.game, txt.t_game, game ? txt.s_on : txt.s_off, game, NA_GAME, NA_GAME, false},
         {txt.i_power, txt.t_power, power.empty() ? txt.s_unavail : txt.profile_names[pi], pi == 2, NA_POWER, NA_POWER, false},
+        {txt.vol, txt.t_sound, txt.s_sound, false, NA_SOUND, NA_SOUND, true},   // these open the bar's popups beside the panel
+        {txt.i_cal, txt.t_cal, calb, false, NA_CAL, NA_CAL, true},
+        {txt.cpu, txt.t_sys, sysb, false, NA_SYS, NA_SYS, true},
+        {txt.st_icon, txt.t_time, st_total_text.empty() ? "0m" : st_total_text, false, NA_TIME, NA_TIME, true},
     };
     std::vector<Tile> tiles;  // the ones switched on in Settings > Side panel
     for (size_t i = 0; i < all.size(); i++) if (panel_shows(panel_items[i])) tiles.push_back(all[i]);
@@ -2666,6 +2675,17 @@ void draw_panel() {
         }
     }
     if (!tiles.empty()) y += (tiles.size() + 1) / 2 * (th + cfg.tile_gap) + cfg.tile_gap / 2.0;
+
+    // network: speed now, data today / this month
+    if (panel_shows("network") && !speed.empty()) {
+        double nh = 2 * cfg.slider_row_h * 0.7;
+        card(p, y, w, nh, cfg.card_radius, pal.background, cfg.panel_card_alpha);
+        text("<b>" + txt.p_net + "</b>", cfg.small_pt, true, p + 16, y + nh * 0.3, pal.muted);
+        text(speed, cfg.popup_pt, false, p + w - 16, y + nh * 0.3, pal.text, 2);
+        text(col(pal.muted, txt.today) + " " + data_day + "   " + col(pal.muted, txt.month) + " " + data_month, cfg.popup_pt, false,
+             p + w - 16, y + nh * 0.72, pal.text, 2);
+        y += nh + cfg.tile_gap + 2;
+    }
 
     // sliders
     int rows = !panel_shows("sliders") ? 0 : bl_max > 0 ? 2 : 1;
@@ -2801,6 +2821,14 @@ void panel_click(double x, double y, uint32_t serial) {
         case NA_AWAKE: awake = !awake; idle_pause_sync(); dirty = true; break;
         case NA_GAME: game_toggle(); break;
         case NA_POWER: power_cycle(); break;
+        case NA_SOUND:
+        case NA_CAL:
+        case NA_SYS:
+        case NA_TIME:
+            panel_anchor_y0 = h.y0;
+            panel_anchor_y1 = h.y1;
+            open_popup(h.act == NA_SOUND ? P_AUDIO : h.act == NA_CAL ? P_CAL : h.act == NA_SYS ? P_SYS : P_TIME, anchor, serial, true);
+            break;
         case NA_VOL:
         case NA_BRI:
             ndrag = {true, h.act == NA_BRI, h.x0 + cfg.slider_knob, h.x1 - cfg.slider_knob};

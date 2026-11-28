@@ -76,7 +76,10 @@ inline bool wall_fx_on(const std::string& k) {
 
 inline const char* bar_modules[] = {"workspaces", "music", "clock", "speed", "data", "sysmon", "volume", "brightness",
                                     "network", "bluetooth", "notifications", "screentime", "game", "power", "battery"};
-inline const char* panel_items[] = {"wifi", "bluetooth", "dnd", "awake", "game", "power", "sliders", "media", "notifications", "stats"};
+// side panel: tiles first (PANEL_TILES of them), then sections
+inline const char* panel_items[] = {"wifi", "bluetooth", "dnd", "awake", "game", "power", "sound", "calendar", "system", "screentime",
+                                    "network", "sliders", "media", "notifications", "stats"};
+inline constexpr int PANEL_ITEMS = sizeof(panel_items) / sizeof(*panel_items), PANEL_TILES = 10;
 inline bool panel_shows(const std::string& m) { auto it = theme.panel_show.find(m); return it == theme.panel_show.end() || it->second; }
 
 inline bool bar_shows(const std::string& m) { auto it = theme.bar_show.find(m); return it == theme.bar_show.end() || it->second; }

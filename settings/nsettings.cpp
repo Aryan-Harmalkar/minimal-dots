@@ -62,7 +62,8 @@ struct Strings {
     std::string panel_card = "Side panel", panel_corner = "Open from the top-right corner", panel_corner_desc = "Or Mod+Shift+C";
     std::string panel_width = "Width", panel_open = "Open now", panel_show = "Show", width_fmt = "%d %%";
     std::string panel_notifs = "Notifications shown", tiles_card = "Tiles", sections_card = "Sections";
-    std::string panel_names[10] = {"Wi-Fi", "Bluetooth", "Do Not Disturb", "Stay awake", "Game mode", "Power profile",
+    std::string panel_names[PANEL_ITEMS] = {"Wi-Fi", "Bluetooth", "Do Not Disturb", "Stay awake", "Game mode", "Power profile",
+                                   "Sound", "Calendar", "System monitor", "Screen time", "Network speed & data",
                                    "Volume & brightness", "Now playing", "Notifications", "Battery, CPU, RAM, time"};
     std::string fx_card = "Transitions", fx_speed = "Length", fx_speed_desc = "Each change picks one of the switched-on ones";
     std::string fx_all = "All", fx_none = "None", fx_pick = "Use", ms_fmt = "%.1f s";
@@ -735,8 +736,8 @@ void page_panel() {
     y += cfg.row_h;
     r = label(y, txt.panel_open);
     button(r, y, txt.panel_show, [] { niri_spawn({"pkill", "--signal", "SIGRTMIN+3", "-x", "nbar"}); running = false; }, true);
-    switch_grid(card(txt.tiles_card, 3), 0, 6);
-    switch_grid(card(txt.sections_card, 2), 6, 4);
+    switch_grid(card(txt.tiles_card, (PANEL_TILES + 1) / 2), 0, PANEL_TILES);
+    switch_grid(card(txt.sections_card, (PANEL_ITEMS - PANEL_TILES + 1) / 2), PANEL_TILES, PANEL_ITEMS - PANEL_TILES);
 }
 
 void page_bar() {

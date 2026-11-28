@@ -179,8 +179,8 @@ Album art is cached in `~/.cache/nbar/art`. New secured networks ask for the pas
   from niri's events; stops after `cfg.st_idle_s` without input and never counts suspend. One small file per day in
   `$XDG_STATE_HOME/niri-dots/screentime/`.
 - Side panel: move the pointer into the top-right corner (or Mod+Shift+C). Clock, quick tiles (Wi-Fi and Bluetooth
-  with › for their lists, Do Not Disturb, Stay awake = idle inhibitor, game mode, power profile), volume and brightness
-  sliders, now playing, recent notifications, battery / CPU / RAM / screen time. Closes when the pointer leaves, on
+  with › for their lists, Do Not Disturb, Stay awake = idle inhibitor, game mode, power profile; Sound, Calendar, System,
+  Screen time open the bar's popups beside it), network speed and data, volume and brightness sliders, now playing, recent notifications, battery / CPU / RAM / screen time. Closes when the pointer leaves, on
   Esc or the key again. Settings > Side panel: hot corner, width, notifications shown,
   and a switch for every tile and section (`panel.*` in theme.conf).
 - Game mode (Mod+Shift+G or the 󰊴 item): what it does is set in Settings > Game mode (power profile, Do Not
