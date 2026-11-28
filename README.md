@@ -11,6 +11,7 @@ Minimal niri setup. Long-running programs in C++ (raw Wayland + cairo/pango).
 | wallpaper (`nwall`) | `wallpaper/` | done |
 | lock screen (`nlock`) | `lock/` | done |
 | idle / sleep lock (`nidle`) | `idle/` | done |
+| keyboard shortcuts (`nkeys`) | `keys/` | done |
 | clipboard history (`nclip`) | `clipboard/` | done |
 | screenshots / OCR / recording (`nshot`) | `screenshot/` | done |
 | power menu (`npower`) | `power/` | done |
@@ -60,6 +61,14 @@ Build: `cd settings && make && make test && make install`. Needs gio, sdbus-c++,
 - nbar, nnotify and nidle reload the file live; the other programs read it when they open. nbar writes niri's
   colours and displays to `~/.config/niri/niri-dots-theme.kdl` (included by `config.kdl`) and reloads niri;
   `nsettings apply` does the same by hand.
+
+## nkeys
+
+- Mod+Slash: every shortcut from the `binds` block of niri's config.kdl, read each time it opens. Sections come from
+  the `// comment` above a group of binds (runs of one-bind sections are shown together as Tools); names from
+  `hotkey-overlay-title` (null hides a bind), else from the action. Same action on several keys shows once
+  (`Super ← / H`), numbered binds as a range (`1–9`). Type to filter, wheel / arrows scroll, Esc / click outside /
+  Mod+Slash closes. Runs only while open.
 
 ## nlaunch
 

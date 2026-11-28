@@ -95,7 +95,7 @@ binds {
     Mod+Shift+E { quit; }
     Mod+Escape allow-inhibiting=false { toggle-keyboard-shortcuts-inhibit; }
     Mod+Shift+O { power-off-monitors; }
-    Mod+Slash { show-hotkey-overlay; }
+    Mod+Slash repeat=false hotkey-overlay-title="Keyboard shortcuts" { spawn "nkeys"; }  // again closes it
 
     // Clipboard history
     Mod+V repeat=false hotkey-overlay-title="Clipboard history" { spawn "nclip" "pick"; }  // again closes it
