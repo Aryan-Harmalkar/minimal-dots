@@ -130,6 +130,9 @@ Build: `cd idle && make && make install`. Started by niri.
 
 Build: `cd wallpaper && make && make test && make install`.
 
+- Every wallpaper change animates (`cfg.anim_ms`, 0.7 s) with a different transition than the last: fade, slide
+  left / right / up / down, circle reveal, zoom-in fade or blinds. Frames are timer-paced at ~60 fps; the extra buffers
+  exist only during the transition.
 - `nwall` (started by niri) draws `~/.local/state/nwall/current` on the background layer, then idles; also shown
   behind the overview. First run picks a random image.
 - `Mod+T` opens the picker (thumbnail grid of `cfg.dirs`: ~/Pictures/Wallpapers, ~/Wallpapers). Arrows/hjkl,

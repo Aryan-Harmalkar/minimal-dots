@@ -59,6 +59,11 @@ struct Config {
     double min_sat = 0.3, min_val = 0.3;      // greys and near-blacks don't vote
     double sat_lo = 0.45, sat_hi = 0.75;      // the accent's saturation is kept in this range
     double val_dark = 0.95, val_light = 0.62; // its brightness, so it reads on dark / light surfaces
+    // wallpaper change transitions: a different one each time
+    int anim_ms = 700;
+    int anim_frame_ms = 16;  // ~60 fps, by timer: a covered wallpaper gets no frame callbacks, it still has to finish
+    double zoom_from = 0.08;  // zoom transition: the new picture starts this much bigger
+    int blinds = 12;          // blinds transition: strip count
     int sel_w = 2, line_w = 1, mark = 8;  // selection border, panel border, current-wallpaper dot
 } cfg;
 
@@ -158,6 +163,7 @@ bool configured, dirty, running = true;
 double S = 1;    // ui scale from the theme; W/H are logical, BW/BH the buffer in pixels
 int BW, BH;
 
+bool anim_waiting;  // a transition frame waits for a free buffer
 struct Buf { wl_buffer* b = nullptr; void* data = nullptr; size_t size = 0; int w = 0, h = 0; bool busy = false; };
 
 void buf_free(Buf& b) {
@@ -168,7 +174,7 @@ void buf_free(Buf& b) {
 }
 
 const wl_buffer_listener buf_lis = {
-    .release = [](void* d, wl_buffer*) { static_cast<Buf*>(d)->busy = false; },
+    .release = [](void* d, wl_buffer*) { static_cast<Buf*>(d)->busy = false; dirty = dirty || anim_waiting; },
 };
 
 bool buf_alloc(Buf& b, int w, int h) {
@@ -224,6 +230,7 @@ bool connect_wayland() {
     return true;
 }
 
+bool animating();
 // Runs the wayland loop plus one extra fd; on_extra is called when it is readable.
 template <class Draw, class Extra> void run_loop(int extra_fd, Draw draw, Extra on_extra) {
     while (running) {
@@ -232,7 +239,9 @@ template <class Draw, class Extra> void run_loop(int extra_fd, Draw draw, Extra 
         while (wl_display_prepare_read(dpy) != 0) wl_display_dispatch_pending(dpy);
         wl_display_flush(dpy);
         pollfd fds[2] = {{wl_display_get_fd(dpy), POLLIN, 0}, {extra_fd, POLLIN, 0}};
-        if (poll(fds, extra_fd >= 0 ? 2 : 1, -1) < 0) {
+        int r = poll(fds, extra_fd >= 0 ? 2 : 1, animating() ? cfg.anim_frame_ms : -1);
+        if (r == 0) { wl_display_cancel_read(dpy); dirty = true; continue; }  // next transition frame
+        if (r < 0) {
             wl_display_cancel_read(dpy);
             if (errno == EINTR) continue;
             break;
@@ -290,19 +299,135 @@ uint32_t vivid_accent(cairo_surface_t* img, bool light) {
     return hsv_rgb(hu, std::clamp(s, cfg.sat_lo, cfg.sat_hi), light ? cfg.val_light : cfg.val_dark);
 }
 
+enum Fx { FX_FADE, FX_SLIDE_L, FX_SLIDE_R, FX_SLIDE_U, FX_SLIDE_D, FX_CIRCLE, FX_ZOOM, FX_BLINDS, FX_COUNT };
+cairo_surface_t *anim_from, *anim_to;  // old and new picture at screen size, only while a transition runs
+Buf anim_buf[2];
+int anim_fx = -1;
+int64_t anim_t0;
+std::mt19937 anim_rng(std::random_device{}());
+
+bool animating() { return anim_to != nullptr; }
+
+int64_t now_ms() {
+    timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+double ease(double t) { return t < 0.5 ? 4 * t * t * t : 1 - std::pow(-2 * t + 2, 3) / 2; }  // in-out cubic
+
+int next_fx(int last) { return last < 0 ? int(anim_rng() % FX_COUNT) : int((last + 1 + anim_rng() % (FX_COUNT - 1)) % FX_COUNT); }
+
+// The transition at progress e (0 = old picture, 1 = new one).
+void compose(cairo_t* cr, int fx, double e) {
+    auto paint = [cr](cairo_surface_t* img, double x, double y, double alpha) {
+        cairo_set_source_surface(cr, img, x, y);
+        if (alpha >= 1) cairo_paint(cr);
+        else cairo_paint_with_alpha(cr, alpha);
+    };
+    switch (fx) {
+    case FX_SLIDE_L: paint(anim_from, -e * W, 0, 1); paint(anim_to, (1 - e) * W, 0, 1); break;  // new one enters from the right
+    case FX_SLIDE_R: paint(anim_from, e * W, 0, 1); paint(anim_to, -(1 - e) * W, 0, 1); break;
+    case FX_SLIDE_U: paint(anim_from, 0, -e * H, 1); paint(anim_to, 0, (1 - e) * H, 1); break;
+    case FX_SLIDE_D: paint(anim_from, 0, e * H, 1); paint(anim_to, 0, -(1 - e) * H, 1); break;
+    case FX_CIRCLE:
+        paint(anim_from, 0, 0, 1);
+        cairo_arc(cr, W / 2.0, H / 2.0, e * std::hypot(W, H) / 2, 0, 2 * M_PI);
+        cairo_clip(cr);
+        paint(anim_to, 0, 0, 1);
+        cairo_reset_clip(cr);
+        break;
+    case FX_ZOOM: {
+        paint(anim_from, 0, 0, 1);
+        double z = 1 + cfg.zoom_from * (1 - e);
+        cairo_save(cr);
+        cairo_translate(cr, W / 2.0, H / 2.0);
+        cairo_scale(cr, z, z);
+        cairo_translate(cr, -W / 2.0, -H / 2.0);
+        paint(anim_to, 0, 0, e);
+        cairo_restore(cr);
+        break;
+    }
+    case FX_BLINDS: {
+        paint(anim_from, 0, 0, 1);
+        double sw = double(W) / cfg.blinds;
+        for (int i = 0; i < cfg.blinds; i++) cairo_rectangle(cr, i * sw, 0, sw * e, H);
+        cairo_clip(cr);
+        paint(anim_to, 0, 0, 1);
+        cairo_reset_clip(cr);
+        break;
+    }
+    default: paint(anim_from, 0, 0, 1); paint(anim_to, 0, 0, e);  // fade
+    }
+}
+
+void commit_buf(Buf& b) {
+    wl_region* r = wl_compositor_create_region(comp);
+    wl_region_add(r, 0, 0, W, H);
+    wl_surface_set_opaque_region(surf, r);
+    wl_region_destroy(r);
+    wl_surface_attach(surf, b.b, 0, 0);
+    wl_surface_damage_buffer(surf, 0, 0, W, H);
+    wl_surface_commit(surf);
+    b.busy = true;
+}
+
+void keep_as_wall(Buf& b) {  // b becomes the shown wallpaper buffer
+    buf_free(wall);
+    wall = b;
+    b = Buf{};
+    wl_buffer_set_user_data(wall.b, &wall);  // keep the release listener pointing at the live Buf
+}
+
+void anim_step() {
+    double t = std::clamp((now_ms() - anim_t0) / double(cfg.anim_ms), 0.0, 1.0);
+    Buf* b = nullptr;
+    for (auto& ab : anim_buf) {
+        if (!ab.b && !buf_alloc(ab, W, H)) continue;
+        if (!ab.busy) { b = &ab; break; }
+    }
+    anim_waiting = !b;
+    if (!b) return;  // both on screen: the release brings us back
+    cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, W, H, W * 4);
+    cairo_t* cr = cairo_create(cs);
+    compose(cr, anim_fx, ease(t));
+    cairo_destroy(cr);
+    cairo_surface_destroy(cs);
+    commit_buf(*b);
+    if (t < 1) return;
+    keep_as_wall(*b);  // done: one buffer stays, the rest goes
+    for (auto& ab : anim_buf) buf_free(ab);
+    cairo_surface_destroy(anim_from);
+    cairo_surface_destroy(anim_to);
+    anim_from = anim_to = nullptr;
+    malloc_trim(0);
+}
+
 void draw_wallpaper() {
     dirty = false;
-    // decode only as big as the screen needs, then drop the decoded image right away
+    if (anim_to) { anim_step(); return; }
+    // decode only as big as the screen needs
     cairo_surface_t* img = load_image(wall_path, W);
-    Buf next;
-    if (!buf_alloc(next, W, H)) { if (img) cairo_surface_destroy(img); return; }
-    cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)next.data, CAIRO_FORMAT_ARGB32, W, H, W * 4);
     if (img) img = to_cover(img, W, H);
     load_theme();  // the switch may have changed since we started
     if (img && theme.accent_auto) {
         uint32_t a = vivid_accent(img, theme.mode == "light");
         if (a && a != pal.accent) { pal.accent = a; save_theme(); }  // every program follows theme.conf live
     }
+    if (img && wall.b && wall.w == W && wall.h == H) {  // a picture is showing: animate to the new one
+        anim_from = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, W, H);
+        cairo_surface_flush(anim_from);
+        memcpy(cairo_image_surface_get_data(anim_from), wall.data, wall.size);
+        cairo_surface_mark_dirty(anim_from);
+        anim_to = img;
+        anim_fx = next_fx(anim_fx);
+        anim_t0 = now_ms();
+        anim_step();
+        return;
+    }
+    Buf next;  // first picture (or new screen size): no transition
+    if (!buf_alloc(next, W, H)) { if (img) cairo_surface_destroy(img); return; }
+    cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)next.data, CAIRO_FORMAT_ARGB32, W, H, W * 4);
     cairo_t* cr = cairo_create(cs);
     if (img) cairo_set_source_surface(cr, img, 0, 0);
     else rgb(cr, pal.surface);  // unreadable file: plain background
@@ -311,18 +436,8 @@ void draw_wallpaper() {
     cairo_surface_destroy(cs);
     if (img) cairo_surface_destroy(img);
     malloc_trim(0);  // give the decode buffers back to the system
-
-    wl_region* r = wl_compositor_create_region(comp);
-    wl_region_add(r, 0, 0, W, H);
-    wl_surface_set_opaque_region(surf, r);
-    wl_region_destroy(r);
-    wl_surface_attach(surf, next.b, 0, 0);
-    wl_surface_damage_buffer(surf, 0, 0, W, H);
-    wl_surface_commit(surf);
-    buf_free(wall);  // the new commit replaced it
-    wall = next;
-    wall.busy = true;
-    wl_buffer_set_user_data(wall.b, &wall);  // keep the release listener pointing at the live Buf
+    commit_buf(next);
+    keep_as_wall(next);
 }
 
 void load_choice() {
@@ -653,6 +768,12 @@ void selftest() {
     assert(vivid_accent(t, false) == 0);  // all grey: keep the accent
     cairo_surface_destroy(t);
     assert(hsv_rgb(0, 1, 1) == 0xff0000 && hsv_rgb(240, 1, 1) == 0x0000ff);
+    assert(ease(0) == 0 && ease(1) == 1 && std::abs(ease(0.5) - 0.5) < 1e-9 && ease(0.25) < 0.25);
+    for (int i = 0, last = -1; i < 200; i++) {  // a different transition every time, all of them in use
+        int fx = next_fx(last);
+        assert(fx >= 0 && fx < FX_COUNT && fx != last);
+        last = fx;
+    }
     puts("selftest ok");
 }
 
