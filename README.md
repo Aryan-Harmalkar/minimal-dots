@@ -179,6 +179,10 @@ Album art is cached in `~/.cache/nbar/art`. New secured networks ask for the pas
 - System monitor: CPU % and RAM % (warn colour from 85 %); click for CPU / RAM meters, CPU and GPU temperature
   (hwmon chips in `cfg.temp_sensors`; the NVIDIA GPU is never read, that would wake it) and the top 5 processes.
   Processes and temperatures are read only while the popup is open.
+- Battery item: 󰂄 charging, 󰚥 on the charger but not charging (held at the charge limit), else the level icon.
+  Settings > Game & battery > Battery health: status, health (full / design capacity), cycles, model, charge limit
+  (asusd over D-Bus when it runs, else the kernel's charge_control_end_threshold if writable), one full charge, and a
+  health history chart from `$XDG_STATE_HOME/niri-dots/battery-health` (nbar adds a line a day).
 - Low battery (discharging): notification at 20 %, 10 % and 5 % (from 10 % they stay until dismissed); at 5 % a red
   warning also stays on screen until you plug in; suspend level and warnings in Settings > Game & battery.
 - Calendar: click the clock. Month grid (weeks start on `cfg.week_start`), today highlighted; ‹ › or the wheel

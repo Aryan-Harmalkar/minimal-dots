@@ -15,6 +15,7 @@
 #include "xdg.hpp"
 #include "font.hpp"
 #include "theme.hpp"
+#include "battery.hpp"
 #include "xdg-shell-client-protocol.h"
 #define namespace namespace_  // the generated header uses a C++ keyword as a parameter name
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
@@ -77,7 +78,7 @@ struct Strings {
         {"input-mouse", "󰍽"}, {"input-keyboard", "󰌌"}, {"input-gaming", "󰊴"}, {"phone", "󰏲"}, {"computer", "󰌢"}};
     std::string bell = "󰂚", bell_dnd = "󰂛", notif_title = "Notifications", dnd_label = "Do not disturb";
     std::string no_notifs = "No notifications", clear_all = "󰎟  Clear all", now = "now", minutes = "m", hours = "h", days = "d";
-    std::string charging = "󰂄";
+    std::string charging = "󰂄", plugged = "󰚥";  // plugged: on the charger but not charging (held at the limit)
     // side panel
     std::string panel_time_fmt = "%H:%M", panel_date_fmt = "%A, %d %B", panel_settings = "󰒓", panel_power = "󰐥", more = "󰅂";
     std::string t_wifi = "Wi-Fi", t_bt = "Bluetooth", t_dnd = "Do Not Disturb", t_awake = "Stay awake", t_game = "Game mode", t_power = "Power";
@@ -207,7 +208,7 @@ int notif_count = 0;
 bool dnd_on = false;
 std::string power, net_type, net_name, speed, data_day, data_month, clock_text;
 int vol = -1, bat = -1, bri = -1;
-bool muted = false, charging = false, wifi_on = false;
+bool muted = false, charging = false, wifi_on = false, ac = false;
 bool game = false;  // game mode (Mod+Shift+G)
 void game_toggle();
 bool dirty = true;
@@ -792,7 +793,12 @@ void tick_misc() {
         std::string c = read_line(bat_dir + "/capacity");
         set(bat, c.empty() ? -1 : atoi(c.c_str()));
         set(charging, read_line(bat_dir + "/status") == "Charging");
+        set(ac, ac_online());
         check_battery();
+        static std::string logged;  // battery health history: one line a day (Settings draws it)
+        char d[16];
+        strftime(d, sizeof d, "%F", localtime(&t));
+        if (logged != d) { logged = d; log_health_today(read_battery()); }
     }
     if (bl_max > 0) set(bri, int(atoi(read_line(bl_dir + "/brightness").c_str()) * 100.0 / bl_max + 0.5));
     std::istringstream rec(read_line(runtime_dir() + "/" + cfg.rec_file));
@@ -1714,8 +1720,9 @@ void build(std::vector<Group>& left, std::vector<Group>& center, std::vector<Gro
     }
     if (bat >= 0 && bar_shows("battery")) {
         int n = txt.battery.size();
-        std::string t = (charging ? txt.charging : txt.battery[std::clamp(bat * n / 100, 0, n - 1)]) + " " + std::to_string(bat) + "%";
-        sys.push_back({.text = charging ? col(pal.accent, t) : bat <= cfg.bat_low ? col(pal.warn, t) : t});
+        std::string icon = charging ? txt.charging : ac ? txt.plugged : txt.battery[std::clamp(bat * n / 100, 0, n - 1)];
+        std::string t = icon + " " + std::to_string(bat) + "%";
+        sys.push_back({.text = charging || ac ? col(pal.accent, t) : bat <= cfg.bat_low ? col(pal.warn, t) : t});
     }
     if (!sys.empty()) right.push_back(sys);
 }

@@ -1,5 +1,6 @@
 // Tests for theme.hpp: make -C common test
 #include "theme.hpp"
+#include "battery.hpp"
 #include <cassert>
 int main() {
     std::string d = runtime_dir() + "/themetest";
@@ -50,6 +51,16 @@ int main() {
     assert(write_niri_theme());
     std::ifstream n(niri_theme_path()); std::string all((std::istreambuf_iterator<char>(n)), {});
     assert(all.find(hex_colour(pal.background)) != std::string::npos && all.find("output \"HDMI-A-1\"") != std::string::npos && all.find("position x=1920 y=0") != std::string::npos);
+    setenv("XDG_STATE_HOME", d.c_str(), 1);  // battery health history: one line a day
+    BatteryInfo b;
+    b.health = 968;
+    b.cycles = 3;
+    assert(log_health_today(b) && !log_health_today(b));
+    auto hl = read_health_log();
+    assert(hl.size() == 1 && hl[0].health == 968 && hl[0].cycles == 3 && hl[0].day.size() == 10);
+    b.health = -1;
+    std::filesystem::remove_all(d);
+    assert(!log_health_today(b));  // unknown health: nothing written
     std::filesystem::remove_all(d);
     puts("theme selftest ok");
 }

@@ -12,6 +12,7 @@
 #include "font.hpp"
 #include "image.hpp"
 #include "theme.hpp"
+#include "battery.hpp"
 #define namespace namespace_  // the generated header uses a C++ keyword as a parameter name
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
 #undef namespace
@@ -74,6 +75,13 @@ struct Strings {
     std::string profiles[3] = {"Saver", "Balanced", "Turbo"};
     const char* profile_keys[3] = {"power-saver", "balanced", "performance"};
     std::string bat_card = "Battery", bat_warn = "Low-battery warnings", bat_warn_desc = "At 20 %, 10 % and 5 % while unplugged";
+    std::string bat_info = "Battery health", bat_status = "Status", bat_health = "Health", bat_health_fmt = "%d %%",
+                bat_cap_fmt = "%.2f of %.2f Ah when new", bat_cycles = "Charge cycles", bat_model = "Model";
+    std::string st_charging = "Charging", st_full = "Full", st_held = "Plugged in, held at %d %%", st_plugged = "Plugged in",
+                st_discharging = "On battery";
+    std::string bat_limit = "Charge limit", bat_limit_desc = "80 % is gentler on the battery";
+    std::string bat_once = "Charge to 100 % once", bat_once_desc = "For a trip; the limit comes back after", bat_once_btn = "Charge";
+    std::string bat_history = "Health history", bat_history_empty = "One point a day from today on", bat_unknown = "–";
     std::string bat_suspend = "Suspend at", bat_suspend_desc = "Locks first, then sleeps", pct_fmt = "%d %%";
     std::string accent_auto = "Accent from wallpaper", accent_auto_desc = "Picks it from every new wallpaper";
     std::string size_card = "Size", everything = "Interface size", everything_desc = "Scales every niri-dots program";
@@ -143,6 +151,8 @@ struct Config {
     int panel_w_min = 20, panel_w_max = 35;  // side panel width slider, % of the screen
     int panel_notifs_max = 6;
     int fx_ms_min = 300, fx_ms_max = 1500, fx_ms_step = 100;            // transition length slider
+    int limit_min = 50, limit_max = 100, limit_step = 5;  // charge limit slider
+    int chart_h = 90, chart_pad = 12, chart_dot = 3;       // health history
     int suspend_max = 10;                                               // battery suspend slider: 0 (never) .. this %
     std::vector<std::string> builtin_prefixes = {"eDP", "LVDS", "DSI"};
     std::string drm_sys = "/sys/class/drm";
@@ -795,6 +805,97 @@ void page_wallpaper() {
     }
 }
 
+// Charge limit: asusd when it runs (no root), else the kernel file if writable.
+std::unique_ptr<sdbus::IConnection> ybus_settings;
+std::unique_ptr<sdbus::IProxy> asusd;
+bool asusd_ready() {
+    if (asusd) return true;
+    try {
+        if (!ybus_settings) ybus_settings = sdbus::createSystemBusConnection();
+        asusd = sdbus::createProxy(*ybus_settings, sdbus::ServiceName{"xyz.ljones.Asusd"}, sdbus::ObjectPath{"/xyz/ljones"});
+        asusd->getProperty("ChargeControlEndThreshold").onInterface("xyz.ljones.Platform");
+        return true;
+    } catch (const sdbus::Error&) { asusd.reset(); return false; }
+}
+
+void set_charge_limit(int pct) {
+    if (asusd_ready()) {
+        try { asusd->setProperty("ChargeControlEndThreshold").onInterface("xyz.ljones.Platform").toValue(uint8_t(pct)); return; }
+        catch (const sdbus::Error& e) { fprintf(stderr, "nsettings: charge limit: %s\n", e.what()); }
+    }
+    std::ofstream f(find_battery() + "/charge_control_end_threshold");
+    f << pct;
+    if (!f) fprintf(stderr, "nsettings: charge limit: no asusd and the kernel file needs root\n");
+}
+
+void card_battery() {
+    BatteryInfo b = read_battery();
+    if (!b.present) return;
+    bool can_once = asusd_ready();
+    int rows = 4 + (b.limit >= 0 ? 1 : 0) + (can_once ? 1 : 0);
+    double t = card(txt.bat_info, rows, cfg.chart_h + 2 * cfg.chart_pad);
+    char s[96];
+    if (b.status == "Charging") snprintf(s, sizeof s, "%s", txt.st_charging.c_str());
+    else if (b.status == "Full") snprintf(s, sizeof s, "%s", txt.st_full.c_str());
+    else if (b.ac && b.limit > 0) snprintf(s, sizeof s, txt.st_held.c_str(), b.limit);
+    else snprintf(s, sizeof s, "%s", (b.ac ? txt.st_plugged : txt.st_discharging).c_str());
+    double r = label(t, txt.bat_status, s);
+    set_font(L, cfg.value_pt, true);
+    text(r, t, cfg.row_h, std::to_string(b.percent) + "%", pal.text, 2);
+    double y = t + cfg.row_h;
+    char cap[64] = "";
+    if (b.health >= 0) snprintf(cap, sizeof cap, txt.bat_cap_fmt.c_str(), b.full_ah, b.design_ah);
+    r = label(y, txt.bat_health, cap);
+    char h[16];
+    snprintf(h, sizeof h, txt.bat_health_fmt.c_str(), (b.health + 5) / 10);
+    set_font(L, cfg.value_pt, true);
+    text(r, y, cfg.row_h, b.health >= 0 ? h : txt.bat_unknown, b.health >= 800 ? pal.accent : pal.warn, 2);
+    y += cfg.row_h;
+    r = label(y, txt.bat_cycles);
+    set_font(L, cfg.value_pt);
+    text(r, y, cfg.row_h, b.cycles >= 0 ? std::to_string(b.cycles) : txt.bat_unknown, pal.text, 2);
+    y += cfg.row_h;
+    r = label(y, txt.bat_model);
+    text(r, y, cfg.row_h, b.model.empty() ? txt.bat_unknown : b.model, pal.text, 2);
+    y += cfg.row_h;
+    if (b.limit >= 0) {
+        r = label(y, txt.bat_limit, txt.bat_limit_desc);
+        char l[16];
+        snprintf(l, sizeof l, txt.pct_fmt.c_str(), b.limit);
+        slider(r, y, b.limit, cfg.limit_min, cfg.limit_max, cfg.limit_step, l, [](double v) { set_charge_limit(int(v)); dirty = true; });
+        y += cfg.row_h;
+    }
+    if (can_once) {
+        r = label(y, txt.bat_once, txt.bat_once_desc);
+        button(r, y, txt.bat_once_btn, [] {
+            try { asusd->callMethod("OneShotFullCharge").onInterface("xyz.ljones.Platform"); dirty = true; }
+            catch (const sdbus::Error& e) { fprintf(stderr, "nsettings: full charge: %s\n", e.what()); }
+        });
+        y += cfg.row_h;
+    }
+    // health history chart
+    double x0 = cx0 + cfg.row_pad, x1 = cx1 - cfg.row_pad, y0 = y + 2 * cfg.chart_pad, y1 = y + cfg.chart_h;  // title above, dates below
+    set_font(L, cfg.desc_pt);
+    text(x0, y, cfg.chart_pad * 2, txt.bat_history, pal.muted);
+    auto pts = read_health_log();
+    if (pts.size() < 2) { text(x0, y0, y1 - y0, txt.bat_history_empty, pal.muted); return; }
+    int lo = 1000;
+    for (auto& p : pts) lo = std::min(lo, p.health);
+    lo = std::max(0, lo - 50);  // a little room under the lowest point
+    auto px = [&](size_t i) { return x0 + (x1 - x0) * double(i) / (pts.size() - 1); };
+    auto py = [&](int hh) { return y1 - (y1 - y0 - cfg.chart_pad) * double(std::min(hh, 1000) - lo) / (1000 - lo); };
+    cairo_new_path(cr);
+    for (size_t i = 0; i < pts.size(); i++) cairo_line_to(cr, px(i), py(pts[i].health));
+    rgb(cr, pal.accent);
+    cairo_set_line_width(cr, cfg.line_w * 2);
+    cairo_stroke(cr);
+    cairo_arc(cr, px(pts.size() - 1), py(pts.back().health), cfg.chart_dot, 0, 2 * M_PI);
+    fill(pal.accent);
+    set_font(L, cfg.desc_pt);
+    text(x0, y1, cfg.chart_pad * 2, pts.front().day, pal.muted);
+    text(x1, y1, cfg.chart_pad * 2, pts.back().day, pal.muted, 2);
+}
+
 void page_game() {
     double t = card(txt.game_card, 5);
     double r = label(t, txt.game_toggle, txt.game_toggle_desc);
@@ -822,6 +923,7 @@ void page_game() {
     char b[16];
     snprintf(b, sizeof b, txt.pct_fmt.c_str(), theme.bat_suspend);
     slider(r, y, theme.bat_suspend, 0, cfg.suspend_max, 1, theme.bat_suspend ? b : txt.never, [](double v) { theme.bat_suspend = int(v); dirty = true; });
+    card_battery();
 }
 
 void page_notifications() {
