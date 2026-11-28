@@ -17,6 +17,7 @@
 #include "xdg-shell-client-protocol.h"
 #define namespace namespace_  // the generated header uses a C++ keyword as a parameter name
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
+#include "ext-idle-notify-v1-client-protocol.h"
 #undef namespace
 
 #include <algorithm>
@@ -76,6 +77,8 @@ struct Strings {
     std::string bell = "󰂚", bell_dnd = "󰂛", notif_title = "Notifications", dnd_label = "Do not disturb";
     std::string no_notifs = "No notifications", clear_all = "󰎟  Clear all", now = "now", minutes = "m", hours = "h", days = "d";
     std::string charging = "󰂄";
+    std::string st_icon = "󱎫", st_title = "Screen time", st_empty = "Nothing yet today", st_unknown = "Other";
+    std::string dur_hm = "%dh %02dm", dur_m = "%dm";
     std::string game = "󰊴", game_on = "Game mode on", game_off = "Game mode off";
     std::string cpu = "󰻠", mem = "󰍛", temp = "󰔏", sys_title = "System", procs_title = "Processes";
     std::string mem_fmt = "%.1f / %.1f GB", temp_fmt = "%s %d°C", temp_sep = "  ·  ", proc_cpu_fmt = "%.1f%%";
@@ -118,6 +121,10 @@ struct Config {
     int notif_w = 340, notif_rows = 5, notif_row_h = 46;
     int bt_w = 320, bt_rows = 6;
     int sys_w = 320, sys_procs = 5, sys_label_w = 28;
+    int st_w = 320, st_rows = 6, st_name_w = 110, st_dur_w = 84, st_chart_h = 64;  // screen time popup
+    double st_col_fill = 0.5;  // week chart: bar width as a share of its column
+    int st_idle_s = 120;       // no input this long: stop counting (and drop these seconds)
+    int st_save_s = 60;
     std::string mem_col_sample = "1000.0M";  // widest memory text, sizes that column
     double sys_hot = 0.85;  // meters above this fraction turn warn colour
     // hwmon chips read for the popup, by name (not the NVIDIA GPU: reading it would wake it up)
@@ -207,7 +214,7 @@ double S = 1;  // ui scale from the theme (bar, popups, OSD)
 bool configured, hidden, pending_draw;
 Style style = FIXED;
 
-enum Pop { P_NONE, P_MUSIC, P_WIFI, P_NOTIF, P_BT, P_AUDIO, P_CAL, P_SYS };
+enum Pop { P_NONE, P_MUSIC, P_WIFI, P_NOTIF, P_BT, P_AUDIO, P_CAL, P_SYS, P_TIME };
 wl_surface* psurf;
 xdg_surface* pxs;
 xdg_popup* ppop;
@@ -535,6 +542,125 @@ void check_battery() {
     if (cfg.bat_suspend > 0 && bat <= cfg.bat_suspend && !bat_slept) { bat_slept = true; bat_suspend_now(); }
 }
 
+// ── screen time: the focused app per day, from niri's window events ─────────
+std::map<uint64_t, std::string> win_app;  // window id -> app id
+std::string st_app, st_day, st_total_text;  // app being counted (empty: none), date of st_today, bar text
+int64_t st_since;                           // monotonic ms the current stretch began: suspend never counts
+bool st_idle, st_changed;
+std::map<std::string, int64_t> st_today;    // app -> ms today
+std::vector<std::pair<std::string, int64_t>> st_top;  // popup: today's top apps
+int64_t st_week[7];                         // popup: ms per day, oldest first, today last
+int st_ticks;
+
+int64_t st_now() {
+    timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+std::string st_dir() { return state_home() + "/niri-dots/screentime"; }
+tm st_tm(int days_ago) {  // local noon `days_ago` days back (mktime handles month ends and DST)
+    time_t t = time(nullptr);
+    tm l;
+    localtime_r(&t, &l);
+    l.tm_mday -= days_ago;
+    l.tm_hour = 12;
+    l.tm_isdst = -1;
+    mktime(&l);
+    return l;
+}
+std::string st_date(int days_ago) {
+    tm l = st_tm(days_ago);
+    char b[16];
+    strftime(b, sizeof b, "%F", &l);
+    return b;
+}
+
+std::string fmt_dur(int64_t ms) {
+    int m = int(ms / 60000);
+    char b[32];
+    if (m >= 60) snprintf(b, sizeof b, txt.dur_hm.c_str(), m / 60, m % 60);
+    else snprintf(b, sizeof b, txt.dur_m.c_str(), m);
+    return b;
+}
+
+std::string app_label(const std::string& id) {  // com.mojang.minecraft -> Minecraft
+    size_t dot = id.rfind('.');
+    std::string n = dot == std::string::npos || dot + 1 == id.size() ? id : id.substr(dot + 1);
+    if (n.empty()) return txt.st_unknown;
+    n[0] = char(toupper(n[0]));
+    return n;
+}
+
+std::map<std::string, int64_t> st_load(const std::string& day) {  // lines: "<ms> <app>"
+    std::map<std::string, int64_t> m;
+    std::ifstream f(st_dir() + "/" + day);
+    int64_t ms;
+    std::string app;
+    while (f >> ms && std::getline(f >> std::ws, app)) m[app] += ms;
+    return m;
+}
+
+void st_save() {
+    if (!st_changed || st_day.empty()) return;
+    std::error_code ec;
+    std::filesystem::create_directories(st_dir(), ec);
+    std::string p = st_dir() + "/" + st_day, tmp = p + ".tmp";
+    {
+        std::ofstream o(tmp);
+        for (auto& [a, ms] : st_today) o << ms << " " << a << "\n";
+    }
+    std::filesystem::rename(tmp, p, ec);
+    st_changed = false;
+}
+
+void st_flush(int64_t until) {  // book the running stretch up to `until`
+    if (!st_app.empty() && !st_idle && until > st_since) {
+        st_today[st_app] += until - st_since;
+        st_changed = true;
+    }
+    st_since = std::max(st_since, until);
+}
+
+void st_focus(const std::string& app_id, bool any) {  // any = false: nothing focused
+    st_flush(st_now());
+    st_app = any ? app_label(app_id) : "";
+}
+
+void st_popup_data() {
+    st_top.assign(st_today.begin(), st_today.end());
+    std::sort(st_top.begin(), st_top.end(), [](auto& a, auto& b) { return a.second > b.second; });
+    if (st_top.size() > size_t(cfg.st_rows)) st_top.resize(cfg.st_rows);
+    st_week[6] = 0;
+    for (auto& [a, ms] : st_today) st_week[6] += ms;
+    dirty = true;
+}
+
+void st_tick() {
+    std::string d = st_date(0);
+    st_flush(st_now());
+    if (d != st_day) {  // start, or midnight: the old day is saved, a new one begins
+        st_save();
+        st_today = st_load(d);
+        st_day = d;
+    }
+    if (++st_ticks % cfg.st_save_s == 0) st_save();
+    int64_t total = 0;
+    for (auto& [a, ms] : st_today) total += ms;
+    set(st_total_text, fmt_dur(total));
+    if (pop == P_TIME) st_popup_data();
+}
+
+const ext_idle_notification_v1_listener st_idle_lis = {
+    .idled = [](void*, ext_idle_notification_v1*) {
+        int64_t now = st_now();
+        st_flush(now - cfg.st_idle_s * 1000LL);  // those idle seconds weren't use
+        st_idle = true;
+        st_since = now;
+    },
+    .resumed = [](void*, ext_idle_notification_v1*) { st_idle = false; st_since = st_now(); },
+};
+ext_idle_notifier_v1* idle_notifier;
+
 // ── system monitor (/proc, /sys) ─────────────────────────────────────────────
 int cpu_pct = -1, mem_pct = -1;
 uint64_t mem_used_kb, mem_total_kb, cpu_prev_total, cpu_prev_idle, cpu_delta;  // cpu_delta: jiffies of all CPUs per tick
@@ -634,6 +760,7 @@ void tick_misc() {
     time_t t = time(nullptr);
     strftime(b, sizeof b, txt.clock_fmt.c_str(), localtime(&t));
     set(clock_text, std::string(b));
+    st_tick();
     if (!bat_dir.empty()) {
         std::string c = read_line(bat_dir + "/capacity");
         set(bat, c.empty() ? -1 : atoi(c.c_str()));
@@ -705,6 +832,27 @@ void niri_event(const std::string& line) {
                 if (focused) w.focused = w.id == id;
             }
             dirty = true;
+        } else if (j.contains("WindowsChanged")) {
+            win_app.clear();
+            bool any = false;
+            std::string focused;
+            for (auto& w : j["WindowsChanged"]["windows"]) {
+                std::string a = w["app_id"].is_string() ? w["app_id"].get<std::string>() : "";
+                win_app[w["id"]] = a;
+                if (w["is_focused"].get<bool>()) { any = true; focused = a; }
+            }
+            st_focus(focused, any);
+        } else if (j.contains("WindowOpenedOrChanged")) {
+            auto& w = j["WindowOpenedOrChanged"]["window"];
+            std::string a = w["app_id"].is_string() ? w["app_id"].get<std::string>() : "";
+            win_app[w["id"]] = a;
+            if (w["is_focused"].get<bool>() && app_label(a) != st_app) st_focus(a, true);
+        } else if (j.contains("WindowClosed")) {
+            win_app.erase(j["WindowClosed"]["id"].get<uint64_t>());
+        } else if (j.contains("WindowFocusChanged")) {
+            auto& id = j["WindowFocusChanged"]["id"];
+            auto it = id.is_null() ? win_app.end() : win_app.find(id.get<uint64_t>());
+            st_focus(it == win_app.end() ? "" : it->second, it != win_app.end());
         } else if (j.contains("WorkspaceActiveWindowChanged")) {
             auto& e = j["WorkspaceActiveWindowChanged"];
             uint64_t id = e["workspace_id"];
@@ -1445,7 +1593,7 @@ void dbus_init() {
 }
 
 // ── drawing ──────────────────────────────────────────────────────────────────
-enum Act { NONE, WS, MUSIC, VOL, BRI, NET, NOTIF, POWER, REC, BT, CLOCK, SYS, GAME };
+enum Act { NONE, WS, MUSIC, VOL, BRI, NET, NOTIF, POWER, REC, BT, CLOCK, SYS, GAME, TIME };
 struct Seg { std::string text; Act act = NONE; uint64_t arg = 0; bool dot = false, on = false; uint32_t c = 0; int maxw = 0, w = 0;
             int drop = 0;          // > 0: may be hidden when the bar is too narrow, highest first
             std::string compact;   // shorter text used before anything is hidden
@@ -1529,6 +1677,8 @@ void build(std::vector<Group>& left, std::vector<Group>& center, std::vector<Gro
         if (notif_count > 0) b += " " + std::to_string(notif_count);
         sys.push_back({.text = dnd_on ? col(pal.muted, b) : b, .act = NOTIF});
     }
+    if (bar_shows("screentime") && !st_total_text.empty())
+        sys.push_back({.text = col(pal.muted, txt.st_icon) + " " + st_total_text, .act = TIME, .drop = 1, .compact = col(pal.muted, txt.st_icon)});
     if (bar_shows("game")) sys.push_back({.text = col(game ? pal.accent : pal.muted, txt.game), .act = GAME});
     if (!power.empty() && bar_shows("power")) {
         std::string p = power == "power-saver" ? txt.saver : power == "performance" ? col(pal.accent, txt.turbo) : txt.balanced;
@@ -1649,6 +1799,7 @@ int popup_height(Pop p) {
                line_h(cfg.small_pt) + cfg.gap_times + cfg.btn;
     if (p == P_NOTIF) return cfg.popup_pad + 2 * cfg.row_h + cfg.notif_rows * cfg.notif_row_h + 2 * cfg.line_w;
     if (p == P_BT) return cfg.popup_pad + (cfg.bt_rows + 2) * cfg.row_h + 2 * cfg.line_w;  // header + devices + footer
+    if (p == P_TIME) return 2 * cfg.popup_pad + (cfg.st_rows + 2) * cfg.row_h + cfg.line_w + cfg.st_chart_h;  // title, apps, chart, weekdays
     if (p == P_SYS) return cfg.popup_pad + (5 + cfg.sys_procs) * cfg.row_h + cfg.line_w;  // title, cpu, ram, temps, header, processes
     if (p == P_CAL) return 2 * cfg.popup_pad + 2 * cfg.row_h + 6 * cfg.cal_cell;  // title, weekdays, 6 weeks
     if (p == P_AUDIO) {  // follows the lists: sections are header + devices + volume row
@@ -1942,6 +2093,52 @@ void draw_cal(cairo_t* cr, PangoLayout* L) {
     }
 }
 
+void draw_time(cairo_t* cr, PangoLayout* L) {
+    int p = cfg.popup_pad, rh = cfg.row_h;
+    double y = p / 2.0;
+    set_font(L, cfg.popup_pt, true);
+    auto [tw, th] = layout(L, txt.st_title);
+    show(cr, L, p, y + (rh - th) / 2.0, pal.text);
+    set_font(L, cfg.popup_pt);
+    auto [vw, vh] = layout(L, esc(st_total_text));
+    show(cr, L, PW - p - vw, y + (rh - vh) / 2.0, pal.accent);
+    y += rh;
+    if (st_top.empty()) {
+        auto [ew, eh] = layout(L, txt.st_empty);
+        show(cr, L, p, y + (rh - eh) / 2.0, pal.muted);
+    }
+    int64_t most = st_top.empty() ? 1 : std::max<int64_t>(1, st_top[0].second);
+    for (size_t i = 0; i < size_t(cfg.st_rows); i++, y += rh) {
+        if (i >= st_top.size()) continue;
+        auto& [app, ms] = st_top[i];
+        auto [nw, nh] = layout(L, esc(app), cfg.st_name_w);
+        show(cr, L, p, y + (rh - nh) / 2.0, pal.text);
+        auto [dw, dh] = layout(L, fmt_dur(ms));
+        show(cr, L, PW - p - dw, y + (rh - dh) / 2.0, pal.muted);
+        double x0 = p + cfg.st_name_w + cfg.icon_gap, x1 = PW - p - cfg.st_dur_w, r = cfg.vol_track_h / 2.0, cy = y + rh / 2.0;
+        round_rect(cr, x0, cy - r, std::max(2 * r, (x1 - x0) * double(ms) / most), cfg.vol_track_h, r);
+        rgb(cr, pal.accent);
+        cairo_fill(cr);
+    }
+    rgb(cr, pal.border);
+    cairo_rectangle(cr, p, y, PW - 2 * p, cfg.line_w);
+    cairo_fill(cr);
+    y += cfg.line_w + p / 2.0;
+    int64_t peak = 1;
+    for (auto d : st_week) peak = std::max(peak, d);
+    double cw = (PW - 2.0 * p) / 7, bw = cw * cfg.st_col_fill;
+    set_font(L, cfg.small_pt);
+    for (int d = 0; d < 7; d++) {  // oldest left, today right
+        double h = std::max(double(cfg.vol_track_h), cfg.st_chart_h * double(st_week[d]) / peak), x = p + d * cw + (cw - bw) / 2;
+        round_rect(cr, x, y + cfg.st_chart_h - h, bw, h, std::min(bw, h) / 4);
+        rgb(cr, d == 6 ? pal.accent : pal.border);
+        cairo_fill(cr);
+        tm day = st_tm(6 - d);
+        auto [lw, lh] = layout(L, txt.weekdays[(day.tm_wday + 6) % 7]);  // weekdays[] starts on Monday
+        show(cr, L, p + d * cw + (cw - lw) / 2, y + cfg.st_chart_h + (rh - lh) / 2.0, d == 6 ? pal.text : pal.muted);
+    }
+}
+
 void draw_sys(cairo_t* cr, PangoLayout* L) {
     int p = cfg.popup_pad, rh = cfg.row_h;
     double y = p / 2.0;
@@ -2122,6 +2319,7 @@ void draw_popup() {
     else if (pop == P_AUDIO) draw_audio(cr, L);
     else if (pop == P_CAL) draw_cal(cr, L);
     else if (pop == P_SYS) draw_sys(cr, L);
+    else if (pop == P_TIME) draw_time(cr, L);
     else draw_wifi(cr, L);
     g_object_unref(L);
     cairo_destroy(cr);
@@ -2181,7 +2379,7 @@ void open_popup(Pop kind, const Hit& h, uint32_t serial) {
     close_popup();
     if (same || !wm || !lsurf) return;  // tapping the same module again closes it
     pop = kind;
-    PW = kind == P_MUSIC ? cfg.music_w : kind == P_NOTIF ? cfg.notif_w : kind == P_BT ? cfg.bt_w : kind == P_AUDIO ? cfg.audio_w : kind == P_CAL ? 2 * cfg.popup_pad + 7 * cfg.cal_cell : kind == P_SYS ? cfg.sys_w : cfg.wifi_w;
+    PW = kind == P_MUSIC ? cfg.music_w : kind == P_NOTIF ? cfg.notif_w : kind == P_BT ? cfg.bt_w : kind == P_AUDIO ? cfg.audio_w : kind == P_CAL ? 2 * cfg.popup_pad + 7 * cfg.cal_cell : kind == P_SYS ? cfg.sys_w : kind == P_TIME ? cfg.st_w : cfg.wifi_w;
     popup_anchor = h;
     PH = popup_height(kind);
     PBW = int(PW * S);
@@ -2201,6 +2399,13 @@ void open_popup(Pop kind, const Hit& h, uint32_t serial) {
     else if (kind == P_BT) { read_bt(); bt_scan(true); }
     else if (kind == P_AUDIO) refresh_audio();
     else if (kind == P_CAL) cal_offset = 0;
+    else if (kind == P_TIME) {
+        for (int d = 0; d < 6; d++) {  // past days come from their files once; today is live
+            st_week[d] = 0;
+            for (auto& [a, ms] : st_load(st_date(6 - d))) st_week[d] += ms;
+        }
+        st_popup_data();
+    }
     else if (kind == P_SYS) { proc_prev.clear(); tick_sys(); read_procs(); read_temps(); }
     else { read_pos(); ensure_art(); }
     dirty = true;
@@ -2259,6 +2464,7 @@ void bar_click(uint32_t button, uint32_t serial) {
     case CLOCK: open_popup(P_CAL, *h, serial); break;
     case SYS: open_popup(P_SYS, *h, serial); break;
     case GAME: game_toggle(); break;
+    case TIME: open_popup(P_TIME, *h, serial); break;
     case VOL: if (button == BTN_RIGHT) volume_mute(); else open_popup(P_AUDIO, *h, serial); break;
     case POWER: power_cycle(); break;
     case REC: if (rec_pid > 0) kill(rec_pid, SIGUSR1); break;  // nshot stops the recorder (and kills it if it hangs)
@@ -2324,6 +2530,7 @@ const wl_registry_listener reg_lis = {
         std::string i = iface;
         if (i == wl_compositor_interface.name) comp = (wl_compositor*)wl_registry_bind(r, name, &wl_compositor_interface, 4);
         else if (i == wl_shm_interface.name) shm = (wl_shm*)wl_registry_bind(r, name, &wl_shm_interface, 1);
+        else if (i == ext_idle_notifier_v1_interface.name) idle_notifier = (ext_idle_notifier_v1*)wl_registry_bind(r, name, &ext_idle_notifier_v1_interface, 1);
         else if (i == zwlr_layer_shell_v1_interface.name) lsh = (zwlr_layer_shell_v1*)wl_registry_bind(r, name, &zwlr_layer_shell_v1_interface, std::min(ver, 4u));
         else if (i == xdg_wm_base_interface.name) {
             wm = (xdg_wm_base*)wl_registry_bind(r, name, &xdg_wm_base_interface, std::min(ver, 3u));
@@ -2588,6 +2795,8 @@ void selftest() {
     assert(fmt_bytes(1610612736) == "1.500 GB" && fmt_speed(1536) == "2 KB/s");
     assert(fmt_short(512) == "512B" && fmt_short(2048) == "2K" && fmt_short(3u << 20) == "3.0M" && fmt_short(1610612736) == "1.50G");
     assert(first_word("󰌪 saver") == "󰌪" && first_word("x") == "x");
+    assert(fmt_dur(59999) == "0m" && fmt_dur(45 * 60000) == "45m" && fmt_dur(125 * 60000) == "2h 05m");
+    assert(app_label("com.mojang.minecraft") == "Minecraft" && app_label("firefox") == "Firefox" && app_label("") == txt.st_unknown);
     std::string pn;
     uint64_t pt, pr;
     assert(parse_stat("42 (Web (x) Content) S 1 2 3 4 5 6 7 8 9 10 100 50 0 0 20 0 1 0 99 123456 777 18446744073709551615", pn, pt, pr));
@@ -2663,6 +2872,8 @@ int main(int argc, char** argv) {
     load_usage();
     dbus_init();
     signal_named(cfg.idle_daemon, SIGUSR2);  // a bar that died in game mode must not leave the idle lock paused
+    if (idle_notifier && seat)
+        ext_idle_notification_v1_add_listener(ext_idle_notifier_v1_get_idle_notification(idle_notifier, cfg.st_idle_s * 1000, seat), &st_idle_lis, nullptr);
     pulse_connect();
     tick_misc();
     tick_net();
@@ -2675,5 +2886,7 @@ int main(int argc, char** argv) {
     int ret = 0;
     pa_mainloop_run(ml, &ret);
     save_usage();
+    st_flush(st_now());
+    st_save();
     return ret;
 }

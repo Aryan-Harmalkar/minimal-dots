@@ -158,6 +158,9 @@ Album art is cached in `~/.cache/nbar/art`. New secured networks ask for the pas
   prev/play/next; right click: next), network opens a Wi-Fi popup (on/off, tap a network to switch or connect,
   trash icon forgets a saved network, Network settings), volume mutes,
   power mode cycles. Scroll on volume or brightness: ±5%.
+- Screen time (󱎫 item): today's total; click for the top apps and a 7-day chart. Counts the focused window's app
+  from niri's events; stops after `cfg.st_idle_s` without input and never counts suspend. One small file per day in
+  `$XDG_STATE_HOME/niri-dots/screentime/`.
 - Game mode (Mod+Shift+G or the 󰊴 item): Do Not Disturb on, `cfg.game_profile` power profile, nidle's idle lock
   and screen-off paused (SIGUSR1 / SIGUSR2), bar hidden; turning it off restores what was set before.
 - System monitor: CPU % and RAM % (warn colour from 85 %); click for CPU / RAM meters, CPU and GPU temperature
