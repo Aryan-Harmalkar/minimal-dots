@@ -65,6 +65,7 @@ screenshot-path "~/Pictures/Screenshots/%Y-%m-%d_%H-%M-%S.png"
 
 hotkey-overlay {
     skip-at-startup
+    hide-not-bound  // Mod+Slash lists only keys bound here
 }
 
 // niri-dots programs are started by name: `make install` puts them in ~/.local/bin, which must be on $PATH.
@@ -97,31 +98,31 @@ binds {
     Mod+Slash { show-hotkey-overlay; }
 
     // Clipboard history
-    Mod+V repeat=false { spawn "nclip" "pick"; }  // again closes it
+    Mod+V repeat=false hotkey-overlay-title="Clipboard history" { spawn "nclip" "pick"; }  // again closes it
 
     // Settings panel (sizes, accent colour, bar style)
-    Mod+Comma repeat=false { spawn "nsettings"; }  // again closes it
+    Mod+Comma repeat=false hotkey-overlay-title="Settings" { spawn "nsettings"; }  // again closes it
 
     // Power menu
-    Ctrl+Alt+Delete repeat=false { spawn "npower"; }  // again closes it
+    Ctrl+Alt+Delete repeat=false hotkey-overlay-title="Power menu" { spawn "npower"; }  // again closes it
 
     // Lock screen
-    Mod+Alt+L repeat=false { spawn "nlock"; }
+    Mod+Alt+L repeat=false hotkey-overlay-title="Lock screen" { spawn "nlock"; }
 
     // Wallpaper picker
-    Mod+T repeat=false { spawn "nwall" "pick"; }  // again closes it
+    Mod+T repeat=false hotkey-overlay-title="Wallpaper picker" { spawn "nwall" "pick"; }  // again closes it
 
     // Launcher
-    Mod+Space repeat=false { spawn "nlaunch"; }  // again closes it
+    Mod+Space repeat=false hotkey-overlay-title="App launcher" { spawn "nlaunch"; }  // again closes it
 
     // Bar
-    Mod+Q { spawn "pkill" "-USR1" "-x" "nbar"; }  // hide / show
-    Mod+B { spawn "pkill" "-USR2" "-x" "nbar"; }  // cycle style
+    Mod+Q hotkey-overlay-title="Hide / show bar" { spawn "pkill" "-USR1" "-x" "nbar"; }  // hide / show
+    Mod+B hotkey-overlay-title="Change bar style" { spawn "pkill" "-USR2" "-x" "nbar"; }  // cycle style
 
     // Apps
-    Mod+Return { spawn "kitty"; }
-    Super+E { spawn "nemo"; }
-    Super+W { spawn "firefox"; }
+    Mod+Return hotkey-overlay-title="Terminal" { spawn "kitty"; }
+    Super+E hotkey-overlay-title="Files" { spawn "nemo"; }
+    Super+W hotkey-overlay-title="Browser" { spawn "firefox"; }
 
     // Window management
     Alt+F4 repeat=false { close-window; }
@@ -206,35 +207,35 @@ binds {
     Mod+WheelScrollLeft  { focus-column-left; }
 
     // Screenshots, OCR, recording (nshot)
-    Print        repeat=false { spawn "nshot"; }            // region / click = screen / W = window
-    Mod+Shift+S  repeat=false { spawn "nshot"; }
-    Ctrl+Shift+S repeat=false { spawn "nshot"; }
-    Ctrl+Print   repeat=false { spawn "nshot" "screen"; }
-    Mod+Print    repeat=false { spawn "nshot" "screen"; }
-    Alt+Print    repeat=false { spawn "nshot" "window"; }
-    Mod+Shift+X  repeat=false { spawn "nshot" "ocr"; }
-    Mod+Shift+R  repeat=false { spawn "nshot" "record"; }   // again stops
+    Print        repeat=false hotkey-overlay-title="Screenshot (region / screen / window)" { spawn "nshot"; }            // region / click = screen / W = window
+    Mod+Shift+S  repeat=false hotkey-overlay-title=null { spawn "nshot"; }
+    Ctrl+Shift+S repeat=false hotkey-overlay-title=null { spawn "nshot"; }
+    Ctrl+Print   repeat=false hotkey-overlay-title="Screenshot screen" { spawn "nshot" "screen"; }
+    Mod+Print    repeat=false hotkey-overlay-title=null { spawn "nshot" "screen"; }
+    Alt+Print    repeat=false hotkey-overlay-title="Screenshot window" { spawn "nshot" "window"; }
+    Mod+Shift+X  repeat=false hotkey-overlay-title="Copy text from screen (OCR)" { spawn "nshot" "ocr"; }
+    Mod+Shift+R  repeat=false hotkey-overlay-title="Start / stop screen recording" { spawn "nshot" "record"; }   // again stops
 
     // Hardware keys
-    XF86AudioRaiseVolume allow-when-locked=true { spawn "wpctl" "set-volume" "-l" "1.0" "@DEFAULT_AUDIO_SINK@" "5%+"; }
-    XF86AudioLowerVolume allow-when-locked=true { spawn "wpctl" "set-volume" "@DEFAULT_AUDIO_SINK@" "5%-"; }
-    XF86AudioMute        allow-when-locked=true { spawn "wpctl" "set-mute" "@DEFAULT_AUDIO_SINK@" "toggle"; }
-    XF86AudioMicMute     allow-when-locked=true { spawn "wpctl" "set-mute" "@DEFAULT_AUDIO_SOURCE@" "toggle"; }
-    XF86MonBrightnessUp   allow-when-locked=true { spawn "sh" "-c" "brightnessctl -q set 5%+; pkill --signal SIGRTMIN+1 -x nbar"; }  // bar shows the OSD
-    XF86MonBrightnessDown allow-when-locked=true { spawn "sh" "-c" "brightnessctl -q set 5%-; pkill --signal SIGRTMIN+1 -x nbar"; }  // bar shows the OSD
+    XF86AudioRaiseVolume allow-when-locked=true hotkey-overlay-title=null { spawn "wpctl" "set-volume" "-l" "1.0" "@DEFAULT_AUDIO_SINK@" "5%+"; }
+    XF86AudioLowerVolume allow-when-locked=true hotkey-overlay-title=null { spawn "wpctl" "set-volume" "@DEFAULT_AUDIO_SINK@" "5%-"; }
+    XF86AudioMute        allow-when-locked=true hotkey-overlay-title=null { spawn "wpctl" "set-mute" "@DEFAULT_AUDIO_SINK@" "toggle"; }
+    XF86AudioMicMute     allow-when-locked=true hotkey-overlay-title=null { spawn "wpctl" "set-mute" "@DEFAULT_AUDIO_SOURCE@" "toggle"; }
+    XF86MonBrightnessUp   allow-when-locked=true hotkey-overlay-title=null { spawn "sh" "-c" "brightnessctl -q set 5%+; pkill --signal SIGRTMIN+1 -x nbar"; }  // bar shows the OSD
+    XF86MonBrightnessDown allow-when-locked=true hotkey-overlay-title=null { spawn "sh" "-c" "brightnessctl -q set 5%-; pkill --signal SIGRTMIN+1 -x nbar"; }  // bar shows the OSD
 
     // Media
-    XF86AudioPlay  allow-when-locked=true { spawn "playerctl" "play-pause"; }
-    XF86AudioPause allow-when-locked=true { spawn "playerctl" "play-pause"; }
-    XF86AudioNext  allow-when-locked=true { spawn "playerctl" "next"; }
-    XF86AudioPrev  allow-when-locked=true { spawn "playerctl" "previous"; }
-    Ctrl+Mod+Space { spawn "playerctl" "play-pause"; }
-    Mod+Alt+N      { spawn "playerctl" "next"; }
-    Mod+Alt+P      { spawn "playerctl" "previous"; }
-    Mod+Shift+M    { spawn "wpctl" "set-mute" "@DEFAULT_AUDIO_SINK@" "toggle"; }
-    Mod+Shift+P    { spawn "playerctl" "play-pause"; }
-    Mod+Shift+N    { spawn "playerctl" "next"; }
-    Mod+Shift+B    { spawn "playerctl" "previous"; }
+    XF86AudioPlay  allow-when-locked=true hotkey-overlay-title=null { spawn "playerctl" "play-pause"; }
+    XF86AudioPause allow-when-locked=true hotkey-overlay-title=null { spawn "playerctl" "play-pause"; }
+    XF86AudioNext  allow-when-locked=true hotkey-overlay-title=null { spawn "playerctl" "next"; }
+    XF86AudioPrev  allow-when-locked=true hotkey-overlay-title=null { spawn "playerctl" "previous"; }
+    Ctrl+Mod+Space hotkey-overlay-title="Play / pause music" { spawn "playerctl" "play-pause"; }
+    Mod+Alt+N hotkey-overlay-title="Next track" { spawn "playerctl" "next"; }
+    Mod+Alt+P hotkey-overlay-title="Previous track" { spawn "playerctl" "previous"; }
+    Mod+Shift+M hotkey-overlay-title="Mute" { spawn "wpctl" "set-mute" "@DEFAULT_AUDIO_SINK@" "toggle"; }
+    Mod+Shift+P hotkey-overlay-title=null { spawn "playerctl" "play-pause"; }
+    Mod+Shift+N hotkey-overlay-title=null { spawn "playerctl" "next"; }
+    Mod+Shift+B hotkey-overlay-title=null { spawn "playerctl" "previous"; }
 }
 
 recent-windows {
