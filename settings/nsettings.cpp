@@ -47,14 +47,14 @@ using json = nlohmann::json;
 namespace fs = std::filesystem;
 
 // ── config: every text, text size and pixel size lives here (colours: common/theme.hpp) ──
-enum Page { APPEARANCE, FONTS, DISPLAY, BAR, PANEL, WALLPAPER, NOTIFICATIONS, LOCK, GAME, ABOUT, PAGE_COUNT };
+enum Page { APPEARANCE, FONTS, DISPLAY, BAR, PANEL, WALLPAPER, NOTIFICATIONS, LOCK, GAME, BATTERY, ABOUT, PAGE_COUNT };
 constexpr int PROGRAM_COUNT = sizeof(theme_programs) / sizeof(*theme_programs);
 constexpr int MODULE_COUNT = sizeof(bar_modules) / sizeof(*bar_modules);
 
 struct Strings {
     std::string title = "Settings";
-    std::string pages[PAGE_COUNT] = {"Appearance", "Fonts", "Display", "Bar", "Side panel", "Wallpaper", "Notifications", "Lock & idle", "Game & battery", "About"};
-    std::string icons[PAGE_COUNT] = {"󰏘", "󰛖", "󰍹", "󰕮", "󰍜", "󰸉", "󰂚", "󰌾", "󰊴", "󰋽"};
+    std::string pages[PAGE_COUNT] = {"Appearance", "Fonts", "Display", "Bar", "Side panel", "Wallpaper", "Notifications", "Lock & idle", "Game mode", "Battery", "About"};
+    std::string icons[PAGE_COUNT] = {"󰏘", "󰛖", "󰍹", "󰕮", "󰍜", "󰸉", "󰂚", "󰌾", "󰊴", "󰁹", "󰋽"};
     // appearance
     std::string theme_card = "Theme", mode = "Mode", mode_desc = "Also switches GTK apps";
     std::string modes[2] = {"Dark", "Light"};
@@ -914,8 +914,11 @@ void page_game() {
     y += cfg.row_h;
     r = label(y, txt.game_pause, txt.game_pause_desc);
     toggle(r, y, theme.game_pause_idle, [](bool on) { theme.game_pause_idle = on; commit(); });
+}
 
-    t = card(txt.bat_card, 2);
+void page_battery() {
+    card_battery();  // health first, then the warnings
+    double t = card(txt.bat_card, 2), r, y;
     r = label(t, txt.bat_warn, txt.bat_warn_desc);
     toggle(r, t, theme.bat_warnings, [](bool on) { theme.bat_warnings = on; commit(); });
     y = t + cfg.row_h;
@@ -923,7 +926,6 @@ void page_game() {
     char b[16];
     snprintf(b, sizeof b, txt.pct_fmt.c_str(), theme.bat_suspend);
     slider(r, y, theme.bat_suspend, 0, cfg.suspend_max, 1, theme.bat_suspend ? b : txt.never, [](double v) { theme.bat_suspend = int(v); dirty = true; });
-    card_battery();
 }
 
 void page_notifications() {
@@ -985,7 +987,7 @@ void page_about() {
     }
 }
 
-void (*pages[PAGE_COUNT])() = {page_appearance, page_fonts, page_display, page_bar, page_panel, page_wallpaper, page_notifications, page_lock, page_game, page_about};
+void (*pages[PAGE_COUNT])() = {page_appearance, page_fonts, page_display, page_bar, page_panel, page_wallpaper, page_notifications, page_lock, page_game, page_battery, page_about};
 
 // ── wayland ──────────────────────────────────────────────────────────────────
 wl_display* dpy;

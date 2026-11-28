@@ -174,17 +174,17 @@ Album art is cached in `~/.cache/nbar/art`. New secured networks ask for the pas
   sliders, now playing, recent notifications, battery / CPU / RAM / screen time. Closes when the pointer leaves, on
   Esc or the key again. Settings > Side panel: hot corner, width, notifications shown,
   and a switch for every tile and section (`panel.*` in theme.conf).
-- Game mode (Mod+Shift+G or the 󰊴 item): what it does is set in Settings > Game & battery (power profile, Do Not
+- Game mode (Mod+Shift+G or the 󰊴 item): what it does is set in Settings > Game mode (power profile, Do Not
   Disturb, hide the bar, pause nidle's idle lock / screen-off); off undoes exactly what it changed, also after a bar crash.
 - System monitor: CPU % and RAM % (warn colour from 85 %); click for CPU / RAM meters, CPU and GPU temperature
   (hwmon chips in `cfg.temp_sensors`; the NVIDIA GPU is never read, that would wake it) and the top 5 processes.
   Processes and temperatures are read only while the popup is open.
 - Battery item: 󰂄 charging, 󰚥 on the charger but not charging (held at the charge limit), else the level icon.
-  Settings > Game & battery > Battery health: status, health (full / design capacity), cycles, model, charge limit
+  Settings > Battery: status, health (full / design capacity), cycles, model, charge limit
   (asusd over D-Bus when it runs, else the kernel's charge_control_end_threshold if writable), one full charge, and a
   health history chart from `$XDG_STATE_HOME/niri-dots/battery-health` (nbar adds a line a day).
 - Low battery (discharging): notification at 20 %, 10 % and 5 % (from 10 % they stay until dismissed); at 5 % a red
-  warning also stays on screen until you plug in; suspend level and warnings in Settings > Game & battery.
+  warning also stays on screen until you plug in; suspend level and warnings in Settings > Battery.
 - Calendar: click the clock. Month grid (weeks start on `cfg.week_start`), today highlighted; ‹ › or the wheel
   change month, clicking the title jumps back to today.
 - Audio: click volume for a popup: choose output and input device, their volume sliders (drag) and mute,
