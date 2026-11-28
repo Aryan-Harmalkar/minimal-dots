@@ -11,6 +11,7 @@
 #include <map>
 #include <sstream>
 #include <string>
+#include <vector>
 #include "xdg.hpp"
 #include <sys/inotify.h>
 #include <sys/socket.h>
@@ -49,9 +50,25 @@ struct Theme {
     int idle_screen_off_min = 10;          // turn the displays off after this many idle minutes, 0 = never
     bool lock_on_sleep = true;
     bool accent_auto = false;              // nwall sets the accent from each wallpaper
+    std::vector<std::string> wall_fx;      // wallpaper transitions picked from at random; empty = all
+    bool wall_fx_none = false;             // the user switched every transition off: change instantly
+    int wall_fx_ms = 700;                  // transition length
+    std::string game_profile = "performance";  // game mode (nbar)
+    bool game_dnd = true, game_hide_bar = true, game_pause_idle = true;
+    bool bat_warnings = true;              // low-battery notifications and on-screen warning (nbar)
+    int bat_suspend = 3;                   // suspend at this % while discharging, 0 = never
     std::map<std::string, OutputPref> outputs;  // by connector name
 };
 inline Theme theme;
+
+// Wallpaper transitions by key (nwall draws them in this order, nsettings lists them).
+inline const char* wall_transitions[] = {"fade", "slide-left", "slide-right", "slide-up", "slide-down", "circle", "zoom-in",
+                                         "blinds", "blinds-h", "wipe-right", "wipe-down", "doors", "diamond", "clock",
+                                         "checker", "dissolve", "zoom-out", "cover-left", "cover-up"};
+inline constexpr int WALL_FX_COUNT = sizeof(wall_transitions) / sizeof(*wall_transitions);
+inline bool wall_fx_on(const std::string& k) {
+    return !theme.wall_fx_none && (theme.wall_fx.empty() || std::find(theme.wall_fx.begin(), theme.wall_fx.end(), k) != theme.wall_fx.end());
+}
 
 inline const char* bar_modules[] = {"workspaces", "music", "clock", "speed", "data", "sysmon", "volume", "brightness",
                                     "network", "bluetooth", "notifications", "screentime", "game", "power", "battery"};
@@ -116,6 +133,23 @@ inline void load_theme() {
         else if (k == "font.scale") theme.font_scale = std::clamp(atof(v.c_str()), scale_min, scale_max);
         else if (k == "font.weight") theme.font_weight = v;
         else if (k == "accent.auto") theme.accent_auto = yes(v);
+        else if (k == "wallpaper.transitions") {
+            theme.wall_fx.clear();
+            theme.wall_fx_none = v == "none";
+            std::istringstream l(v);
+            for (std::string t; std::getline(l, t, ',');) {
+                t.erase(0, t.find_first_not_of(' '));
+                t.erase(t.find_last_not_of(' ') + 1);
+                if (t != "all" && t != "none" && !t.empty()) theme.wall_fx.push_back(t);
+            }
+        }
+        else if (k == "wallpaper.transition_ms") theme.wall_fx_ms = std::clamp(atoi(v.c_str()), 100, 3000);
+        else if (k == "game.profile") theme.game_profile = v;
+        else if (k == "game.dnd") theme.game_dnd = yes(v);
+        else if (k == "game.hide_bar") theme.game_hide_bar = yes(v);
+        else if (k == "game.pause_idle") theme.game_pause_idle = yes(v);
+        else if (k == "battery.warnings") theme.bat_warnings = yes(v);
+        else if (k == "battery.suspend_percent") theme.bat_suspend = std::clamp(atoi(v.c_str()), 0, 50);
         else if (k == "bar.style") theme.bar_style = v;
         else if (k.rfind("bar.show.", 0) == 0) theme.bar_show[k.substr(9)] = yes(v);
         else if (k == "idle.lock_minutes") theme.idle_lock_min = std::max(0, atoi(v.c_str()));
@@ -163,6 +197,18 @@ inline bool save_theme() {
     o << "\nidle.lock_minutes = " << theme.idle_lock_min << "   # 0 = never\n"
       << "idle.lock_on_sleep = " << (theme.lock_on_sleep ? "true" : "false") << "\n"
       << "idle.screen_off_minutes = " << theme.idle_screen_off_min << "   # 0 = never\n\n";
+    o << "wallpaper.transitions = ";
+    if (theme.wall_fx_none) o << "none";
+    else if (theme.wall_fx.empty()) o << "all";
+    else for (size_t i = 0; i < theme.wall_fx.size(); i++) o << (i ? "," : "") << theme.wall_fx[i];
+    o << "   # all | none | comma list\n"
+      << "wallpaper.transition_ms = " << theme.wall_fx_ms << "\n\n"
+      << "game.profile = " << theme.game_profile << "   # power-saver | balanced | performance\n"
+      << "game.dnd = " << (theme.game_dnd ? "true" : "false") << "\n"
+      << "game.hide_bar = " << (theme.game_hide_bar ? "true" : "false") << "\n"
+      << "game.pause_idle = " << (theme.game_pause_idle ? "true" : "false") << "\n\n"
+      << "battery.warnings = " << (theme.bat_warnings ? "true" : "false") << "\n"
+      << "battery.suspend_percent = " << theme.bat_suspend << "   # 0 = never\n\n";
     for (auto& [name, op] : theme.outputs) {
         if (!op.mode.empty()) o << "output." << name << ".mode = " << op.mode << "\n";
         if (op.scale > 0) o << "output." << name << ".scale = " << op.scale << "\n";

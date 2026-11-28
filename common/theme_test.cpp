@@ -22,6 +22,11 @@ int main() {
     theme.idle_lock_min = 10;
     theme.idle_screen_off_min = 3;
     theme.accent_auto = true;
+    theme.wall_fx = {"fade", "doors"};
+    theme.wall_fx_ms = 450;
+    theme.game_profile = "balanced";
+    theme.game_hide_bar = false;
+    theme.bat_suspend = 0;
     apply_mode("light");
     assert(pal.surface == light_palette.surface && pal.accent == 0xbb9af7);  // accent survives the mode switch
     assert(save_theme());
@@ -29,6 +34,16 @@ int main() {
     assert(theme.mode == "light" && pal.surface == light_palette.surface && pal.accent == 0xbb9af7);
     assert(theme.outputs["HDMI-A-1"].mode == "2560x1440@59.951" && theme.outputs["HDMI-A-1"].position == "1920,0");
     assert(!bar_shows("data") && bar_shows("clock") && theme.idle_lock_min == 10 && theme.idle_screen_off_min == 3 && theme.accent_auto);
+    assert(wall_fx_on("doors") && !wall_fx_on("clock") && theme.wall_fx_ms == 450 && theme.game_profile == "balanced" && !theme.game_hide_bar && theme.bat_suspend == 0);
+    theme.wall_fx.clear();
+    theme.wall_fx_none = true;
+    assert(save_theme());
+    load_theme();
+    assert(theme.wall_fx_none && !wall_fx_on("fade"));
+    theme.wall_fx_none = false;
+    assert(save_theme());
+    load_theme();
+    assert(wall_fx_on("clock") && theme.wall_fx.empty());  // "all"
     assert(write_niri_theme());
     std::ifstream n(niri_theme_path()); std::string all((std::istreambuf_iterator<char>(n)), {});
     assert(all.find(hex_colour(pal.background)) != std::string::npos && all.find("output \"HDMI-A-1\"") != std::string::npos && all.find("position x=1920 y=0") != std::string::npos);
