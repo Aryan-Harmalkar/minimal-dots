@@ -3,6 +3,7 @@
 //   SIGUSR1  hide / show          SIGUSR2  cycle style (fixed, floating, minimal)
 //   SIGRTMIN+1  brightness changed: show the OSD (sent by the brightness keys)
 //   SIGRTMIN+2  game mode on / off (Mod+Shift+G)
+//   SIGRTMIN+3  side panel open / close (Mod+Shift+C)
 #include <cairo.h>
 #include <curl/curl.h>
 #include <pango/pangocairo.h>
@@ -77,6 +78,14 @@ struct Strings {
     std::string bell = "󰂚", bell_dnd = "󰂛", notif_title = "Notifications", dnd_label = "Do not disturb";
     std::string no_notifs = "No notifications", clear_all = "󰎟  Clear all", now = "now", minutes = "m", hours = "h", days = "d";
     std::string charging = "󰂄";
+    // side panel
+    std::string panel_time_fmt = "%H:%M", panel_date_fmt = "%A, %d %B", panel_settings = "󰒓", panel_power = "󰐥", more = "󰅂";
+    std::string t_wifi = "Wi-Fi", t_bt = "Bluetooth", t_dnd = "Do Not Disturb", t_awake = "Stay awake", t_game = "Game mode", t_power = "Power";
+    std::string s_on = "On", s_off = "Off", s_none = "Not connected", s_unavail = "Unavailable", s_awake = "Idle lock paused";
+    std::string i_awake = "󰅶", i_awake_off = "󰾪", i_dnd = "󰂛", i_bell_on = "󰂚", i_power = "󰾅", i_wifi_off = "󰖪", i_music = "󰝚";
+    std::string profile_names[3] = {"Saver", "Balanced", "Turbo"};
+    std::string p_notifs = "Notifications", p_clear = "Clear all", p_no_notifs = "No notifications";
+    std::string f_bat = "Battery", f_cpu = "CPU", f_ram = "RAM", f_today = "Today";
     std::string st_icon = "󱎫", st_title = "Screen time", st_empty = "Nothing yet today", st_unknown = "Other";
     std::string dur_hm = "%dh %02dm", dur_m = "%dm";
     std::string game = "󰊴", game_on = "Game mode on", game_off = "Game mode off";
@@ -121,6 +130,14 @@ struct Config {
     int notif_w = 340, notif_rows = 5, notif_row_h = 46;
     int bt_w = 320, bt_rows = 6;
     int sys_w = 320, sys_procs = 5, sys_label_w = 28;
+    // side panel: width from theme panel.width (% of the screen), clamped to these
+    double panel_min_w = 360, panel_max_w = 520;
+    int panel_gap = 10, panel_radius = 20, panel_pad = 18, panel_header_h = 64, panel_btn_r = 17, panel_btn_gap = 44;
+    int tile_h = 58, tile_gap = 10, tile_radius = 16, tile_icon_r = 16, tile_more_w = 26, card_radius = 16;
+    int slider_row_h = 44, slider_knob = 8, media_h = 76, panel_art = 52, notif_card_h = 62, notif_icon_r = 13, footer_h = 54;
+    int panel_notifs = 3, panel_anim_ms = 180, panel_leave_ms = 350, corner_px = 2;
+    double panel_time_pt = 22, panel_card_alpha = 0.6, panel_bg_alpha = 0.97;
+    std::string panel_settings_cmd = "nsettings", panel_power_cmd = "npower";
     int st_w = 320, st_rows = 6, st_name_w = 110, st_dur_w = 84, st_chart_h = 64;  // screen time popup
     double st_col_fill = 0.5;  // week chart: bar width as a share of its column
     int st_idle_s = 120;       // no input this long: stop counting (and drop these seconds)
@@ -222,11 +239,20 @@ int PW, PH;    // popup, logical
 int PBW, PBH;  // popup buffer in pixels
 bool pconfigured, pdirty;
 
+// side panel (hot corner top right, Mod+Shift+C) and its hot-corner surface
+wl_surface *nsurf, *csurf;
+zwlr_layer_surface_v1 *nlsurf, *clsurf;
+int NW, NH, NBW, NBH;          // panel logical / pixels
+bool nconfigured, ndirty, panel_open;
+bool popup_from_panel;         // the open popup hangs off the panel (Wi-Fi / Bluetooth lists)
+double panel_anchor_y0, panel_anchor_y1;
+void panel_close_later();
+
 pa_mainloop* ml;
 pa_mainloop_api* api;
 
 struct Buf { wl_buffer* b = nullptr; void* data = nullptr; size_t size = 0; int w = 0, h = 0; bool busy = false; };
-Buf bufs[2], pbufs[2], obufs[2];
+Buf bufs[2], pbufs[2], obufs[2], nbufs[2], cbufs[2];
 
 enum Osd { OSD_VOL, OSD_BRI, OSD_BAT, OSD_GAME };
 void show_osd(Osd kind);
@@ -270,6 +296,7 @@ Buf* get_buf(Buf* set, int w, int h) {
 void bt_scan(bool on);
 void close_popup() {
     if (pop == P_BT) bt_scan(false);
+    if (popup_from_panel) { popup_from_panel = false; panel_close_later(); }  // pointer may be outside the panel now
     if (ppop) xdg_popup_destroy(ppop);
     if (pxs) xdg_surface_destroy(pxs);
     if (psurf) wl_surface_destroy(psurf);
@@ -1542,7 +1569,7 @@ void dbus_init() {
         notifd->uponSignal("Changed").onInterface(NOTIF_OWN).call([](bool d, uint32_t n) {
             set(dnd_on, d);
             set(notif_count, int(n));
-            if (pop == P_NOTIF) read_notif_history();
+            if (pop == P_NOTIF || panel_open) read_notif_history();
         });
         bus_watch(*sbus);
         read_music();
@@ -2354,6 +2381,14 @@ uint32_t reposition_token;
 xdg_positioner* popup_positioner() {
     xdg_positioner* p = xdg_wm_base_create_positioner(wm);
     xdg_positioner_set_size(p, PBW, PBH);  // positioner works in surface pixels
+    if (popup_from_panel) {  // left of the panel, level with the tile that opened it
+        xdg_positioner_set_anchor_rect(p, 0, int(panel_anchor_y0 * S), 1, std::max(1, int((panel_anchor_y1 - panel_anchor_y0) * S)));
+        xdg_positioner_set_anchor(p, XDG_POSITIONER_ANCHOR_TOP_LEFT);
+        xdg_positioner_set_gravity(p, XDG_POSITIONER_GRAVITY_BOTTOM_LEFT);
+        xdg_positioner_set_constraint_adjustment(p, XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_Y);
+        xdg_positioner_set_offset(p, -int(cfg.popup_offset * S), 0);
+        return p;
+    }
     xdg_positioner_set_anchor_rect(p, int(popup_anchor.x0 * S), 0, std::max(1, int((popup_anchor.x1 - popup_anchor.x0) * S)), BH);
     xdg_positioner_set_anchor(p, XDG_POSITIONER_ANCHOR_BOTTOM);
     xdg_positioner_set_gravity(p, XDG_POSITIONER_GRAVITY_BOTTOM);
@@ -2374,10 +2409,12 @@ void popup_resize() {
     xdg_positioner_destroy(p);
 }
 
-void open_popup(Pop kind, const Hit& h, uint32_t serial) {
+void open_popup(Pop kind, const Hit& h, uint32_t serial, bool from_panel = false) {
     bool same = pop == kind;
     close_popup();
-    if (same || !wm || !lsurf) return;  // tapping the same module again closes it
+    zwlr_layer_surface_v1* parent = from_panel ? nlsurf : lsurf;
+    if (same || !wm || !parent) return;  // tapping the same module again closes it
+    popup_from_panel = from_panel;
     pop = kind;
     PW = kind == P_MUSIC ? cfg.music_w : kind == P_NOTIF ? cfg.notif_w : kind == P_BT ? cfg.bt_w : kind == P_AUDIO ? cfg.audio_w : kind == P_CAL ? 2 * cfg.popup_pad + 7 * cfg.cal_cell : kind == P_SYS ? cfg.sys_w : kind == P_TIME ? cfg.st_w : cfg.wifi_w;
     popup_anchor = h;
@@ -2391,7 +2428,7 @@ void open_popup(Pop kind, const Hit& h, uint32_t serial) {
     ppop = xdg_surface_get_popup(pxs, nullptr, p);
     xdg_positioner_destroy(p);
     xdg_popup_add_listener(ppop, &ppop_lis, nullptr);
-    zwlr_layer_surface_v1_get_popup(lsurf, ppop);
+    zwlr_layer_surface_v1_get_popup(parent, ppop);
     if (seat) xdg_popup_grab(ppop, seat, serial);  // grab: a click anywhere else closes it
     wl_surface_commit(psurf);
     if (kind == P_WIFI) { wifi_scan(); read_saved(); read_aps(); }
@@ -2409,6 +2446,359 @@ void open_popup(Pop kind, const Hit& h, uint32_t serial) {
     else if (kind == P_SYS) { proc_prev.clear(); tick_sys(); read_procs(); read_temps(); }
     else { read_pos(); ensure_art(); }
     dirty = true;
+}
+
+// ── side panel ───────────────────────────────────────────────────────────────
+enum NAct { NA_WIFI, NA_WIFI_MORE, NA_BT, NA_BT_MORE, NA_DND, NA_AWAKE, NA_GAME, NA_POWER, NA_VOL, NA_BRI, NA_PREV, NA_PLAY, NA_NEXT,
+            NA_CLEAR, NA_SETTINGS, NA_POWERMENU };
+struct NHit { double x0, y0, x1, y1; NAct act; };
+std::vector<NHit> nhits;
+struct { bool on = false, bri = false; double x0 = 0, x1 = 1; } ndrag;  // slider being dragged
+bool awake;                     // "Stay awake": nidle's idle lock / screen-off paused
+int64_t panel_t0;               // open time, for the slide-in
+pa_time_event* panel_timer;     // close after the pointer left
+void idle_pause_sync();
+void signal_named(const std::string& name, int sig);
+
+int panel_width() {  // % of the screen (the bar spans it), in logical units
+    return int(std::clamp(BW * theme.panel_width / 100.0 / S, cfg.panel_min_w, cfg.panel_max_w));
+}
+
+void vol_set(int pct) {
+    if (!pctx || sink_name.empty()) return;
+    pa_cvolume cv;
+    pa_cvolume_set(&cv, sink_cv.channels ? sink_cv.channels : 2, pa_volume_t(std::clamp(pct, 0, 100) * double(PA_VOLUME_NORM) / 100));
+    pa_operation_unref(pa_context_set_sink_volume_by_name(pctx, sink_name.c_str(), &cv, nullptr, nullptr));
+}
+
+void bri_set(int pct) {
+    if (!login || bl_max <= 0) return;
+    int v = std::clamp(bl_max * pct / 100, std::max(1, bl_max * cfg.bri_min / 100), bl_max);
+    try {
+        login->callMethod("SetBrightness").onInterface("org.freedesktop.login1.Session").withArguments(std::string("backlight"), bl_name, uint32_t(v));
+        set(bri, int(v * 100.0 / bl_max + 0.5));
+    } catch (const sdbus::Error& e) { fprintf(stderr, "nbar: brightness: %s\n", e.what()); }
+}
+
+void panel_close() {
+    if (!panel_open) return;
+    if (popup_from_panel) close_popup();
+    if (panel_timer) { api->time_free(panel_timer); panel_timer = nullptr; }
+    if (nlsurf) zwlr_layer_surface_v1_destroy(nlsurf);
+    if (nsurf) wl_surface_destroy(nsurf);
+    nlsurf = nullptr; nsurf = nullptr;
+    for (auto& b : nbufs) buf_free(b);
+    panel_open = nconfigured = ndrag.on = false;
+}
+
+const zwlr_layer_surface_v1_listener nlsurf_lis = {
+    .configure = [](void*, zwlr_layer_surface_v1* s, uint32_t serial, uint32_t w, uint32_t h) {
+        zwlr_layer_surface_v1_ack_configure(s, serial);
+        NBW = w; NBH = h; NW = int(w / S); NH = int(h / S); nconfigured = ndirty = true;
+    },
+    .closed = [](void*, zwlr_layer_surface_v1*) { panel_close(); },
+};
+
+void panel_open_now() {
+    if (panel_open || !lsh || !comp) return;
+    panel_open = true;
+    panel_t0 = mono_ms();
+    nsurf = wl_compositor_create_surface(comp);
+    nlsurf = zwlr_layer_shell_v1_get_layer_surface(lsh, nsurf, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "nbar-panel");
+    zwlr_layer_surface_v1_set_anchor(nlsurf, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM);
+    zwlr_layer_surface_v1_set_size(nlsurf, int(panel_width() * S), 0);
+    int g = int(cfg.panel_gap * S);
+    zwlr_layer_surface_v1_set_margin(nlsurf, g, g, g, 0);
+    zwlr_layer_surface_v1_set_exclusive_zone(nlsurf, 0);  // 0: placed below the bar
+    if (zwlr_layer_surface_v1_get_version(nlsurf) >= ZWLR_LAYER_SURFACE_V1_SET_KEYBOARD_INTERACTIVITY_SINCE_VERSION)
+        zwlr_layer_surface_v1_set_keyboard_interactivity(nlsurf, 2);  // on demand: Esc after a click closes it
+    zwlr_layer_surface_v1_add_listener(nlsurf, &nlsurf_lis, nullptr);
+    wl_surface_commit(nsurf);
+    read_bt();
+    read_notif_history();
+    ensure_art();
+    tick_sys();
+}
+
+void panel_toggle() { if (panel_open) panel_close(); else panel_open_now(); }
+
+void panel_close_later() {  // the pointer left: close unless it comes back (or is in a list the panel opened)
+    if (!panel_open) return;
+    timeval tv;
+    gettimeofday(&tv, nullptr);
+    tv.tv_usec += cfg.panel_leave_ms * 1000L;
+    tv.tv_sec += tv.tv_usec / 1000000;
+    tv.tv_usec %= 1000000;
+    auto cb = [](pa_mainloop_api* a, pa_time_event* e, const timeval*, void*) {
+        a->time_free(e);
+        panel_timer = nullptr;
+        extern wl_surface* ptr_surf;
+        if (ptr_surf != nsurf && !(popup_from_panel && pop != P_NONE)) panel_close();
+    };
+    if (panel_timer) api->time_restart(panel_timer, &tv);
+    else panel_timer = api->time_new(api, &tv, cb, nullptr);
+}
+
+void panel_stay() { if (panel_timer) { api->time_free(panel_timer); panel_timer = nullptr; } }
+
+// Hot corner: a tiny transparent overlay surface in the top-right corner; entering it opens the panel.
+const zwlr_layer_surface_v1_listener clsurf_lis = {
+    .configure = [](void*, zwlr_layer_surface_v1* s, uint32_t serial, uint32_t w, uint32_t h) {
+        zwlr_layer_surface_v1_ack_configure(s, serial);
+        Buf* b = get_buf(cbufs, std::max(1u, w), std::max(1u, h));
+        if (!b) return;
+        memset(b->data, 0, b->size);
+        wl_surface_attach(csurf, b->b, 0, 0);
+        wl_surface_damage_buffer(csurf, 0, 0, b->w, b->h);
+        wl_surface_commit(csurf);
+        b->busy = true;
+    },
+    .closed = [](void*, zwlr_layer_surface_v1*) {},
+};
+
+void corner_update() {  // follow theme panel.hot_corner
+    bool want = theme.panel_corner && lsh && comp;
+    if (want && !csurf) {
+        csurf = wl_compositor_create_surface(comp);
+        clsurf = zwlr_layer_shell_v1_get_layer_surface(lsh, csurf, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "nbar-corner");
+        zwlr_layer_surface_v1_set_anchor(clsurf, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+        zwlr_layer_surface_v1_set_size(clsurf, cfg.corner_px, cfg.corner_px);
+        zwlr_layer_surface_v1_set_exclusive_zone(clsurf, -1);
+        zwlr_layer_surface_v1_add_listener(clsurf, &clsurf_lis, nullptr);
+        wl_surface_commit(csurf);
+    } else if (!want && csurf) {
+        zwlr_layer_surface_v1_destroy(clsurf);
+        wl_surface_destroy(csurf);
+        clsurf = nullptr; csurf = nullptr;
+        for (auto& b : cbufs) buf_free(b);
+    }
+}
+
+double ease_out(double t) { return 1 - std::pow(1 - t, 3); }
+
+void draw_panel() {
+    ndirty = false;
+    if (!nconfigured || !nsurf) return;
+    Buf* b = get_buf(nbufs, NBW, NBH);
+    if (!b) { pending_draw = true; return; }
+    cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, NBW, NBH, NBW * 4);
+    cairo_t* cr = cairo_create(cs);
+    cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+    cairo_set_source_rgba(cr, 0, 0, 0, 0);
+    cairo_paint(cr);
+    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+    cairo_scale(cr, S, S);
+    double t = std::clamp((mono_ms() - panel_t0) / double(cfg.panel_anim_ms), 0.0, 1.0);
+    cairo_translate(cr, (1 - ease_out(t)) * NW, 0);  // slides in from the right
+    PangoLayout* L = pango_cairo_create_layout(cr);
+    pango_layout_set_ellipsize(L, PANGO_ELLIPSIZE_END);
+    nhits.clear();
+    auto card = [&](double x, double y, double w, double h, double r, uint32_t c, double a) { round_rect(cr, x, y, w, h, r); cairo_set_source_rgba(cr, (c >> 16 & 255) / 255.0, (c >> 8 & 255) / 255.0, (c & 255) / 255.0, a); cairo_fill(cr); };
+    auto text = [&](const std::string& m, double pt, bool bold, double x, double cy, uint32_t c, int align = 0, int maxw = -1) {
+        set_font(L, pt, bold);
+        auto [w, h] = layout(L, m, maxw);
+        show(cr, L, align == 1 ? x - w / 2.0 : align == 2 ? x - w : x, cy - h / 2.0, c);
+        return w;
+    };
+    auto circle = [&](double cx, double cy, double r, uint32_t c, double a) { cairo_new_sub_path(cr); cairo_arc(cr, cx, cy, r, 0, 2 * M_PI); cairo_set_source_rgba(cr, (c >> 16 & 255) / 255.0, (c >> 8 & 255) / 255.0, (c & 255) / 255.0, a); cairo_fill(cr); };
+
+    round_rect(cr, cfg.line_w / 2.0, cfg.line_w / 2.0, NW - cfg.line_w, NH - cfg.line_w, cfg.panel_radius);
+    cairo_set_source_rgba(cr, (pal.surface >> 16 & 255) / 255.0, (pal.surface >> 8 & 255) / 255.0, (pal.surface & 255) / 255.0, cfg.panel_bg_alpha);
+    cairo_fill_preserve(cr);
+    rgb(cr, pal.border);
+    cairo_set_line_width(cr, cfg.line_w);
+    cairo_stroke(cr);
+
+    double p = cfg.panel_pad, w = NW - 2 * p, y = p;
+    // header: clock, date, settings + power
+    time_t now = time(nullptr);
+    char tb[32], db[64];
+    strftime(tb, sizeof tb, txt.panel_time_fmt.c_str(), localtime(&now));
+    strftime(db, sizeof db, txt.panel_date_fmt.c_str(), localtime(&now));
+    text(tb, cfg.panel_time_pt, true, p, y + 16, pal.text);
+    text(esc(db), cfg.small_pt, false, p, y + 40, pal.muted);
+    for (int i = 0; i < 2; i++) {
+        double cx = NW - p - cfg.panel_btn_r - i * cfg.panel_btn_gap, cy = y + 24;
+        circle(cx, cy, cfg.panel_btn_r, pal.background, cfg.panel_card_alpha);
+        text(i ? txt.panel_settings : txt.panel_power, cfg.title_pt, false, cx, cy, i ? pal.text : pal.warn, 1);
+        nhits.push_back({cx - cfg.panel_btn_r, cy - cfg.panel_btn_r, cx + cfg.panel_btn_r, cy + cfg.panel_btn_r, i ? NA_SETTINGS : NA_POWERMENU});
+    }
+    y += cfg.panel_header_h;
+
+    // tiles
+    std::string bt_name;
+    for (auto& d : bt_devs) if (d.connected) { bt_name = d.name; break; }
+    int pi = power == "power-saver" ? 0 : power == "performance" ? 2 : 1;
+    struct Tile { std::string icon, title, sub; bool on; NAct act, more; bool has_more; };
+    std::vector<Tile> tiles = {
+        {wifi_on ? txt.wifi : txt.i_wifi_off, txt.t_wifi, !wifi_on ? txt.s_off : net_type == "wifi" ? net_name : txt.s_none, wifi_on, NA_WIFI, NA_WIFI_MORE, true},
+        {bt_powered ? txt.bt_on : txt.bt_off, txt.t_bt, bt_adapter.empty() ? txt.s_unavail : !bt_powered ? txt.s_off : bt_name.empty() ? txt.s_on : bt_name, bt_powered, NA_BT, NA_BT_MORE, !bt_adapter.empty()},
+        {dnd_on ? txt.i_dnd : txt.i_bell_on, txt.t_dnd, dnd_on ? txt.s_on : txt.s_off, dnd_on, NA_DND, NA_DND, false},
+        {awake ? txt.i_awake : txt.i_awake_off, txt.t_awake, awake ? txt.s_awake : txt.s_off, awake, NA_AWAKE, NA_AWAKE, false},
+        {txt.game, txt.t_game, game ? txt.s_on : txt.s_off, game, NA_GAME, NA_GAME, false},
+        {txt.i_power, txt.t_power, power.empty() ? txt.s_unavail : txt.profile_names[pi], pi == 2, NA_POWER, NA_POWER, false},
+    };
+    double tw = (w - cfg.tile_gap) / 2, th = cfg.tile_h;
+    for (size_t i = 0; i < tiles.size(); i++) {
+        Tile& tl = tiles[i];
+        double tx = p + (i % 2) * (tw + cfg.tile_gap), ty = y + (i / 2) * (th + cfg.tile_gap), cy = ty + th / 2;
+        card(tx, ty, tw, th, cfg.tile_radius, tl.on ? pal.accent : pal.background, tl.on ? 1 : cfg.panel_card_alpha);
+        uint32_t fg = tl.on ? pal.surface : pal.text, sub = tl.on ? pal.surface : pal.muted;
+        circle(tx + 26, cy, cfg.tile_icon_r, tl.on ? pal.surface : pal.border, tl.on ? 0.18 : 1);
+        text(tl.icon, cfg.title_pt, false, tx + 26, cy, fg, 1);
+        int tmax = int(tw - 50 - (tl.has_more ? cfg.tile_more_w : 10));
+        text("<b>" + esc(tl.title) + "</b>", cfg.popup_pt, true, tx + 50, cy - 8, fg, 0, tmax);
+        text(esc(tl.sub), cfg.small_pt, false, tx + 50, cy + 9, sub, 0, tmax);
+        double split = tl.has_more ? tx + tw - cfg.tile_more_w : tx + tw;
+        nhits.push_back({tx, ty, split, ty + th, tl.act});
+        if (tl.has_more) {
+            text(txt.more, cfg.popup_pt, false, tx + tw - cfg.tile_more_w / 2.0, cy, sub, 1);
+            nhits.push_back({split, ty, tx + tw, ty + th, tl.more});
+        }
+    }
+    y += 3 * (th + cfg.tile_gap) + cfg.tile_gap / 2.0;
+
+    // sliders
+    int rows = bl_max > 0 ? 2 : 1;
+    card(p, y, w, rows * cfg.slider_row_h + 8, cfg.card_radius, pal.background, cfg.panel_card_alpha);
+    for (int i = 0; i < rows; i++) {
+        bool is_vol = i == 0;
+        int v = std::max(0, is_vol ? vol : bri);
+        bool off = is_vol && muted;
+        double cy = y + 4 + cfg.slider_row_h / 2.0 + i * cfg.slider_row_h, x0 = p + 44, x1 = p + w - 50, r = cfg.vol_track_h / 2.0;
+        text(is_vol ? (muted ? txt.osd_muted : txt.vol) : txt.bri, cfg.title_pt, false, p + 22, cy, off ? pal.muted : pal.text, 1);
+        round_rect(cr, x0, cy - r, x1 - x0, cfg.vol_track_h, r);
+        rgb(cr, pal.border);
+        cairo_fill(cr);
+        round_rect(cr, x0, cy - r, std::max(2 * r, (x1 - x0) * std::min(v, 100) / 100.0), cfg.vol_track_h, r);
+        rgb(cr, off ? pal.muted : pal.accent);
+        cairo_fill(cr);
+        circle(x0 + (x1 - x0) * std::min(v, 100) / 100.0, cy, cfg.slider_knob, pal.text, 1);
+        text(std::to_string(v) + "%", cfg.small_pt, false, p + w - 14, cy, pal.muted, 2);
+        nhits.push_back({x0 - cfg.slider_knob, cy - cfg.slider_row_h / 2.0, x1 + cfg.slider_knob, cy + cfg.slider_row_h / 2.0, is_vol ? NA_VOL : NA_BRI});
+    }
+    y += rows * cfg.slider_row_h + 8 + cfg.tile_gap + 2;
+
+    // now playing
+    if (!mus.status.empty()) {
+        card(p, y, w, cfg.media_h, cfg.card_radius, pal.background, cfg.panel_card_alpha);
+        double ax = p + 12, ay = y + (cfg.media_h - cfg.panel_art) / 2.0;
+        cairo_save(cr);
+        round_rect(cr, ax, ay, cfg.panel_art, cfg.panel_art, cfg.card_radius / 1.6);
+        cairo_clip(cr);
+        if (art) {
+            double aw = cairo_image_surface_get_width(art), ah = cairo_image_surface_get_height(art), k = cfg.panel_art / std::min(aw, ah);
+            cairo_translate(cr, ax, ay);
+            cairo_scale(cr, k, k);
+            cairo_set_source_surface(cr, art, 0, 0);
+            cairo_paint(cr);
+        } else {
+            rgb(cr, pal.border);
+            cairo_paint(cr);
+        }
+        cairo_restore(cr);
+        if (!art) text(txt.i_music, cfg.title_pt, false, ax + cfg.panel_art / 2.0, ay + cfg.panel_art / 2.0, pal.muted, 1);
+        int tmax = int(w - 76 - 116);
+        text("<b>" + esc(mus.title) + "</b>", cfg.popup_pt, true, p + 76, y + cfg.media_h / 2.0 - 10, pal.text, 0, tmax);
+        text(esc(mus.artist), cfg.small_pt, false, p + 76, y + cfg.media_h / 2.0 + 9, pal.muted, 0, tmax);
+        std::string icons[3] = {txt.prev, mus.status == "Playing" ? txt.pause : txt.play, txt.next};
+        NAct acts[3] = {NA_PREV, NA_PLAY, NA_NEXT};
+        for (int i = 0; i < 3; i++) {
+            double cx = p + w - 92 + i * 38, cy = y + cfg.media_h / 2.0;
+            if (i == 1) circle(cx, cy, cfg.panel_btn_r, pal.accent, 1);
+            text(icons[i], cfg.title_pt, false, cx, cy, i == 1 ? pal.surface : pal.text, 1);
+            nhits.push_back({cx - 18, cy - 18, cx + 18, cy + 18, acts[i]});
+        }
+        y += cfg.media_h + cfg.tile_gap + 8;
+    }
+
+    // notifications, as many as fit above the footer
+    double footer_y = NH - p - cfg.footer_h;
+    text("<b>" + txt.p_notifs + "</b>", cfg.popup_pt, true, p + 4, y, pal.text);
+    if (!notif_hist.empty()) {
+        int cw = text(txt.p_clear, cfg.small_pt, false, p + w - 4, y, pal.accent, 2);
+        nhits.push_back({p + w - 4 - cw - 6, y - 10, p + w, y + 10, NA_CLEAR});
+    }
+    y += 16;
+    if (notif_hist.empty()) text(txt.p_no_notifs, cfg.small_pt, false, p + 4, y + 14, pal.muted);
+    int shown = 0;
+    for (auto& n : notif_hist) {
+        if (shown == cfg.panel_notifs || y + cfg.notif_card_h > footer_y - cfg.tile_gap) break;
+        card(p, y, w, cfg.notif_card_h, cfg.card_radius - 2, pal.background, cfg.panel_card_alpha);
+        double cy = y + cfg.notif_card_h / 2.0;
+        circle(p + 24, cy, cfg.notif_icon_r, pal.border, 1);
+        std::string initial = n.app.empty() ? "?" : std::string(1, char(toupper(n.app[0])));
+        text(esc(initial), cfg.small_pt, true, p + 24, cy, pal.text, 1);
+        int aw = text(fmt_ago(n.time), cfg.small_pt, false, p + w - 12, cy - 9, pal.muted, 2);
+        text("<b>" + esc(n.summary) + "</b>", cfg.popup_pt, true, p + 46, cy - 9, pal.text, 0, int(w - 46 - aw - 20));
+        text(esc(n.body), cfg.small_pt, false, p + 46, cy + 10, pal.muted, 0, int(w - 46 - 16));
+        y += cfg.notif_card_h + 8;
+        shown++;
+    }
+
+    // footer: battery, CPU, RAM, screen time
+    card(p, footer_y, w, cfg.footer_h, cfg.card_radius, pal.background, cfg.panel_card_alpha);
+    std::string fv[4] = {bat >= 0 ? std::to_string(bat) + "%" : "–", std::to_string(std::max(cpu_pct, 0)) + "%",
+                         std::to_string(std::max(mem_pct, 0)) + "%", st_total_text.empty() ? "0m" : st_total_text};
+    std::string fi[4] = {charging ? txt.charging : txt.battery[std::clamp(std::max(bat, 0) * int(txt.battery.size()) / 100, 0, int(txt.battery.size()) - 1)],
+                         txt.cpu, txt.mem, txt.st_icon};
+    std::string fl[4] = {txt.f_bat, txt.f_cpu, txt.f_ram, txt.f_today};
+    for (int i = 0; i < 4; i++) {
+        double cx = p + w / 8 + i * w / 4;
+        text(fi[i] + " <b>" + esc(fv[i]) + "</b>", cfg.popup_pt, true, cx, footer_y + cfg.footer_h / 2.0 - 6, pal.text, 1);
+        text(fl[i], cfg.small_pt * 0.9, false, cx, footer_y + cfg.footer_h / 2.0 + 11, pal.muted, 1);
+    }
+
+    g_object_unref(L);
+    cairo_destroy(cr);
+    cairo_surface_destroy(cs);
+    if (t < 1) {  // keep sliding: next frame when the compositor wants one
+        static const wl_callback_listener frame_lis = {.done = [](void*, wl_callback* cb, uint32_t) { wl_callback_destroy(cb); ndirty = true; }};
+        wl_callback_add_listener(wl_surface_frame(nsurf), &frame_lis, nullptr);
+    }
+    wl_surface_attach(nsurf, b->b, 0, 0);
+    wl_surface_damage_buffer(nsurf, 0, 0, NBW, NBH);
+    wl_surface_commit(nsurf);
+    b->busy = true;
+}
+
+void panel_drag(double x) {
+    if (!ndrag.on) return;
+    int v = int(std::lround(std::clamp((x - ndrag.x0) / (ndrag.x1 - ndrag.x0), 0.0, 1.0) * 100));
+    if (ndrag.bri) bri_set(v); else vol_set(v);
+}
+
+void panel_click(double x, double y, uint32_t serial) {
+    for (auto& h : nhits) {
+        if (x < h.x0 || x > h.x1 || y < h.y0 || y > h.y1) continue;
+        Hit anchor{0, 1, NONE, 0};
+        switch (h.act) {
+        case NA_WIFI: wifi_toggle(); break;
+        case NA_BT: bt_power(!bt_powered); break;
+        case NA_WIFI_MORE:
+        case NA_BT_MORE:
+            panel_anchor_y0 = h.y0;
+            panel_anchor_y1 = h.y1;
+            open_popup(h.act == NA_WIFI_MORE ? P_WIFI : P_BT, anchor, serial, true);
+            break;
+        case NA_DND: notif_call("SetDnd", !dnd_on); break;
+        case NA_AWAKE: awake = !awake; idle_pause_sync(); dirty = true; break;
+        case NA_GAME: game_toggle(); break;
+        case NA_POWER: power_cycle(); break;
+        case NA_VOL:
+        case NA_BRI:
+            ndrag = {true, h.act == NA_BRI, h.x0 + cfg.slider_knob, h.x1 - cfg.slider_knob};
+            panel_drag(x);
+            break;
+        case NA_PREV: mpris_call("Previous"); break;
+        case NA_PLAY: mpris_call("PlayPause"); break;
+        case NA_NEXT: mpris_call("Next"); break;
+        case NA_CLEAR: notif_call("Clear"); break;
+        case NA_SETTINGS: spawn(cfg.panel_settings_cmd.c_str()); panel_close(); break;
+        case NA_POWERMENU: spawn(cfg.panel_power_cmd.c_str()); panel_close(); break;
+        }
+        return;
+    }
 }
 
 // ── input ────────────────────────────────────────────────────────────────────
@@ -2453,6 +2843,7 @@ void popup_click() {
 }
 
 void bar_click(uint32_t button, uint32_t serial) {
+    panel_close();
     const Hit* h = hit_at(px);
     if (!h) return;
     switch (h->act) {
@@ -2475,17 +2866,30 @@ void bar_click(uint32_t button, uint32_t serial) {
 const wl_pointer_listener ptr_lis = {
     .enter = [](void*, wl_pointer*, uint32_t, wl_surface* s, wl_fixed_t x, wl_fixed_t y) {
         ptr_surf = s; px = wl_fixed_to_double(x) / S; py = wl_fixed_to_double(y) / S;
+        if (s && s == csurf && !game) panel_open_now();  // hot corner
+        if (s && s == nsurf) panel_stay();
     },
-    .leave = [](void*, wl_pointer*, uint32_t, wl_surface*) { if (seeking) seek_commit(); ptr_surf = nullptr; },
+    .leave = [](void*, wl_pointer*, uint32_t, wl_surface* s) {
+        if (seeking) seek_commit();
+        ptr_surf = nullptr;
+        if (s && s == nsurf && !ndrag.on) panel_close_later();
+    },
     .motion = [](void*, wl_pointer*, uint32_t, wl_fixed_t x, wl_fixed_t y) {
         px = wl_fixed_to_double(x) / S; py = wl_fixed_to_double(y) / S;
         if (seeking) seek_update(px);  // drag the progress bar
         vol_drag(px);                  // or a volume slider
+        if (ptr_surf && ptr_surf == nsurf) panel_drag(px);
     },
     .button = [](void*, wl_pointer*, uint32_t serial, uint32_t, uint32_t button, uint32_t st) {
-        if (st == WL_POINTER_BUTTON_STATE_RELEASED) { if (seeking) seek_commit(); vdrag.on = false; return; }
+        if (st == WL_POINTER_BUTTON_STATE_RELEASED) {
+            if (seeking) seek_commit();
+            vdrag.on = false;
+            if (ndrag.on) { ndrag.on = false; if (ptr_surf != nsurf) panel_close_later(); }
+            return;
+        }
         if (!ptr_surf) return;
-        if (ptr_surf == psurf) popup_click();
+        if (ptr_surf == nsurf) panel_click(px, py, serial);
+        else if (ptr_surf == psurf) popup_click();
         else if (ptr_surf == surf) bar_click(button, serial);
     },
     .axis = [](void*, wl_pointer*, uint32_t, uint32_t axis, wl_fixed_t v) {
@@ -2513,8 +2917,21 @@ const wl_pointer_listener ptr_lis = {
     .warp = [](void*, wl_pointer*, wl_fixed_t, wl_fixed_t) {},
 };
 
+wl_keyboard* kbd;
+const wl_keyboard_listener kbd_lis = {
+    .keymap = [](void*, wl_keyboard*, uint32_t, int32_t fd, uint32_t) { close(fd); },
+    .enter = [](void*, wl_keyboard*, uint32_t, wl_surface*, wl_array*) {},
+    .leave = [](void*, wl_keyboard*, uint32_t, wl_surface*) {},
+    .key = [](void*, wl_keyboard*, uint32_t, uint32_t, uint32_t key, uint32_t state) {
+        if (key == KEY_ESC && state == WL_KEYBOARD_KEY_STATE_PRESSED) panel_close();
+    },
+    .modifiers = [](void*, wl_keyboard*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {},
+    .repeat_info = [](void*, wl_keyboard*, int32_t, int32_t) {},
+};
+
 const wl_seat_listener seat_lis = {
     .capabilities = [](void*, wl_seat* s, uint32_t caps) {
+        if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && !kbd) { kbd = wl_seat_get_keyboard(s); wl_keyboard_add_listener(kbd, &kbd_lis, nullptr); }
         if ((caps & WL_SEAT_CAPABILITY_POINTER) && !ptr) { ptr = wl_seat_get_pointer(s); wl_pointer_add_listener(ptr, &ptr_lis, nullptr); }
         else if (!(caps & WL_SEAT_CAPABILITY_POINTER) && ptr) { wl_pointer_destroy(ptr); ptr = nullptr; }
     },
@@ -2563,6 +2980,8 @@ void theme_cb(pa_mainloop_api*, pa_io_event*, int fd, pa_io_event_flags_t, void*
     write_niri_theme();  // niri can't read theme.conf: keep its include in step, hand edits included
     niri_reload();
     if ((S != old_s || style != old_style) && !hidden) { destroy_surface(); create_surface(); }
+    if (S != old_s) panel_close();
+    corner_update();
     hide_osd();
     dirty = true;
 }
@@ -2709,6 +3128,15 @@ void signal_named(const std::string& name, int sig) {
 bool did_dnd, did_hide, did_pause, did_profile;
 std::string game_prev_power;
 
+// nidle is paused while "Stay awake" is on or game mode paused it (one switch, two reasons)
+bool nidle_paused;
+void idle_pause_sync() {
+    bool want = awake || (game && did_pause);
+    if (want == nidle_paused) return;
+    nidle_paused = want;
+    signal_named(cfg.idle_daemon, want ? SIGUSR1 : SIGUSR2);
+}
+
 void set_profile(const std::string& p) {
     if (!ppd || p.empty() || p == power) return;
     try { ppd->setProperty("ActiveProfile").onInterface(PPD).toValue(p); }
@@ -2727,14 +3155,14 @@ void game_toggle() {
         std::ofstream(file) << did_dnd << " " << did_hide << " " << did_pause << " " << did_profile << " " << game_prev_power << "\n";
         if (did_dnd) notif_call("SetDnd", true);
         if (did_profile) set_profile(theme.game_profile);
-        if (did_pause) signal_named(cfg.idle_daemon, SIGUSR1);
+        idle_pause_sync();
         if (did_hide) { hidden = true; destroy_surface(); }
     } else {
         if (did_dnd && dnd_on) notif_call("SetDnd", false);
         if (did_profile) set_profile(game_prev_power);
-        if (did_pause) signal_named(cfg.idle_daemon, SIGUSR2);
         if (did_hide && hidden) { hidden = false; create_surface(); }
         did_dnd = did_hide = did_pause = did_profile = false;
+        idle_pause_sync();
         unlink(file.c_str());
     }
     show_osd(OSD_GAME);
@@ -2768,6 +3196,7 @@ void signal_cb(pa_mainloop_api*, pa_io_event*, int fd, pa_io_event_flags_t, void
             if (bl_max > 0) set(bri, int(atoi(read_line(bl_dir + "/brightness").c_str()) * 100.0 / bl_max + 0.5));
             show_osd(OSD_BRI);
         } else if (int(si.ssi_signo) == SIGRTMIN + 2) game_toggle();
+        else if (int(si.ssi_signo) == SIGRTMIN + 3) panel_toggle();
         else pa_mainloop_quit(ml, 0);
     }
 }
@@ -2775,7 +3204,7 @@ void signal_cb(pa_mainloop_api*, pa_io_event*, int fd, pa_io_event_flags_t, void
 void tick_cb(pa_mainloop_api* a, pa_time_event* e, const timeval*, void*) {
     tick_misc();
     tick_net();
-    if (bar_shows("sysmon") || pop == P_SYS) tick_sys();
+    if (bar_shows("sysmon") || pop == P_SYS || panel_open) tick_sys();
     if (bt_stale) read_bt();  // signals arrived faster than bt_reread_ms
     if (pop == P_MUSIC) read_pos();  // MPRIS never signals Position, so poll it only while visible
     timeval tv;
@@ -2787,8 +3216,9 @@ void tick_cb(pa_mainloop_api* a, pa_time_event* e, const timeval*, void*) {
 // Runs before every poll: the single place that flushes D-Bus, redraws and sends to Wayland.
 int poll_func(pollfd* fds, unsigned long n, int timeout, void*) {
     bus_pump();
-    if (dirty) { draw(); if (pop != P_NONE) pdirty = true; }
+    if (dirty) { draw(); if (pop != P_NONE) pdirty = true; if (panel_open) ndirty = true; }
     if (pdirty) draw_popup();
+    if (ndirty) draw_panel();
     if (odirty) draw_osd();
     wl_display_dispatch_pending(dpy);
     wl_display_flush(dpy);
@@ -2847,7 +3277,7 @@ int main(int argc, char** argv) {
     signal(SIGCHLD, SIG_IGN);  // auto-reap spawned apps
     sigset_t ss;
     sigemptyset(&ss);
-    for (int s : {SIGUSR1, SIGUSR2, SIGTERM, SIGINT, SIGHUP, SIGRTMIN + 1, SIGRTMIN + 2}) sigaddset(&ss, s);
+    for (int s : {SIGUSR1, SIGUSR2, SIGTERM, SIGINT, SIGHUP, SIGRTMIN + 1, SIGRTMIN + 2, SIGRTMIN + 3}) sigaddset(&ss, s);
     sigprocmask(SIG_BLOCK, &ss, nullptr);
     int sfd = signalfd(-1, &ss, SFD_CLOEXEC);
 
@@ -2900,6 +3330,7 @@ int main(int argc, char** argv) {
 
     create_surface();
     game_recover();
+    corner_update();
     int ret = 0;
     pa_mainloop_run(ml, &ret);
     save_usage();

@@ -58,6 +58,8 @@ struct Strings {
     std::string theme_card = "Theme", mode = "Mode", mode_desc = "Also switches GTK apps";
     std::string modes[2] = {"Dark", "Light"};
     std::string accent = "Accent colour", accent_desc = "Highlights and active items";
+    std::string panel_card = "Side panel", panel_corner = "Open from the top-right corner", panel_corner_desc = "Or Mod+Shift+C";
+    std::string panel_width = "Width", panel_open = "Open now", panel_show = "Show", width_fmt = "%d %%";
     std::string fx_card = "Transitions", fx_speed = "Length", fx_speed_desc = "Each change picks one of the switched-on ones";
     std::string fx_all = "All", fx_none = "None", fx_pick = "Use", ms_fmt = "%.1f s";
     std::string fx_names[WALL_FX_COUNT] = {"Fade", "Slide left", "Slide right", "Slide up", "Slide down", "Circle", "Zoom in", "Blinds",
@@ -135,6 +137,7 @@ struct Config {
     std::vector<uint32_t> accents = {0x7aa2f7, 0xbb9af7, 0x7dcfff, 0x9ece6a, 0xe0af68, 0xff9e64, 0xf7768e, 0xc0caf5};
     std::vector<double> display_scales = {0.75, 1.0, 1.25, 1.5, 1.75, 2.0};
     std::vector<int> lock_minutes = {0, 1, 2, 3, 5, 10, 15, 30, 60};   // 0 = never
+    int panel_w_min = 20, panel_w_max = 35;  // side panel width slider, % of the screen
     int fx_ms_min = 300, fx_ms_max = 1500, fx_ms_step = 100;            // transition length slider
     int suspend_max = 10;                                               // battery suspend slider: 0 (never) .. this %
     std::vector<std::string> builtin_prefixes = {"eDP", "LVDS", "DSI"};
@@ -692,8 +695,19 @@ void page_display() {
 }
 
 void page_bar() {
-    double t = card(txt.bar_card, 1);
-    double r = label(t, txt.bar_style);
+    double t = card(txt.panel_card, 3);
+    double r = label(t, txt.panel_corner, txt.panel_corner_desc);
+    toggle(r, t, theme.panel_corner, [](bool on) { theme.panel_corner = on; commit(); });
+    double y = t + cfg.row_h;
+    r = label(y, txt.panel_width);
+    char b[16];
+    snprintf(b, sizeof b, txt.width_fmt.c_str(), theme.panel_width);
+    slider(r, y, theme.panel_width, cfg.panel_w_min, cfg.panel_w_max, 1, b, [](double v) { theme.panel_width = int(v); dirty = true; });
+    y += cfg.row_h;
+    r = label(y, txt.panel_open);
+    button(r, y, txt.panel_show, [] { niri_spawn({"pkill", "--signal", "SIGRTMIN+3", "-x", "nbar"}); running = false; }, true);
+    t = card(txt.bar_card, 1);
+    r = label(t, txt.bar_style);
     int s = 0;
     for (int i = 0; i < 3; i++) if (theme.bar_style == txt.style_keys[i]) s = i;
     segmented(r, t, {txt.styles[0], txt.styles[1], txt.styles[2]}, s, [](int i) { theme.bar_style = txt.style_keys[i]; commit(); });

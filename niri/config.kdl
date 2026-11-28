@@ -119,6 +119,7 @@ binds {
     Mod+Q hotkey-overlay-title="Hide / show bar" { spawn "pkill" "-USR1" "-x" "nbar"; }  // hide / show
     Mod+B hotkey-overlay-title="Change bar style" { spawn "pkill" "-USR2" "-x" "nbar"; }  // cycle style
     Mod+Shift+G hotkey-overlay-title="Game mode on / off" { spawn "pkill" "--signal" "SIGRTMIN+2" "-x" "nbar"; }  // DND, turbo, no idle lock
+    Mod+Shift+C hotkey-overlay-title="Side panel" { spawn "pkill" "--signal" "SIGRTMIN+3" "-x" "nbar"; }  // also the top-right corner
 
     // Apps
     Mod+Return hotkey-overlay-title="Terminal" { spawn "kitty"; }

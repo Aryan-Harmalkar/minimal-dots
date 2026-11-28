@@ -57,6 +57,8 @@ struct Theme {
     bool game_dnd = true, game_hide_bar = true, game_pause_idle = true;
     bool bat_warnings = true;              // low-battery notifications and on-screen warning (nbar)
     int bat_suspend = 3;                   // suspend at this % while discharging, 0 = never
+    bool panel_corner = true;              // side panel opens from the top-right hot corner (nbar)
+    int panel_width = 25;                  // side panel width, % of the screen
     std::map<std::string, OutputPref> outputs;  // by connector name
 };
 inline Theme theme;
@@ -149,6 +151,8 @@ inline void load_theme() {
         else if (k == "game.hide_bar") theme.game_hide_bar = yes(v);
         else if (k == "game.pause_idle") theme.game_pause_idle = yes(v);
         else if (k == "battery.warnings") theme.bat_warnings = yes(v);
+        else if (k == "panel.hot_corner") theme.panel_corner = yes(v);
+        else if (k == "panel.width_percent") theme.panel_width = std::clamp(atoi(v.c_str()), 15, 50);
         else if (k == "battery.suspend_percent") theme.bat_suspend = std::clamp(atoi(v.c_str()), 0, 50);
         else if (k == "bar.style") theme.bar_style = v;
         else if (k.rfind("bar.show.", 0) == 0) theme.bar_show[k.substr(9)] = yes(v);
@@ -208,7 +212,9 @@ inline bool save_theme() {
       << "game.hide_bar = " << (theme.game_hide_bar ? "true" : "false") << "\n"
       << "game.pause_idle = " << (theme.game_pause_idle ? "true" : "false") << "\n\n"
       << "battery.warnings = " << (theme.bat_warnings ? "true" : "false") << "\n"
-      << "battery.suspend_percent = " << theme.bat_suspend << "   # 0 = never\n\n";
+      << "battery.suspend_percent = " << theme.bat_suspend << "   # 0 = never\n\n"
+      << "panel.hot_corner = " << (theme.panel_corner ? "true" : "false") << "   # top-right corner opens the side panel\n"
+      << "panel.width_percent = " << theme.panel_width << "\n\n";
     for (auto& [name, op] : theme.outputs) {
         if (!op.mode.empty()) o << "output." << name << ".mode = " << op.mode << "\n";
         if (op.scale > 0) o << "output." << name << ".scale = " << op.scale << "\n";
