@@ -155,6 +155,7 @@ struct Config {
     int bat_sticky_from = 10;        // notifications at or below this stay until dismissed
     std::string idle_daemon = "nidle";  // paused (SIGUSR1) / resumed (SIGUSR2) by game mode
     std::string game_profile = "performance";
+    std::string game_file = "nbar-game";  // in $XDG_RUNTIME_DIR while game mode is on: what to restore
     int bat_suspend = 3;             // suspend at this % while discharging, 0 = never
     int bri_min = 1;                 // % floor so the screen never goes black
     std::string settings_cmd = "nm-connection-editor";
@@ -2720,6 +2721,7 @@ void game_toggle() {
         game_prev_dnd = dnd_on;
         game_prev_power = power;
         game_prev_hidden = hidden;
+        std::ofstream(runtime_dir() + "/" + cfg.game_file) << game_prev_dnd << " " << game_prev_hidden << " " << game_prev_power << "\n";
         if (!dnd_on) notif_call("SetDnd", true);
         set_profile(cfg.game_profile);
         signal_named(cfg.idle_daemon, SIGUSR1);
@@ -2729,9 +2731,18 @@ void game_toggle() {
         set_profile(game_prev_power);
         signal_named(cfg.idle_daemon, SIGUSR2);
         if (!game_prev_hidden && hidden) { hidden = false; create_surface(); }
+        unlink((runtime_dir() + "/" + cfg.game_file).c_str());
     }
     show_osd(OSD_GAME);
     dirty = true;
+}
+
+// A bar that died in game mode left DND / the profile / nidle as game mode set them: restore what was before.
+void game_recover() {
+    std::ifstream f(runtime_dir() + "/" + cfg.game_file);
+    if (!(f >> game_prev_dnd >> game_prev_hidden >> game_prev_power)) return;
+    game = true;
+    game_toggle();  // runs the "off" half: DND, profile, nidle back
 }
 
 void signal_cb(pa_mainloop_api*, pa_io_event*, int fd, pa_io_event_flags_t, void*) {
@@ -2883,6 +2894,7 @@ int main(int argc, char** argv) {
     api->time_new(api, &tv, tick_cb, nullptr);
 
     create_surface();
+    game_recover();
     int ret = 0;
     pa_mainloop_run(ml, &ret);
     save_usage();
