@@ -428,6 +428,7 @@ int play_main(const std::string& file, bool asleep) {
     prctl(PR_SET_PDEATHSIG, SIGTERM);  // goes with nwall, however it ends
     if (getppid() == 1) return 0;
     load_theme();
+    signal(SIGCHLD, SIG_DFL);  // nwall ignores it and exec keeps that: waitpid on the conversion would find nothing
     sigset_t ss;
     sigemptyset(&ss);
     for (int s : {SIGTERM, SIGINT, SIGHUP}) sigaddset(&ss, s);
