@@ -52,7 +52,7 @@ void main() {
         h += sin(d * 0.08 - age * 9.0) * ring * exp(-age * 1.1);
     }
     h += 0.25 * exp(-sq(distance(p, u_mouse) / 90.0));
-    gl_FragColor = vec4(col + u_accent * h * 0.55, 1.0);
+    gl_FragColor = vec4(col + u_accent * max(h, 0.0) * 0.6 - col * max(-h, 0.0) * 0.35, 1.0);  // troughs shade, never black
 }
 )";
 // aurora: drifting noise bands in the accent hue; the cursor bends them

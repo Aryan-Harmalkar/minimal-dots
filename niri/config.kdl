@@ -82,7 +82,6 @@ overview {
 // Wallpaper also shows behind the overview
 layer-rule {
     match namespace="^nwall$"
-    match namespace="^nlive$"
     place-within-backdrop true
 }
 
