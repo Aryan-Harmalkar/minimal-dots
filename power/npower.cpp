@@ -18,6 +18,8 @@
 #include <cerrno>
 #include <cstring>
 #include <ctime>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 #include <fcntl.h>
@@ -34,13 +36,13 @@
 using json = nlohmann::json;
 
 // ── config: every text, text size and pixel size lives here (colours: common/theme.hpp) ──
-enum Action { LOCK, SUSPEND, LOGOUT, REBOOT, POWEROFF, ACTION_COUNT };
+enum Action { LOCK, SUSPEND, RELOAD, LOGOUT, REBOOT, POWEROFF, ACTION_COUNT };
 
 struct Strings {
-    std::string labels[ACTION_COUNT] = {"Lock", "Suspend", "Log out", "Restart", "Shut down"};
-    std::string icons[ACTION_COUNT] = {"󰌾", "󰤄", "󰍃", "󰜉", "󰐥"};
-    std::string keys[ACTION_COUNT] = {"L", "S", "E", "R", "P"};  // shown under the labels
-    std::string confirm[ACTION_COUNT] = {"", "", "Press again to log out", "Press again to restart", "Press again to shut down"};
+    std::string labels[ACTION_COUNT] = {"Lock", "Suspend", "Restart dotfiles", "Log out", "Restart", "Shut down"};
+    std::string icons[ACTION_COUNT] = {"󰌾", "󰤄", "󰑓", "󰍃", "󰜉", "󰐥"};
+    std::string keys[ACTION_COUNT] = {"L", "S", "D", "E", "R", "P"};  // shown under the labels
+    std::string confirm[ACTION_COUNT] = {"", "", "", "Press again to log out", "Press again to restart", "Press again to shut down"};
 } txt;
 
 struct Config {
@@ -50,9 +52,12 @@ struct Config {
     int ring_w = 2;                    // selection ring
     double dim = 0.72;                 // background darkening (labels must stay readable on bright wallpapers)
     int confirm_s = 4;                 // seconds a dangerous action stays armed
-    xkb_keysym_t hotkeys[ACTION_COUNT] = {XKB_KEY_l, XKB_KEY_s, XKB_KEY_e, XKB_KEY_r, XKB_KEY_p};
-    bool needs_confirm[ACTION_COUNT] = {false, false, true, true, true};
+    xkb_keysym_t hotkeys[ACTION_COUNT] = {XKB_KEY_l, XKB_KEY_s, XKB_KEY_d, XKB_KEY_e, XKB_KEY_r, XKB_KEY_p};
+    bool needs_confirm[ACTION_COUNT] = {false, false, false, true, true, true};
     std::string locker = "nlock";  // niri finds it on $PATH
+    // "Restart dotfiles": niri reloads its config and these restart (found on $PATH, started through niri)
+    std::vector<std::string> daemons = {"nbar", "nwall", "nidle", "nclip", "nnotify"};
+    int stop_wait_ms = 2000;       // then SIGKILL whatever is still running
 } cfg;
 
 // ── actions ──────────────────────────────────────────────────────────────────
@@ -82,10 +87,36 @@ void logind(const char* method) {  // polkit allows these for the active session
     } catch (const sdbus::Error& e) { fprintf(stderr, "npower: %s: %s\n", method, e.what()); }
 }
 
+std::vector<pid_t> pids_named(const std::string& name) {
+    std::vector<pid_t> v;
+    for (auto& e : std::filesystem::directory_iterator("/proc")) {
+        pid_t pid = atoi(e.path().filename().c_str());
+        std::ifstream f(e.path() / "comm");
+        std::string comm;
+        if (pid > 0 && pid != getpid() && std::getline(f, comm) && comm == name) v.push_back(pid);
+    }
+    return v;
+}
+
+// Reload niri's config and restart the background programs, for when something got stuck.
+void restart_dotfiles() {
+    niri({{"Action", {{"LoadConfigFile", json::object()}}}});
+    for (auto& d : cfg.daemons) for (pid_t p : pids_named(d)) kill(p, SIGTERM);
+    for (int waited = 0; waited < cfg.stop_wait_ms; waited += 50) {
+        bool any = false;
+        for (auto& d : cfg.daemons) any = any || !pids_named(d).empty();
+        if (!any) break;
+        usleep(50000);
+    }
+    for (auto& d : cfg.daemons) for (pid_t p : pids_named(d)) kill(p, SIGKILL);
+    for (auto& d : cfg.daemons) niri({{"Action", {{"Spawn", {{"command", {d}}}}}}});
+}
+
 void run(Action a) {
     switch (a) {
     case LOCK: niri({{"Action", {{"Spawn", {{"command", {cfg.locker}}}}}}}); break;
     case SUSPEND: logind("Suspend"); break;  // nidle locks before the sleep goes through
+    case RELOAD: restart_dotfiles(); break;
     case LOGOUT: niri({{"Action", {{"Quit", {{"skip_confirmation", true}}}}}}); break;
     case REBOOT: logind("Reboot"); break;
     case POWEROFF: logind("PowerOff"); break;
@@ -335,7 +366,8 @@ const wl_registry_listener reg_lis = {
 
 void selftest() {
     armed = -1;
-    assert(press(LOCK, 100) && press(SUSPEND, 100));  // safe actions run at once
+    assert(press(LOCK, 100) && press(SUSPEND, 100) && press(RELOAD, 100));  // safe actions run at once
+    assert(pids_named("no-such-program-xyz").empty() && pids_named("npower").empty());  // never matches itself
     assert(!press(POWEROFF, 100) && armed == POWEROFF);  // first press only arms
     assert(press(POWEROFF, 100 + cfg.confirm_s));        // second press in time runs
     armed = -1;

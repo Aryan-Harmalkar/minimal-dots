@@ -88,6 +88,8 @@ Build: `cd launcher && make && make test && make install`. Needs librsvg, xkbcom
 
 Build: `cd power && make && make test && make install`.
 
+- Restart dotfiles (D): niri reloads its config, then nbar, nwall, nidle, nclip and nnotify are stopped (SIGTERM, SIGKILL
+  after 2 s) and started again through niri. For when something got stuck; the notification history is cleared.
 - `Ctrl+Alt+Delete`: dimmed overlay with Lock, Suspend, Log out, Restart, Shut down. Arrows/Tab/h, Enter or click;
   hotkeys L S E R P. Log out, restart and shut down need a second press within `cfg.confirm_s`. Esc, a background
   click or `Ctrl+Alt+Delete` again closes. Runs only while open.
