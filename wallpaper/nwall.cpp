@@ -1,7 +1,8 @@
 // nwall: wallpaper for niri-dots.
 //   nwall            daemon: draws the current wallpaper on the background layer, then idles
 //   nwall set FILE   switch wallpaper (starts the daemon if needed)
-//   nwall pick       thumbnail picker (Mod+T); a second Mod+T closes it
+//   nwall pick       thumbnail picker (Mod+T), Static and Live tabs; a second Mod+T closes it
+// A live wallpaper is a video: nwall shows a still frame of it (the poster) and starts nlive to play it on top.
 #include <cairo.h>
 #include <pango/pangocairo.h>
 #include <wayland-client.h>
@@ -36,18 +37,24 @@
 #include <sys/mman.h>
 #include <sys/signalfd.h>
 #include <sys/timerfd.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 namespace fs = std::filesystem;
 
 // ── config: every text, text size and pixel size lives here (colours: common/theme.hpp) ──
 struct Strings {
-    std::string title = "Wallpapers", empty = "No images in the wallpaper folders";
+    std::string title = "Wallpapers", empty = "No images in the wallpaper folders", empty_live = "No videos in the live wallpaper folders";
+    std::string tabs[2] = {"Static", "Live"}, live_off = "Live wallpapers are off in Settings > Wallpaper", sep = "  ·  ";
 } txt;
 
 struct Config {
     std::vector<std::string> dirs = {user_dir("PICTURES", "Pictures") + "/Wallpapers", home_dir() + "/Wallpapers"};
     std::vector<std::string> exts = {".jpg", ".jpeg", ".png"};
+    std::vector<std::string> live_dirs = {user_dir("VIDEOS", "Videos") + "/Wallpapers", user_dir("PICTURES", "Pictures") + "/Wallpapers/Live"};
+    std::vector<std::string> live_exts = {".mp4", ".webm", ".mkv", ".mov", ".gif"};
+    std::string player = "nlive";        // on $PATH
+    std::string posters = "nwall/posters";  // under $XDG_CACHE_HOME: one still frame per video
     std::string state = "nwall";         // under $XDG_STATE_HOME, holds "current" (nlock reads it)
     std::string thumbs = "nwall/thumbs"; // under $XDG_CACHE_HOME
     double title_pt = 12, name_pt = 9;
@@ -70,47 +77,70 @@ struct Config {
     double zoom_from = 0.08;  // zoom transition: the new picture starts this much bigger
     int blinds = 12;          // blinds transition: strip count
     int sel_w = 2, line_w = 1, mark = 8;  // selection border, panel border, current-wallpaper dot
+    double tab_pt = 10;
+    int tab_pad = 12, tab_h = 26, tab_radius = 8;
 } cfg;
 
 // ── shared helpers ───────────────────────────────────────────────────────────
 std::string state_file() { return state_home() + "/" + cfg.state + "/current"; }
+std::string live_file() { return state_home() + "/" + cfg.state + "/live"; }  // the video, only while one is chosen
 
 std::string lower(std::string s) {
     for (auto& c : s) c = std::tolower((unsigned char)c);
     return s;
 }
 
-std::vector<std::string> list_images() {
+bool has_ext(const std::string& p, const std::vector<std::string>& exts) {
+    return std::find(exts.begin(), exts.end(), lower(fs::path(p).extension())) != exts.end();
+}
+
+std::vector<std::string> list_files(const std::vector<std::string>& dirs, const std::vector<std::string>& exts) {
     std::vector<std::string> v;
-    for (auto& d : cfg.dirs) {
+    for (auto& d : dirs) {
         std::error_code ec;
-        for (auto& e : fs::directory_iterator(d, ec)) {
-            std::string ext = lower(e.path().extension());
-            if (e.is_regular_file() && std::find(cfg.exts.begin(), cfg.exts.end(), ext) != cfg.exts.end())
-                v.push_back(e.path());
-        }
+        for (auto& e : fs::directory_iterator(d, ec))
+            if (e.is_regular_file() && has_ext(e.path(), exts)) v.push_back(e.path());
     }
     std::sort(v.begin(), v.end());
     return v;
 }
+std::vector<std::string> list_images() { return list_files(cfg.dirs, cfg.exts); }
+std::vector<std::string> list_videos() { return list_files(cfg.live_dirs, cfg.live_exts); }
 
-std::string read_current() {
-    std::ifstream f(state_file());
+std::string read_line_of(const std::string& file) {
+    std::ifstream f(file);
     std::string p;
     std::getline(f, p);
     return p;
 }
+std::string read_current() { return read_line_of(state_file()); }
+std::string read_live() { return read_line_of(live_file()); }
 
-bool write_current(const std::string& p) {
+bool write_line_to(const std::string& file, const std::string& p) {
     std::error_code ec;
-    fs::create_directories(fs::path(state_file()).parent_path(), ec);
-    std::string tmp = state_file() + ".tmp";
+    fs::create_directories(fs::path(file).parent_path(), ec);
+    std::string tmp = file + ".tmp";
     {
         std::ofstream o(tmp);
         o << p << "\n";
         if (!o) return false;
     }
-    return rename(tmp.c_str(), state_file().c_str()) == 0;
+    return rename(tmp.c_str(), file.c_str()) == 0;
+}
+bool write_current(const std::string& p) { return write_line_to(state_file(), p); }
+
+// The video's still frame, made by nlive once and cached; "" if it cannot be made.
+std::string poster_for(const std::string& video) {
+    std::error_code ec;
+    auto t = fs::last_write_time(video, ec).time_since_epoch().count();
+    std::string out = cache_home() + "/" + cfg.posters + "/" + std::to_string(std::hash<std::string>{}(video + "|" + std::to_string(t))) + ".jpg";
+    if (fs::exists(out)) return out;
+    fs::create_directories(fs::path(out).parent_path(), ec);
+    char* argv[] = {cfg.player.data(), const_cast<char*>("poster"), const_cast<char*>(video.c_str()), out.data(), nullptr};
+    pid_t pid;
+    int st = 1;
+    if (posix_spawnp(&pid, cfg.player.c_str(), nullptr, nullptr, argv, environ) == 0) waitpid(pid, &st, 0);
+    return st == 0 && fs::exists(out) ? out : "";
 }
 
 std::string lock_path(const char* name) {
@@ -143,11 +173,18 @@ void start_daemon(const char* self) {
 }
 
 // Save the choice and tell the daemon (or start it).
+// A video becomes the live wallpaper with its poster as the still (lock screen and accent read that); a picture ends it.
 int set_wallpaper(const std::string& file, const char* self) {
     std::error_code ec;
     std::string p = fs::canonical(file, ec);
     if (ec || !fs::is_regular_file(p)) { fprintf(stderr, "nwall: no such file: %s\n", file.c_str()); return 1; }
-    if (!write_current(p)) { fprintf(stderr, "nwall: cannot write %s\n", state_file().c_str()); return 1; }
+    std::string still = p;
+    if (has_ext(p, cfg.live_exts)) {
+        still = poster_for(p);
+        if (still.empty()) { fprintf(stderr, "nwall: cannot read video: %s\n", p.c_str()); return 1; }
+        write_line_to(live_file(), p);
+    } else fs::remove(live_file(), ec);
+    if (!write_current(still)) { fprintf(stderr, "nwall: cannot write %s\n", state_file().c_str()); return 1; }
     pid_t holder = 0;
     int fd = take_lock("nwall.lock", &holder);
     if (fd >= 0) { close(fd); start_daemon(self); }  // nobody drawing yet
@@ -577,12 +614,34 @@ void load_choice() {
     write_current(wall_path);
 }
 
+// nlive plays the video above our still; it dies with us (PR_SET_PDEATHSIG).
+pid_t live_pid;
+std::string live_playing;
+
+void sync_live() {
+    load_theme();
+    std::string want = theme.live_enabled ? read_live() : "";
+    if (!want.empty() && !fs::is_regular_file(want)) want.clear();
+    if (live_pid > 0 && (want != live_playing || kill(live_pid, 0) != 0)) { kill(live_pid, SIGTERM); live_pid = 0; }
+    if (want.empty() || live_pid > 0) return;
+    char* argv[] = {cfg.player.data(), want.data(), nullptr};
+    posix_spawnattr_t a;
+    posix_spawnattr_init(&a);
+    sigset_t none;
+    sigemptyset(&none);
+    posix_spawnattr_setsigmask(&a, &none);
+    posix_spawnattr_setflags(&a, POSIX_SPAWN_SETSIGMASK);
+    if (posix_spawnp(&live_pid, cfg.player.c_str(), nullptr, &a, argv, environ) != 0) { perror("nwall: nlive"); live_pid = 0; }
+    else live_playing = want;
+    posix_spawnattr_destroy(&a);
+}
+
 int daemon_main() {
     pid_t holder = 0;
     if (take_lock("nwall.lock", &holder) == -1) return 0;  // already drawing
     sigset_t ss;
     sigemptyset(&ss);
-    for (int s : {SIGUSR1, SIGTERM, SIGINT, SIGHUP}) sigaddset(&ss, s);
+    for (int s : {SIGUSR1, SIGUSR2, SIGTERM, SIGINT, SIGHUP}) sigaddset(&ss, s);  // USR1: new wallpaper, USR2: live settings
     sigprocmask(SIG_BLOCK, &ss, nullptr);
     int sfd = signalfd(-1, &ss, SFD_CLOEXEC);
     signal(SIGCHLD, SIG_IGN);  // reap the cache process
@@ -596,22 +655,27 @@ int daemon_main() {
     zwlr_layer_surface_v1_set_exclusive_zone(lsurf, -1);  // reach under the bar too
     zwlr_layer_surface_v1_add_listener(lsurf, &lsurf_lis, nullptr);
     wl_surface_commit(surf);
+    wl_display_roundtrip(dpy);  // our surface first, so nlive's stacks above it
+    sync_live();
 
     // shortcut: one surface on the compositor's chosen output at scale 1, add per-output surfaces for multi-monitor/HiDPI
     run_loop(sfd, draw_wallpaper, [&] {
         signalfd_siginfo si;
         if (read(sfd, &si, sizeof si) != sizeof si) return;
-        if (si.ssi_signo == SIGUSR1) { load_choice(); dirty = true; }
+        if (si.ssi_signo == SIGUSR1) { load_choice(); dirty = true; sync_live(); }
+        else if (si.ssi_signo == SIGUSR2) sync_live();
         else running = false;
     });
+    if (live_pid > 0) kill(live_pid, SIGTERM);
     return 0;
 }
 
 // ── picker ───────────────────────────────────────────────────────────────────
-std::vector<std::string> imgs;
+std::vector<std::string> imgs, lists[2];  // imgs: the open tab's list (0 static, 1 live)
 std::map<int, cairo_surface_t*> thumbs;
-int sel, scroll, grid_y0;
-std::string current;
+int sel, scroll, grid_y0, tab;
+double tab_x[3], tab_y0;  // tab edges in the header, for clicks
+std::string current, current_live;
 const char* self_path;
 
 std::string thumb_file(const std::string& p) {
@@ -624,7 +688,9 @@ cairo_surface_t* thumb_for(int i) {
     if (auto it = thumbs.find(i); it != thumbs.end()) return it->second;
     std::string tf = thumb_file(imgs[i]);
     cairo_surface_t* s = load_image(tf);
-    if (!s && (s = to_cover(load_image(imgs[i], cfg.thumb_w), cfg.thumb_w, cfg.thumb_h))) {
+    // shortcut: the first open of the Live tab makes each poster in turn (~0.3 s a video), later opens use the cache.
+    std::string src = tab ? poster_for(imgs[i]) : imgs[i];
+    if (!s && !src.empty() && (s = to_cover(load_image(src, cfg.thumb_w), cfg.thumb_w, cfg.thumb_h))) {
         std::error_code ec;
         fs::create_directories(fs::path(tf).parent_path(), ec);
         cairo_surface_write_to_png(s, tf.c_str());  // shortcut: cache never shrinks, ~50 KB per wallpaper
@@ -663,16 +729,35 @@ void draw_picker() {
     pango_layout_set_ellipsize(L, PANGO_ELLIPSIZE_MIDDLE);
     int p = cfg.pad, tw, th;
     set_font(L, cfg.title_pt, true);
-    pango_layout_set_text(L, (txt.title + "  " + std::to_string(imgs.size())).c_str(), -1);
+    pango_layout_set_text(L, txt.title.c_str(), -1);
     pango_layout_get_pixel_size(L, &tw, &th);
     rgb(cr, pal.text);
     cairo_move_to(cr, p, p + (cfg.header_h - th) / 2.0);
     pango_cairo_show_layout(cr, L);
+    set_font(L, cfg.tab_pt, true);  // Static | Live, right-aligned; the open one filled
+    double tws[2];
+    for (int t = 0; t < 2; t++) {
+        pango_layout_set_text(L, (txt.tabs[t] + "  " + std::to_string(lists[t].size())).c_str(), -1);
+        pango_layout_get_pixel_size(L, &tw, &th);
+        tws[t] = tw + 2 * cfg.tab_pad;
+    }
+    tab_x[0] = W - p - tws[0] - tws[1];
+    tab_x[1] = tab_x[0] + tws[0];
+    tab_x[2] = tab_x[1] + tws[1];
+    tab_y0 = p + (cfg.header_h - cfg.tab_h) / 2.0;
+    for (int t = 0; t < 2; t++) {
+        if (t == tab) { round_rect(cr, tab_x[t], tab_y0, tws[t], cfg.tab_h, cfg.tab_radius); rgb(cr, pal.accent); cairo_fill(cr); }
+        pango_layout_set_text(L, (txt.tabs[t] + "  " + std::to_string(lists[t].size())).c_str(), -1);
+        pango_layout_get_pixel_size(L, &tw, &th);
+        rgb(cr, t == tab ? pal.surface : pal.muted);
+        cairo_move_to(cr, tab_x[t] + cfg.tab_pad, tab_y0 + (cfg.tab_h - th) / 2.0);
+        pango_cairo_show_layout(cr, L);
+    }
 
     grid_y0 = p + cfg.header_h;
     if (imgs.empty()) {
         set_font(L, cfg.name_pt);
-        pango_layout_set_text(L, txt.empty.c_str(), -1);
+        pango_layout_set_text(L, (tab ? txt.empty_live : txt.empty).c_str(), -1);
         rgb(cr, pal.muted);
         cairo_move_to(cr, p, grid_y0);
         pango_cairo_show_layout(cr, L);
@@ -688,7 +773,7 @@ void draw_picker() {
             if (cairo_surface_t* t = thumb_for(i)) { cairo_set_source_surface(cr, t, x, y); cairo_paint(cr); }
             else { rgb(cr, pal.border); cairo_paint(cr); }
             cairo_restore(cr);
-            if (imgs[i] == current) {
+            if (tab ? imgs[i] == current_live : current_live.empty() && imgs[i] == current) {
                 rgb(cr, pal.accent);
                 cairo_arc(cr, x + cfg.thumb_w - 2 * cfg.mark, y + 2 * cfg.mark, cfg.mark / 2.0, 0, 2 * M_PI);
                 cairo_fill(cr);
@@ -701,10 +786,12 @@ void draw_picker() {
                 cairo_stroke(cr);
             }
         }
-    if (sel < int(imgs.size())) {
+    std::string foot = sel < int(imgs.size()) ? fs::path(imgs[sel]).filename().string() : "";
+    if (tab && !theme.live_enabled) foot += (foot.empty() ? "" : txt.sep) + txt.live_off;
+    if (!foot.empty()) {
         set_font(L, cfg.name_pt);
         pango_layout_set_width(L, (W - 2 * p) * PANGO_SCALE);
-        pango_layout_set_text(L, fs::path(imgs[sel]).filename().c_str(), -1);
+        pango_layout_set_text(L, foot.c_str(), -1);
         pango_layout_get_pixel_size(L, &tw, &th);
         rgb(cr, pal.muted);
         cairo_move_to(cr, p, H - p - cfg.footer_h + (cfg.footer_h - th) / 2.0);
@@ -725,6 +812,17 @@ void move_sel(int d) {
     int row = sel / cfg.cols;
     if (row < scroll) scroll = row;
     if (row >= scroll + cfg.rows) scroll = row - cfg.rows + 1;
+    dirty = true;
+}
+
+void open_tab(int t) {
+    for (auto& [i, sf] : thumbs) if (sf) cairo_surface_destroy(sf);
+    thumbs.clear();
+    tab = t;
+    imgs = lists[t];
+    sel = scroll = 0;
+    const std::string& cur = t ? current_live : current;
+    if (auto it = std::find(imgs.begin(), imgs.end(), cur); it != imgs.end()) move_sel(int(it - imgs.begin()));
     dirty = true;
 }
 
@@ -751,8 +849,9 @@ void handle_key(uint32_t code) {
     switch (xkb_state_key_get_one_sym(kstate, code)) {
     case XKB_KEY_Escape: case XKB_KEY_q: running = false; break;
     case XKB_KEY_Return: case XKB_KEY_KP_Enter: case XKB_KEY_space: choose(sel); break;
-    case XKB_KEY_Left: case XKB_KEY_h: case XKB_KEY_ISO_Left_Tab: move_sel(-1); break;
-    case XKB_KEY_Right: case XKB_KEY_l: case XKB_KEY_Tab: move_sel(1); break;
+    case XKB_KEY_Tab: case XKB_KEY_ISO_Left_Tab: open_tab(!tab); break;
+    case XKB_KEY_Left: case XKB_KEY_h: move_sel(-1); break;
+    case XKB_KEY_Right: case XKB_KEY_l: move_sel(1); break;
     case XKB_KEY_Up: case XKB_KEY_k: move_sel(-cfg.cols); break;
     case XKB_KEY_Down: case XKB_KEY_j: move_sel(cfg.cols); break;
     case XKB_KEY_Page_Up: move_sel(-cfg.cols * cfg.rows); break;
@@ -812,7 +911,9 @@ const wl_pointer_listener ptr_lis = {
         if (int i = hit(px, py); i >= 0 && i != sel) { sel = i; dirty = true; }
     },
     .button = [](void*, wl_pointer*, uint32_t, uint32_t, uint32_t button, uint32_t st) {
-        if (st == WL_POINTER_BUTTON_STATE_PRESSED && button == BTN_LEFT) choose(hit(px, py));
+        if (st != WL_POINTER_BUTTON_STATE_PRESSED || button != BTN_LEFT) return;
+        if (py >= tab_y0 && py <= tab_y0 + cfg.tab_h && px >= tab_x[0] && px <= tab_x[2]) open_tab(px >= tab_x[1]);
+        else choose(hit(px, py));
     },
     .axis = [](void*, wl_pointer*, uint32_t, uint32_t axis, wl_fixed_t v) {
         if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL) move_sel(wl_fixed_to_double(v) > 0 ? cfg.cols : -cfg.cols);
@@ -846,9 +947,11 @@ int picker_main() {
     load_theme();
     S = ui_scale("wallpaper");
     if (!connect_wayland()) return 1;
-    imgs = list_images();
+    lists[0] = list_images();
+    lists[1] = list_videos();
     current = read_current();
-    if (auto it = std::find(imgs.begin(), imgs.end(), current); it != imgs.end()) move_sel(int(it - imgs.begin()));
+    current_live = read_live();
+    open_tab(!current_live.empty());  // opens on the kind of wallpaper in use
 
     surf = wl_compositor_create_surface(comp);
     lsurf = zwlr_layer_shell_v1_get_layer_surface(lsh, surf, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "nwall-pick");
@@ -878,6 +981,15 @@ void selftest() {
     grid_y0 = 100;
     assert(hit(cfg.pad + 1, grid_y0 + 1) == 0 && hit(cfg.pad + cfg.thumb_w + cfg.gap + 1, grid_y0 + 1) == 1);
     assert(hit(0, 0) == -1);
+    assert(has_ext("/a/b.MP4", cfg.live_exts) && !has_ext("/a/b.png", cfg.live_exts) && has_ext("x.JPG", cfg.exts));
+    lists[0] = {"a.png", "b.png"};
+    lists[1] = {"c.mp4"};
+    current = "b.png";
+    current_live = "c.mp4";
+    open_tab(0);
+    assert(tab == 0 && imgs.size() == 2 && sel == 1);
+    open_tab(1);
+    assert(tab == 1 && imgs.size() == 1 && sel == 0);
     cairo_surface_t* t = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 100, 100);  // 70 % grey, 30 % orange
     cairo_t* c = cairo_create(t);
     cairo_set_source_rgb(c, 0.5, 0.5, 0.5);

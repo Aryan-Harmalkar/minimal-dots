@@ -53,6 +53,12 @@ struct Theme {
     std::vector<std::string> wall_fx;      // wallpaper transitions picked from at random; empty = all
     bool wall_fx_none = false;             // the user switched every transition off: change instantly
     int wall_fx_ms = 700;                  // transition length
+    // live (video) wallpaper, played by nlive
+    bool live_enabled = true;
+    std::string live_pause = "maximized";  // never | maximized | any: pause while a window covers the screen / any is open
+    bool live_pause_battery = true;
+    std::string live_scaling = "fill";     // fill | fit | stretch
+    bool live_hwdec = true;                // decode on the GPU
     std::string game_profile = "performance";  // game mode (nbar)
     bool game_dnd = true, game_hide_bar = true, game_pause_idle = true;
     bool bat_warnings = true;              // low-battery notifications and on-screen warning (nbar)
@@ -174,6 +180,11 @@ inline void load_theme() {
             }
         }
         else if (k == "wallpaper.transition_ms") theme.wall_fx_ms = std::clamp(atoi(v.c_str()), 100, 3000);
+        else if (k == "live.enabled") theme.live_enabled = yes(v);
+        else if (k == "live.pause") theme.live_pause = v;
+        else if (k == "live.pause_on_battery") theme.live_pause_battery = yes(v);
+        else if (k == "live.scaling") theme.live_scaling = v;
+        else if (k == "live.hwdec") theme.live_hwdec = yes(v);
         else if (k == "game.profile") theme.game_profile = v;
         else if (k == "game.dnd") theme.game_dnd = yes(v);
         else if (k == "game.hide_bar") theme.game_hide_bar = yes(v);
@@ -251,6 +262,11 @@ inline bool save_theme() {
     else for (size_t i = 0; i < theme.wall_fx.size(); i++) o << (i ? "," : "") << theme.wall_fx[i];
     o << "   # all | none | comma list\n"
       << "wallpaper.transition_ms = " << theme.wall_fx_ms << "\n\n"
+      << "live.enabled = " << (theme.live_enabled ? "true" : "false") << "\n"
+      << "live.pause = " << theme.live_pause << "   # never | maximized | any\n"
+      << "live.pause_on_battery = " << (theme.live_pause_battery ? "true" : "false") << "\n"
+      << "live.scaling = " << theme.live_scaling << "   # fill | fit | stretch\n"
+      << "live.hwdec = " << (theme.live_hwdec ? "true" : "false") << "\n\n"
       << "game.profile = " << theme.game_profile << "   # power-saver | balanced | performance\n"
       << "game.dnd = " << (theme.game_dnd ? "true" : "false") << "\n"
       << "game.hide_bar = " << (theme.game_hide_bar ? "true" : "false") << "\n"

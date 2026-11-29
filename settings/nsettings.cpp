@@ -141,6 +141,13 @@ struct Strings {
                                          "Brightness", "Network", "Bluetooth", "Notifications", "Digital wellbeing", "Game mode", "Power mode", "Battery"};
     // wallpaper
     std::string wall_card = "Current wallpaper", change_wall = "Change…", no_wall = "No wallpaper set";
+    std::string live_card = "Live wallpaper", live_on = "Live wallpapers", live_on_desc = "Play videos picked in the Live tab (Mod+T)";
+    std::string live_pause = "Pause when", live_pause_desc = "Stops decoding while covered";
+    std::vector<std::string> live_pause_opts = {"Never", "Maximized", "Any window"};
+    std::string live_battery = "Pause on battery", live_battery_desc = "Shows the still frame until you plug in";
+    std::string live_scaling = "Scaling", live_scaling_desc = "Fill crops the edges, Fit keeps them";
+    std::vector<std::string> live_scaling_opts = {"Fill", "Fit", "Stretch"};
+    std::string live_hwdec = "Hardware decoding", live_hwdec_desc = "Decode on the GPU (least CPU); turn off if the video glitches";
     // notifications
     std::string notif_card = "Notifications", dnd = "Do not disturb", dnd_desc = "Only critical notifications appear";
     std::string history = "History", history_fmt = "%u notifications", clear = "Clear";
@@ -272,7 +279,7 @@ uint32_t notif_count = 0;
 std::unique_ptr<sdbus::IConnection> sbus;
 std::unique_ptr<sdbus::IProxy> notifd;
 cairo_surface_t* wall_preview;
-std::string wall_path;
+std::string wall_path, wall_live;  // the still nwall shows; the video while a live wallpaper is chosen
 
 bool is_builtin(const std::string& n) {
     for (auto& p : cfg.builtin_prefixes) if (n.starts_with(p)) return true;
@@ -344,6 +351,9 @@ void notif_call(const char* method, bool arg = false) {
 void read_wallpaper(int w, int h) {
     std::ifstream f(state_home() + "/nwall/current");
     std::getline(f, wall_path);
+    std::ifstream lf(state_home() + "/nwall/live");
+    wall_live.clear();
+    std::getline(lf, wall_live);
     if (wall_preview) cairo_surface_destroy(wall_preview);
     wall_preview = wall_path.empty() ? nullptr : to_cover(load_image(wall_path, w), w, h);
 }
@@ -462,13 +472,12 @@ void segmented(double right, double y, const std::vector<std::string>& opts, int
     round_rect(cr, x, sy, total, cfg.seg_h, cfg.seg_h / 2.0);
     fill(pal.border, 0.6);
     double cx = x;
-    bool all_off = true;
+    bool all_off = disabled.size() >= opts.size() && std::find(disabled.begin(), disabled.end(), false) == disabled.end();
     for (size_t i = 0; i < opts.size(); i++) {
         bool off = i < disabled.size() && disabled[i];
-        all_off = all_off && off;
         if (int(i) == sel) {
             round_rect(cr, cx + 2, sy + 2, ws[i] - 4, cfg.seg_h - 4, (cfg.seg_h - 4) / 2.0);
-            fill(pal.accent);
+            fill(all_off ? pal.muted : pal.accent);
         }
         set_font(L, cfg.value_pt, int(i) == sel);
         text(cx + ws[i] / 2.0, sy, cfg.seg_h, opts[i], int(i) == sel ? pal.surface : off ? pal.muted : pal.text, 1);
@@ -806,8 +815,30 @@ void page_wallpaper() {
     }
     cairo_restore(cr);
     double y = py + cfg.preview_h;
-    double r = label(y, wall_path.empty() ? txt.no_wall : fs::path(wall_path).filename().string());
+    double r = label(y, wall_path.empty() ? txt.no_wall : fs::path(wall_live.empty() ? wall_path : wall_live).filename().string());
     button(r, y, txt.change_wall, [] { niri_spawn({"nwall", "pick"}); running = false; }, true);
+
+    // live wallpaper: everything below the switch greys out while it is off
+    t = card(txt.live_card, 5);
+    bool off = !theme.live_enabled;
+    r = label(t, txt.live_on, txt.live_on_desc);
+    toggle(r, t, theme.live_enabled, [](bool on) { theme.live_enabled = on; commit(); niri_spawn({"pkill", "-USR2", "-x", "nwall"}); });
+    y = t + cfg.row_h;
+    r = label(y, txt.live_pause, txt.live_pause_desc, off);
+    int pi = theme.live_pause == "never" ? 0 : theme.live_pause == "any" ? 2 : 1;
+    segmented(r, y, txt.live_pause_opts, pi, [](int i) { theme.live_pause = i == 0 ? "never" : i == 2 ? "any" : "maximized"; commit(); },
+              std::vector<bool>(3, off));
+    y += cfg.row_h;
+    r = label(y, txt.live_battery, txt.live_battery_desc, off);
+    toggle(r, y, theme.live_pause_battery, [](bool on) { theme.live_pause_battery = on; commit(); }, off);
+    y += cfg.row_h;
+    r = label(y, txt.live_scaling, txt.live_scaling_desc, off);
+    int si = theme.live_scaling == "fit" ? 1 : theme.live_scaling == "stretch" ? 2 : 0;
+    segmented(r, y, txt.live_scaling_opts, si, [](int i) { theme.live_scaling = i == 1 ? "fit" : i == 2 ? "stretch" : "fill"; commit(); },
+              std::vector<bool>(3, off));
+    y += cfg.row_h;
+    r = label(y, txt.live_hwdec, txt.live_hwdec_desc, off);
+    toggle(r, y, theme.live_hwdec, [](bool on) { theme.live_hwdec = on; commit(); }, off);
 
     int rows = (WALL_FX_COUNT + 1) / 2;
     t = card(txt.fx_card, rows + 2);

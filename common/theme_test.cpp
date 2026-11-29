@@ -27,6 +27,9 @@ int main() {
     theme.accent_auto = true;
     theme.wall_fx = {"fade", "doors"};
     theme.wall_fx_ms = 450;
+    theme.live_enabled = false;
+    theme.live_pause = "any";
+    theme.live_scaling = "fit";
     theme.game_profile = "balanced";
     theme.game_hide_bar = false;
     theme.bat_suspend = 0;
@@ -45,7 +48,7 @@ int main() {
     assert(theme.mode == "light" && pal.surface == light_palette.surface && pal.accent == 0xbb9af7);
     assert(theme.outputs["HDMI-A-1"].mode == "2560x1440@59.951" && theme.outputs["HDMI-A-1"].position == "1920,0");
     assert(!bar_shows("data") && bar_shows("clock") && theme.idle_lock_min == 10 && theme.idle_screen_off_min == 3 && theme.accent_auto);
-    assert(wall_fx_on("doors") && !wall_fx_on("clock") && theme.wall_fx_ms == 450 && theme.game_profile == "balanced" && !theme.game_hide_bar && theme.bat_suspend == 0);
+    assert(wall_fx_on("doors") && !wall_fx_on("clock") && theme.wall_fx_ms == 450 && !theme.live_enabled && theme.live_pause == "any" && theme.live_scaling == "fit" && theme.game_profile == "balanced" && !theme.game_hide_bar && theme.bat_suspend == 0);
     assert(!panel_shows("media") && panel_shows("wifi") && theme.panel_notifs == 5);
     assert(theme.ov_pos == "custom" && theme.ov_x == 40 && theme.ov_style == "pills" && theme.ov_alpha == 60 && overlay_shows("net") && !overlay_shows("cpu") && overlay_shows("gpu") && !overlay_shows("battery"));
     theme.wall_fx.clear();

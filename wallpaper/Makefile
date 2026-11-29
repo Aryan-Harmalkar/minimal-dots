@@ -7,8 +7,16 @@ CXXFLAGS ?= -O2 -pipe
 CXXFLAGS += -std=c++20 -Wall -Wextra -Wno-missing-field-initializers -I../common -Ibuild $(shell pkg-config --cflags $(PKGS))
 LDLIBS   := $(shell pkg-config --libs $(PKGS))
 
+all: nwall nlive
+
 nwall: nwall.cpp $(wildcard ../common/*.hpp) build/wlr-layer-shell-unstable-v1-client-protocol.h build/proto.o
 	$(CXX) $(CXXFLAGS) -o $@ nwall.cpp build/proto.o $(LDLIBS)
+
+# the live wallpaper player: libmpv into EGL, its own process so nwall stays small
+# libmpv: headers only, nlive dlopens it when a video plays
+LIVE_PKGS := wayland-client wayland-egl egl nlohmann_json
+nlive: nlive.cpp $(wildcard ../common/*.hpp) build/wlr-layer-shell-unstable-v1-client-protocol.h build/proto.o
+	$(CXX) $(CXXFLAGS) $(shell pkg-config --cflags $(LIVE_PKGS) mpv) -o $@ nlive.cpp build/proto.o $(shell pkg-config --libs $(LIVE_PKGS))
 
 build/wlr-layer-shell-unstable-v1-client-protocol.h: $(PROTO)
 	mkdir -p build && wayland-scanner client-header $< $@
@@ -22,13 +30,15 @@ build/proto.o: $(PROTO)
 	$(CC) -O2 -c build/xdg-shell.c -o build/xs.o
 	ld -r build/ls.o build/xs.o -o $@
 
-test: nwall
+test: nwall nlive
 	./nwall --selftest
+	./nlive --selftest
 
-install: nwall
+install: nwall nlive
 	install -Dm755 nwall $(DESTDIR)$(PREFIX)/bin/nwall
+	install -Dm755 nlive $(DESTDIR)$(PREFIX)/bin/nlive
 
 clean:
-	rm -rf build nwall
+	rm -rf build nwall nlive
 
-.PHONY: test install clean
+.PHONY: all test install clean

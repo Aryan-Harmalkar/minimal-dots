@@ -33,6 +33,8 @@ Arch packages (other distros: the same libraries under their names):
         playerctl brightnessctl networkmanager bluez power-profiles-daemon kitty
     # optional: the "Wi-Fi settings" / "Bluetooth settings" buttons in the bar popups
     sudo pacman -S --needed nm-connection-editor blueman
+    # optional: live wallpapers (nlive; libmpv is opened only when a video plays). VA-API: mesa (AMD/Intel)
+    sudo pacman -S --needed mpv
 
 Then, from the repo root:
 
@@ -155,6 +157,15 @@ Build: `cd wallpaper && make && make test && make install`.
 - `Mod+T` opens the picker (thumbnail grid of `cfg.dirs`: ~/Pictures/Wallpapers, ~/Wallpapers). Arrows/hjkl,
   Enter or click sets it, Esc / Mod+T closes. Thumbnails cached in `~/.cache/nwall/thumbs`.
 - `nwall set FILE` switches from scripts.
+- Live wallpapers: the picker's Live tab (Tab or click switches) lists videos (mp4, webm, mkv, mov, gif) in
+  `cfg.live_dirs` (~/Videos/Wallpapers, ~/Pictures/Wallpapers/Live). Choosing one makes a still frame (poster, cached in
+  `~/.cache/nwall/posters`) that nwall draws as usual (lock screen and accent use it) and writes the video to
+  `~/.local/state/nwall/live`; nwall then starts `nlive` on top. A picture ends it.
+- `nlive` (wallpaper/nlive.cpp): libmpv drawing into an EGL surface, silent, looped, VA-API decoding with frames shared
+  with GL (no CPU copies). It uses Mesa's EGL only (probing NVIDIA's wakes a sleeping dGPU) and VA-API only (probing
+  CUDA does too). Pauses while a window is maximized / any window is open / on battery (Settings > Wallpaper > Live
+  wallpaper, greyed out while off). Paused 30 s, it re-executes itself without libmpv loaded (~1 MB instead of ~105 MB)
+  and resumes at the same spot when uncovered. Measured at 1080p30: ~4.6 % of one core and ~2 % GPU while visible.
 
 Accent from wallpaper (Settings > Appearance, `accent.auto`): on every wallpaper change nwall picks the image's most
 present vivid colour (hue histogram weighted by saturation x brightness), brightens it for dark mode or darkens it for
