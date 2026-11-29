@@ -17,6 +17,7 @@
 #include "font.hpp"
 #include "theme.hpp"
 #include "battery.hpp"
+#include "fps.hpp"
 #include "kbd.hpp"
 #include "session.hpp"
 #include "wellbeing.hpp"
@@ -3173,6 +3174,7 @@ wl_buffer* fps_buffer;
 uint32_t fps_fmt, fps_w, fps_h, fps_stride;
 int fps_frames, fps_value = -1;
 int64_t fps_since;
+uint64_t fps_game;  // libnfps's frame counter at the last tick
 bool fps_on;
 
 void fps_request();
@@ -3262,10 +3264,16 @@ void ov_tick() {
         v.push_back({txt.ov_time, b, cfg.ov_sample_time});
     }
     if (overlay_shows("net")) v.push_back({txt.ov_net, txt.down + fmt_short(rate_rx) + " " + txt.up + fmt_short(rate_tx), cfg.ov_sample_net});
-    fps_set(overlay_shows("fps"));
-    if (fps_on) {
-        int64_t now = mono_ms();
-        if (now > fps_since) fps_value = int(std::lround(fps_frames * 1000.0 / (now - fps_since)));
+    // A game started with nfps counts its own frames (above the refresh rate too); otherwise count the screen's.
+    bool want_fps = overlay_shows("fps");
+    uint64_t game = want_fps ? fps_counter_read() : 0;
+    bool in_game = fps_game && game > fps_game;
+    int64_t now = mono_ms();
+    if (in_game && now > fps_since) fps_value = int(std::lround((game - fps_game) * 1000.0 / (now - fps_since)));
+    fps_game = game;
+    fps_set(want_fps && !in_game);
+    if (want_fps) {
+        if (fps_on && now > fps_since) fps_value = int(std::lround(fps_frames * 1000.0 / (now - fps_since)));
         fps_frames = 0;
         fps_since = now;
         snprintf(b, sizeof b, txt.ov_fps_fmt.c_str(), std::max(fps_value, 0));

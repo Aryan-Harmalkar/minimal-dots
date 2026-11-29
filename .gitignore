@@ -22,3 +22,5 @@ common/xdg_test
 common/theme_test
 settings/build/
 settings/nsettings
+fps/nfps
+fps/libnfps.so

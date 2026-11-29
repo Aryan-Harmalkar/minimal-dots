@@ -16,6 +16,7 @@ Minimal niri setup. Long-running programs in C++ (raw Wayland + cairo/pango).
 | screenshots / OCR / recording (`nshot`) | `screenshot/` | done |
 | power menu (`npower`) | `power/` | done |
 | settings panel + theme (`nsettings`) | `settings/`, `common/theme.hpp` | done |
+| game FPS counter (`nfps`, `libnfps.so`) | `fps/` | done |
 
 Licence: MIT (`LICENSE`).
 
@@ -196,12 +197,16 @@ Album art is cached in `~/.cache/nbar/art`. New secured networks ask for the pas
 - Game mode (Mod+Shift+G or the 󰊴 item): what it does is set in Settings > Game mode (power profile, Do Not
   Disturb, hide the bar, pause nidle's idle lock / screen-off); off undoes exactly what it changed, also after a bar crash.
 - Game overlay (Mod+O): a small click-through box over games with CPU / iGPU / NVIDIA (use + temperature), RAM,
-  fan speeds, battery, clock, network (All / None); FPS through MangoHud in the game (Settings writes a MangoHud
-  config styled and placed to match, only if the existing file is its own); style (Minimal, Pills, Outline, Shadow, Bars), background and overall opacity, size, position
+  fan speeds, battery, clock, network, FPS (All / None); style (Minimal, Pills, Outline, Shadow, Bars), background and overall opacity, size, position
   (corners, top, custom X/Y), column or row and items in Settings >
   Game mode (Preview shows it live). Updates once a second, redraws only on change. NVIDIA via NVML only after the
   GPU has been awake 5 s in a row, released after 10 s at 0 % so it can suspend. FPS: a 1x1 screencopy of the screen centre with copy_with_damage, counted per second (real frames reaching the
-  screen, capped at the refresh rate); only while FPS is shown. Borders: none / subtle / accent, width, corner radius.
+  screen, capped at the refresh rate); only while FPS is shown. A game started with `nfps` (below) reports its own
+  frames instead, so the overlay shows its real FPS above the refresh rate too. Borders: none / subtle / accent, width, corner radius.
+- `nfps <command>`: starts a game (or its launcher: children inherit it) with `libnfps.so` in `LD_PRELOAD`. It
+  counts every OpenGL swap (GLX or EGL, also when looked up through dlsym as LWJGL/GLFW do) into
+  `$XDG_RUNTIME_DIR/niri-dots-fps`, which the overlay reads once a second. Vulkan games are not counted yet (the
+  overlay falls back to the screen count). `libnfps.so` installs to `$(PREFIX)/lib/niri-dots`.
 - System monitor: CPU % and RAM % (warn colour from 85 %); click for CPU / RAM meters, CPU and GPU temperature
   (hwmon chips in `cfg.temp_sensors`; the NVIDIA GPU is never read, that would wake it) and the top 5 processes.
   Processes and temperatures are read only while the popup is open.

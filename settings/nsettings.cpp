@@ -94,7 +94,7 @@ struct Strings {
     std::string ov_styles[5] = {"Minimal", "Pills", "Outline", "Shadow", "Bars"};
     const char* ov_style_keys[5] = {"minimal", "pills", "outline", "shadow", "bars"};
     std::string ov_pick = "Use", ov_all = "All", ov_none = "None";
-    std::string ov_fps_note = "FPS counts the frames reaching the screen (up to its refresh rate)";
+    std::string ov_fps_note = "FPS caps at the refresh rate; run a game with nfps for its real FPS";
     std::string ov_border = "Border", ov_border_w = "Border width", ov_corner = "Corners";
     std::string ov_borders[3] = {"None", "Subtle", "Accent"};
     const char* ov_border_keys[3] = {"none", "subtle", "accent"};
