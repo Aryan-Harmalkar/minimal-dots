@@ -151,9 +151,11 @@ struct Config {
     int panel_gap = 10, panel_radius = 20, panel_pad = 18, panel_header_h = 64, panel_btn_r = 17, panel_btn_gap = 44;
     int tile_h = 58, tile_gap = 10, tile_radius = 16, tile_icon_r = 16, tile_more_w = 26, card_radius = 16;
     // game overlay
-    int ov_margin = 16, ov_pad = 10, ov_line_h = 20, ov_label_w = 44, ov_value_w = 96, ov_gap = 18, ov_radius = 10;
+    int ov_margin = 16, ov_pad = 10, ov_line_h = 20, ov_gap = 16, ov_label_gap = 8, ov_radius = 10, ov_bar_h = 3, ov_bar_gap = 2;
     double ov_pt = 9.5;
-    std::string ov_value_sample = "100%  100°C";  // widest value, so the box keeps its size
+    // widest value each kind of item can show, so the box never changes size while values change
+    std::string ov_sample_pt = "100%  100°C", ov_sample_p = "100%", ov_sample_fans = "9.9k  9.9k", ov_sample_time = "00:00",
+                ov_sample_net = "↓999K ↑999K";
     int nv_awake_ticks = 5;  // NVML only after the GPU has been awake this many seconds in a row (a game, not a probe)
     int nv_idle_ms = 10000, nv_cooldown_ms = 30000;  // let the NVIDIA GPU sleep: drop NVML after this long at 0 %, retry after
     int panel_scroll_step = 60, scrollbar_w = 3;  // side panel: everything above the footer scrolls
@@ -3158,22 +3160,30 @@ int hwmon_temp(std::initializer_list<const char*> chips) {  // °C of the first 
     return -1;
 }
 
-std::vector<std::pair<std::string, std::string>> ov_lines;
+// One overlay item: label, value, the widest value it can show (so the box keeps its size), a 0..1 fill for Bars.
+struct OvLine {
+    std::string label, value, sample;
+    double frac = -1;
+    bool operator==(const OvLine&) const = default;
+};
+std::vector<OvLine> ov_lines;
 
 void ov_tick() {
-    std::vector<std::pair<std::string, std::string>> v;
+    std::vector<OvLine> v;
     char b[64];
     auto pct_temp = [&](int pct, int temp) {
         if (temp >= 0) snprintf(b, sizeof b, txt.ov_pct_temp.c_str(), std::max(pct, 0), temp);
         else snprintf(b, sizeof b, txt.ov_pct.c_str(), std::max(pct, 0));
         return std::string(b);
     };
-    if (overlay_shows("cpu")) v.push_back({txt.ov_cpu, pct_temp(cpu_pct, hwmon_temp({"k10temp", "coretemp", "zenpower"}))});
-    if (overlay_shows("gpu") && gpu_pct >= 0) v.push_back({txt.ov_igpu, pct_temp(gpu_pct, hwmon_temp({"amdgpu"}))});
+    auto pct = [&](int p) { snprintf(b, sizeof b, txt.ov_pct.c_str(), std::max(p, 0)); return std::string(b); };
+    int cpu_t = hwmon_temp({"k10temp", "coretemp", "zenpower"}), gpu_t = hwmon_temp({"amdgpu"});
+    if (overlay_shows("cpu")) v.push_back({txt.ov_cpu, pct_temp(cpu_pct, cpu_t), cpu_t >= 0 ? cfg.ov_sample_pt : cfg.ov_sample_p, cpu_pct / 100.0});
+    if (overlay_shows("gpu") && gpu_pct >= 0) v.push_back({txt.ov_igpu, pct_temp(gpu_pct, gpu_t), gpu_t >= 0 ? cfg.ov_sample_pt : cfg.ov_sample_p, gpu_pct / 100.0});
     if (overlay_shows("dgpu")) {
         int u, t;
         bool awake = nv_poll(u, t);
-        if (nv_dir != "-") v.push_back({txt.ov_dgpu, awake ? pct_temp(u, t) : txt.ov_asleep});
+        if (nv_dir != "-") v.push_back({txt.ov_dgpu, awake ? pct_temp(u, t) : txt.ov_asleep, awake ? cfg.ov_sample_pt : txt.ov_asleep, awake ? u / 100.0 : -1});
     } else nv_close();
     if (overlay_shows("fans")) {  // CPU and GPU fan, thousands of rpm (hwmon fan labels, else the first two fans)
         int f[2] = {-1, -1};
@@ -3185,24 +3195,57 @@ void ov_tick() {
                 int k = lab == "cpu_fan" ? 0 : lab == "gpu_fan" ? 1 : f[0] < 0 ? 0 : 1;
                 if (f[k] < 0 || !lab.empty()) f[k] = atoi(in.c_str());
             }
-        if (f[0] >= 0) { snprintf(b, sizeof b, txt.ov_rpm_fmt.c_str(), f[0] / 1000.0, std::max(f[1], 0) / 1000.0); v.push_back({txt.ov_fans, b}); }
+        if (f[0] >= 0) { snprintf(b, sizeof b, txt.ov_rpm_fmt.c_str(), f[0] / 1000.0, std::max(f[1], 0) / 1000.0); v.push_back({txt.ov_fans, b, cfg.ov_sample_fans}); }
     }
-    if (overlay_shows("ram")) { snprintf(b, sizeof b, txt.ov_pct.c_str(), std::max(mem_pct, 0)); v.push_back({txt.ov_ram, b}); }
-    if (overlay_shows("battery") && bat >= 0) { snprintf(b, sizeof b, txt.ov_pct.c_str(), bat); v.push_back({txt.ov_bat, b}); }
+    if (overlay_shows("ram")) v.push_back({txt.ov_ram, pct(mem_pct), cfg.ov_sample_p, mem_pct / 100.0});
+    if (overlay_shows("battery") && bat >= 0) v.push_back({txt.ov_bat, pct(bat), cfg.ov_sample_p, bat / 100.0});
     if (overlay_shows("clock")) {
         time_t t = time(nullptr);
         strftime(b, sizeof b, txt.ov_time_fmt.c_str(), localtime(&t));
-        v.push_back({txt.ov_time, b});
+        v.push_back({txt.ov_time, b, cfg.ov_sample_time});
     }
-    if (overlay_shows("net")) v.push_back({txt.ov_net, txt.down + fmt_short(rate_rx) + " " + txt.up + fmt_short(rate_tx)});
+    if (overlay_shows("net")) v.push_back({txt.ov_net, txt.down + fmt_short(rate_rx) + " " + txt.up + fmt_short(rate_tx), cfg.ov_sample_net});
     if (v != ov_lines) { ov_lines = v; vdirty = true; }
 }
 
-void ov_size(int& w, int& h) {  // logical; from the item count only, so values never resize it
-    int n = std::max<int>(1, ov_lines.size());
-    int cell = cfg.ov_label_w + cfg.ov_value_w;
-    if (theme.ov_row) { w = 2 * cfg.ov_pad + n * cell + (n - 1) * cfg.ov_gap; h = 2 * cfg.ov_pad + cfg.ov_line_h; }
-    else { w = 2 * cfg.ov_pad + cell; h = 2 * cfg.ov_pad + n * cfg.ov_line_h; }
+// Geometry, measured with the real font: per item the label and widest-value widths; the whole box in logical px.
+struct OvGeo { std::vector<double> lw, vw; double label_col = 0, value_col = 0, w = 0, h = 0, k = 1; };
+OvGeo ov_geo() {
+    OvGeo g;
+    g.k = theme.ov_size / 100.0;
+    static cairo_surface_t* ms = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1, 1);
+    cairo_t* cr = cairo_create(ms);
+    PangoLayout* L = pango_cairo_create_layout(cr);
+    for (auto& l : ov_lines) {
+        set_font(L, cfg.ov_pt * g.k, true);
+        g.lw.push_back(layout(L, esc(l.label)).first);
+        set_font(L, cfg.ov_pt * g.k);
+        g.vw.push_back(layout(L, esc(l.sample)).first);
+        g.label_col = std::max(g.label_col, g.lw.back());
+        g.value_col = std::max(g.value_col, g.vw.back());
+    }
+    g_object_unref(L);
+    cairo_destroy(cr);
+    double pad = cfg.ov_pad * g.k, gap = cfg.ov_gap * g.k, sp = cfg.ov_label_gap * g.k, lh = cfg.ov_line_h * g.k;
+    bool pills = theme.ov_style == "pills", bars = theme.ov_style == "bars";
+    double row_h = lh + (bars ? cfg.ov_bar_gap * g.k + cfg.ov_bar_h * g.k : 0);
+    size_t n = std::max<size_t>(1, ov_lines.size());
+    if (theme.ov_row) {
+        g.w = pills ? 0 : 2 * pad;
+        for (size_t i = 0; i < ov_lines.size(); i++) g.w += g.lw[i] + sp + g.vw[i] + (pills ? 2 * pad : 0) + (i ? gap : 0);
+        g.h = row_h + 2 * pad;
+    } else {
+        g.w = 2 * pad + g.label_col + sp + g.value_col;
+        g.h = pills ? n * (row_h + 2 * pad * 0.6) + (n - 1) * gap * 0.4 : 2 * pad + n * row_h;
+    }
+    g.w = std::max(g.w, 2 * pad);
+    return g;
+}
+
+void ov_size(int& w, int& h) {
+    OvGeo g = ov_geo();
+    w = int(std::ceil(g.w));
+    h = int(std::ceil(g.h));
 }
 
 void ov_hide() {
@@ -3257,9 +3300,8 @@ void ov_toggle() {
 void draw_overlay() {
     vdirty = false;
     if (!vconfigured || !vsurf) return;
-    int w, h;
-    ov_size(w, h);
-    if (int(w * S) != VBW || int(h * S) != VBH) { ov_show(); return; }  // item count changed
+    OvGeo g = ov_geo();
+    if (int(std::ceil(g.w) * S) != VBW || int(std::ceil(g.h) * S) != VBH) { ov_show(); return; }  // items / size changed
     Buf* b = get_buf(vbufs, VBW, VBH);
     if (!b) { pending_draw = true; return; }
     cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, VBW, VBH, VBW * 4);
@@ -3269,21 +3311,72 @@ void draw_overlay() {
     cairo_paint(cr);
     cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
     cairo_scale(cr, S, S);
-    round_rect(cr, 0, 0, w, h, cfg.ov_radius);
-    cairo_set_source_rgba(cr, (pal.surface >> 16 & 255) / 255.0, (pal.surface >> 8 & 255) / 255.0, (pal.surface & 255) / 255.0, theme.ov_opacity / 100.0);
-    cairo_fill(cr);
+    cairo_push_group(cr);  // drawn whole, then painted at the overall opacity
+    const std::string& st = theme.ov_style;
+    double k = g.k, pad = cfg.ov_pad * k, gap = cfg.ov_gap * k, sp = cfg.ov_label_gap * k, lh = cfg.ov_line_h * k, rad = cfg.ov_radius * k;
+    double bar_h = cfg.ov_bar_h * k, bar_gap = cfg.ov_bar_gap * k, row_h = lh + (st == "bars" ? bar_gap + bar_h : 0);
+    double bg_a = theme.ov_opacity / 100.0;
+    auto bg = [&](double x, double y, double w, double h, double r) {  // the style's backdrop for a box
+        round_rect(cr, x, y, w, h, r);
+        if (st == "outline") {
+            cairo_set_source_rgba(cr, (pal.surface >> 16 & 255) / 255.0, (pal.surface >> 8 & 255) / 255.0, (pal.surface & 255) / 255.0, bg_a * 0.35);
+            cairo_fill_preserve(cr);
+            rgb(cr, pal.accent);
+            cairo_set_line_width(cr, cfg.line_w * 1.5);
+            cairo_stroke(cr);
+        } else if (st != "shadow") {
+            cairo_set_source_rgba(cr, (pal.surface >> 16 & 255) / 255.0, (pal.surface >> 8 & 255) / 255.0, (pal.surface & 255) / 255.0, bg_a);
+            cairo_fill(cr);
+        } else cairo_new_path(cr);
+    };
     PangoLayout* L = pango_cairo_create_layout(cr);
-    for (size_t i = 0; i < ov_lines.size(); i++) {
-        double x = cfg.ov_pad + (theme.ov_row ? i * (cfg.ov_label_w + cfg.ov_value_w + cfg.ov_gap) : 0);
-        double y = cfg.ov_pad + (theme.ov_row ? 0 : i * cfg.ov_line_h);
-        set_font(L, cfg.ov_pt, true);
-        auto [lw, lh] = layout(L, esc(ov_lines[i].first));
-        show(cr, L, x, y + (cfg.ov_line_h - lh) / 2.0, pal.accent);
-        set_font(L, cfg.ov_pt);
-        auto [vw, vh] = layout(L, esc(ov_lines[i].second));
-        show(cr, L, x + cfg.ov_label_w, y + (cfg.ov_line_h - vh) / 2.0, pal.text);
+    auto put = [&](const std::string& t, double x, double cy, bool bold, uint32_t c) {  // text, vertically centred
+        set_font(L, cfg.ov_pt * k, bold);
+        auto [w, h] = layout(L, esc(t));
+        if (st == "shadow") {  // dark offset copy keeps it readable on any game
+            cairo_set_source_rgba(cr, 0, 0, 0, 0.75);
+            cairo_move_to(cr, x + 1.2 * k, cy - h / 2.0 + 1.2 * k);
+            pango_cairo_show_layout(cr, L);
+        }
+        rgb(cr, c);
+        cairo_move_to(cr, x, cy - h / 2.0);
+        pango_cairo_show_layout(cr, L);
+    };
+    auto bar = [&](double x, double y, double w, double frac) {
+        if (st != "bars" || frac < 0) return;
+        round_rect(cr, x, y, w, bar_h, bar_h / 2);
+        rgb(cr, pal.border);
+        cairo_fill(cr);
+        round_rect(cr, x, y, std::max(bar_h, w * std::clamp(frac, 0.0, 1.0)), bar_h, bar_h / 2);
+        rgb(cr, frac >= cfg.sys_hot ? pal.warn : pal.accent);
+        cairo_fill(cr);
+    };
+    bool pills = st == "pills";
+    if (!pills) bg(0, 0, g.w, g.h, rad);
+    if (theme.ov_row) {
+        double x = pills ? 0 : pad;
+        for (size_t i = 0; i < ov_lines.size(); i++) {
+            double iw = g.lw[i] + sp + g.vw[i];
+            if (pills) { bg(x, 0, iw + 2 * pad, g.h, g.h / 2); x += pad; }
+            put(ov_lines[i].label, x, pad + lh / 2, true, pal.accent);
+            put(ov_lines[i].value, x + g.lw[i] + sp, pad + lh / 2, false, pal.text);
+            bar(x, pad + lh + bar_gap, iw, ov_lines[i].frac);
+            x += iw + (pills ? pad : 0) + gap;
+        }
+    } else {
+        double y = pills ? 0 : pad, pill_h = row_h + 2 * pad * 0.6;
+        for (size_t i = 0; i < ov_lines.size(); i++) {
+            double cy = pills ? y + pill_h / 2 - (row_h - lh) / 2 : y + lh / 2;
+            if (pills) bg(0, y, g.w, pill_h, pill_h / 2);
+            put(ov_lines[i].label, pad, cy, true, pal.accent);
+            put(ov_lines[i].value, pad + g.label_col + sp, cy, false, pal.text);
+            bar(pad, cy + lh / 2 + bar_gap, g.label_col + sp + g.value_col, ov_lines[i].frac);
+            y += pills ? pill_h + gap * 0.4 : row_h;
+        }
     }
     g_object_unref(L);
+    cairo_pop_group_to_source(cr);
+    cairo_paint_with_alpha(cr, theme.ov_alpha / 100.0);
     cairo_destroy(cr);
     cairo_surface_destroy(cs);
     wl_surface_attach(vsurf, b->b, 0, 0);

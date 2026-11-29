@@ -90,6 +90,9 @@ struct Strings {
     std::string ov_spots[6] = {"↖", "↑", "↗", "↙", "↘", "Custom"};
     const char* ov_spot_keys[6] = {"top-left", "top", "top-right", "bottom-left", "bottom-right", "custom"};
     std::string ov_layouts[2] = {"Column", "Row"};
+    std::string ov_style = "Style", ov_alpha = "Opacity", ov_alpha_desc = "Text and background together", ov_size = "Size";
+    std::string ov_styles[5] = {"Minimal", "Pills", "Outline", "Shadow", "Bars"};
+    const char* ov_style_keys[5] = {"minimal", "pills", "outline", "shadow", "bars"};
     std::string ov_pick = "Use", ov_all = "All", ov_none = "None";
     std::string ov_fps_note = "FPS shows in-game via MangoHud: run games with mangohud";
     std::string ov_names[OVERLAY_ITEMS] = {"CPU + temp", "iGPU + temp", "NVIDIA GPU + temp", "Fan speeds", "RAM", "Battery", "Clock", "Network speed", "FPS (MangoHud)"};
@@ -1237,7 +1240,7 @@ void page_game() {
 
     // overlay: where and how it looks; Preview shows it so every change is visible as you make it
     bool custom = theme.ov_pos == "custom";
-    t = card(txt.ov_card, 6);
+    t = card(txt.ov_card, 9);
     r = label(t, txt.ov_now, txt.ov_now_desc);
     button(r, t, txt.ov_switch, [] { niri_spawn({"pkill", "--signal", "SIGRTMIN+4", "-x", "nbar"}); }, true);
     y = t + cfg.row_h;
@@ -1253,8 +1256,19 @@ void page_game() {
         int* v = xy[i];
         slider(r, y, *v, 0, 100, 1, pct(*v / 100.0), [v](double n) { *v = int(n); dirty = true; }, !custom);
     }
+    r = label(y, txt.ov_style);
+    int si = 0;
+    for (int i = 0; i < 5; i++) if (theme.ov_style == txt.ov_style_keys[i]) si = i;
+    segmented(r, y, std::vector<std::string>(txt.ov_styles, txt.ov_styles + 5), si, [](int i) { theme.ov_style = txt.ov_style_keys[i]; commit(); });
+    y += cfg.row_h;
     r = label(y, txt.ov_opacity);
     slider(r, y, theme.ov_opacity, 0, 100, 5, pct(theme.ov_opacity / 100.0), [](double n) { theme.ov_opacity = int(n); dirty = true; });
+    y += cfg.row_h;
+    r = label(y, txt.ov_alpha, txt.ov_alpha_desc);
+    slider(r, y, theme.ov_alpha, 10, 100, 5, pct(theme.ov_alpha / 100.0), [](double n) { theme.ov_alpha = int(n); dirty = true; });
+    y += cfg.row_h;
+    r = label(y, txt.ov_size);
+    slider(r, y, theme.ov_size, 60, 200, 10, pct(theme.ov_size / 100.0), [](double n) { theme.ov_size = int(n); dirty = true; });
     y += cfg.row_h;
     r = label(y, txt.ov_layout);
     segmented(r, y, {txt.ov_layouts[0], txt.ov_layouts[1]}, theme.ov_row, [](int i) { theme.ov_row = i == 1; commit(); });
