@@ -196,6 +196,9 @@ Album art is cached in `~/.cache/nbar/art`. New secured networks ask for the pas
   Settings > Battery: status, health (full / design capacity), cycles, model, charge limit
   (asusd over D-Bus when it runs, else the kernel's charge_control_end_threshold if writable), one full charge, and a
   health history chart from `$XDG_STATE_HOME/niri-dots/battery-health` (nbar adds a line a day).
+- Kept across reboots (`$XDG_STATE_HOME/niri-dots/session`): Bluetooth on/off and the power profile (BlueZ powers
+  the adapter on at boot, asusd picks a profile for the charger; nbar puts yours back after login) and Do Not Disturb
+  (nnotify). Brightness, keyboard light, volume and Wi-Fi are already kept by systemd / asusd / WirePlumber / NM.
 - Low battery (discharging): notification at 20 %, 10 % and 5 % (from 10 % they stay until dismissed); at 5 % a red
   warning also stays on screen until you plug in; suspend level and warnings in Settings > Battery.
 - Calendar: click the clock. Month grid (weeks start on `cfg.week_start`), today highlighted; ‹ › or the wheel

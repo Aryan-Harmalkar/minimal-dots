@@ -1,6 +1,7 @@
 // Tests for theme.hpp: make -C common test
 #include "theme.hpp"
 #include "battery.hpp"
+#include "session.hpp"
 #include <cassert>
 int main() {
     std::string d = runtime_dir() + "/themetest";
@@ -61,6 +62,10 @@ int main() {
     b.health = -1;
     std::filesystem::remove_all(d);
     assert(!log_health_today(b));  // unknown health: nothing written
+    session_set("dnd", "on");
+    session_set("bluetooth", "off");
+    session_set("dnd", "off");
+    assert(session_get("dnd") == "off" && session_get("bluetooth") == "off" && session_get("missing", "x") == "x");
     std::filesystem::remove_all(d);
     puts("theme selftest ok");
 }

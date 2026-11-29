@@ -8,6 +8,7 @@
 #include "icons.hpp"
 #include "font.hpp"
 #include "theme.hpp"
+#include "session.hpp"
 #define namespace namespace_  // the generated header uses a C++ keyword as a parameter name
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
 #undef namespace
@@ -463,6 +464,7 @@ int main(int argc, char** argv) {
 
     load_theme();
     S = ui_scale("notify");
+    dnd = session_get("dnd") == "on";  // kept across reboots
     int theme_fd = watch_theme();
 
     std::unique_ptr<sdbus::IConnection> bus;
@@ -486,7 +488,7 @@ int main(int argc, char** argv) {
             .forInterface(FDO);
         obj->addVTable(
             sdbus::registerMethod("State").implementedAs([] { return std::make_tuple(dnd, uint32_t(history.size())); }),
-            sdbus::registerMethod("SetDnd").implementedAs([](bool on) { dnd = on; emit_changed(); }),
+            sdbus::registerMethod("SetDnd").implementedAs([](bool on) { dnd = on; session_set("dnd", on ? "on" : "off"); emit_changed(); }),
             sdbus::registerMethod("History").implementedAs([] {
                 std::vector<sdbus::Struct<uint32_t, std::string, std::string, std::string, int64_t>> v;
                 for (auto& p : history) v.push_back({p.id, p.app, p.summary, p.body, p.time});

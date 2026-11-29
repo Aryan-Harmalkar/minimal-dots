@@ -17,6 +17,7 @@
 #include "theme.hpp"
 #include "battery.hpp"
 #include "kbd.hpp"
+#include "session.hpp"
 #include "xdg-shell-client-protocol.h"
 #define namespace namespace_  // the generated header uses a C++ keyword as a parameter name
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
@@ -177,6 +178,7 @@ struct Config {
     std::vector<int> bat_warn = {20, 10, 5};  // notify at each; the last also keeps a warning on screen until plugged in
     int bat_sticky_from = 10;        // notifications at or below this stay until dismissed
     std::string idle_daemon = "nidle";  // paused (SIGUSR1) / resumed (SIGUSR2) by game mode
+    int session_settle_ms = 5000;  // after restoring Bluetooth / power profile, wait this long before tracking changes
     std::string game_file = "nbar-game";  // in $XDG_RUNTIME_DIR while game mode is on: what to restore
     int bri_min = 1;                 // % floor so the screen never goes black
     std::string settings_cmd = "nm-connection-editor";
@@ -790,12 +792,15 @@ void tick_sys() {
     if (pop == P_SYS) { read_procs(); read_temps(); }
 }
 
+void session_track();
+
 void tick_misc() {
     char b[64];
     time_t t = time(nullptr);
     strftime(b, sizeof b, txt.clock_fmt.c_str(), localtime(&t));
     set(clock_text, std::string(b));
     st_tick();
+    session_track();
     if (!bat_dir.empty()) {
         std::string c = read_line(bat_dir + "/capacity");
         set(bat, c.empty() ? -1 : atoi(c.c_str()));
@@ -1504,6 +1509,24 @@ void bt_register_agent() {
     auto mgr = sdbus::createProxy(*ybus, sdbus::ServiceName{BLUEZ}, sdbus::ObjectPath{"/org/bluez"});
     mgr->callMethod("RegisterAgent").onInterface("org.bluez.AgentManager1").withArguments(path, std::string("NoInputNoOutput"));
     mgr->callMethod("RequestDefaultAgent").onInterface("org.bluez.AgentManager1").withArguments(path);
+}
+
+// Bluetooth and the power profile come back as you left them: BlueZ powers the adapter on at every boot and asusd
+// picks a profile for the charger, so nbar remembers your last state and puts it back after login.
+int64_t session_save_after;  // ms; give the restore time to land before the current state counts as yours
+void set_profile(const std::string& p);
+
+void session_restore() {
+    std::string b = session_get("bluetooth"), p = session_get("power_profile");
+    if (!bt_adapter.empty() && !b.empty() && (b == "on") != bt_powered) bt_power(b == "on");
+    if (!p.empty() && !power.empty() && p != power) set_profile(p);
+    session_save_after = mono_ms() + cfg.session_settle_ms;
+}
+
+void session_track() {  // every second: remember what you changed (not what game mode set)
+    if (game || session_save_after == 0 || mono_ms() < session_save_after) return;
+    if (!bt_adapter.empty()) session_set("bluetooth", bt_powered ? "on" : "off");
+    if (!power.empty()) session_set("power_profile", power);
 }
 
 void read_notif_history() {
@@ -3395,6 +3418,7 @@ int main(int argc, char** argv) {
 
     create_surface();
     game_recover();
+    session_restore();
     if ((kbd_dir = find_kbd_led()) != "") { kbd_name = fs::path(kbd_dir).filename(); kbd_max = std::max(0, kbd_read(kbd_dir, "max_brightness")); }
     corner_update();
     int ret = 0;
