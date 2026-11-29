@@ -2,6 +2,7 @@
 #include "theme.hpp"
 #include "battery.hpp"
 #include "session.hpp"
+#include "wellbeing.hpp"
 #include <cassert>
 int main() {
     std::string d = runtime_dir() + "/themetest";
@@ -62,6 +63,11 @@ int main() {
     b.health = -1;
     std::filesystem::remove_all(d);
     assert(!log_health_today(b));  // unknown health: nothing written
+    WbWeek wk = wb_week({{{"Firefox", 3600000}, {"Kitty", 600000}}, {{"Firefox", 1800000}, {"Nemo", 60000}}});
+    assert(wk.total == 6060000 && wk.avg == 3030000 && wk.apps["Firefox"] == 5400000);
+    auto tp = wb_top(wk.apps, 2);
+    assert(tp.size() == 2 && tp[0].first == "Firefox" && tp[1].first == "Kitty");
+    assert(wb_dur(125 * 60000, "%dh %02dm", "%dm") == "2h 05m" && wb_dur(59999, "%dh %02dm", "%dm") == "0m");
     session_set("dnd", "on");
     session_set("bluetooth", "off");
     session_set("dnd", "off");

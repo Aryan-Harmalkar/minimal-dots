@@ -57,6 +57,7 @@ struct Theme {
     bool game_dnd = true, game_hide_bar = true, game_pause_idle = true;
     bool bat_warnings = true;              // low-battery notifications and on-screen warning (nbar)
     int bat_suspend = 3;                   // suspend at this % while discharging, 0 = never
+    bool wb_report = true;                 // digital wellbeing: a weekly summary notification
     bool kbd_accent = false;               // keyboard light follows the accent colour (nbar applies it)
     bool panel_corner = true;              // side panel opens from the top-right hot corner (nbar)
     int panel_width = 25;                  // side panel width, % of the screen
@@ -161,6 +162,7 @@ inline void load_theme() {
         else if (k == "game.pause_idle") theme.game_pause_idle = yes(v);
         else if (k == "battery.warnings") theme.bat_warnings = yes(v);
         else if (k == "panel.hot_corner") theme.panel_corner = yes(v);
+        else if (k == "wellbeing.weekly_report") theme.wb_report = yes(v);
         else if (k == "keyboard.follow_accent") theme.kbd_accent = yes(v);
         else if (k == "panel.width_percent") theme.panel_width = std::clamp(atoi(v.c_str()), 15, 50);
         else if (k == "panel.notifications") theme.panel_notifs = std::clamp(atoi(v.c_str()), 1, 6);
@@ -225,6 +227,7 @@ inline bool save_theme() {
       << "game.pause_idle = " << (theme.game_pause_idle ? "true" : "false") << "\n\n"
       << "battery.warnings = " << (theme.bat_warnings ? "true" : "false") << "\n"
       << "battery.suspend_percent = " << theme.bat_suspend << "   # 0 = never\n\n"
+      << "wellbeing.weekly_report = " << (theme.wb_report ? "true" : "false") << "\n"
       << "keyboard.follow_accent = " << (theme.kbd_accent ? "true" : "false") << "\n"
       << "panel.hot_corner = " << (theme.panel_corner ? "true" : "false") << "   # top-right corner opens the side panel\n"
       << "panel.width_percent = " << theme.panel_width << "\n"

@@ -18,6 +18,7 @@
 #include "battery.hpp"
 #include "kbd.hpp"
 #include "session.hpp"
+#include "wellbeing.hpp"
 #include "xdg-shell-client-protocol.h"
 #define namespace namespace_  // the generated header uses a C++ keyword as a parameter name
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
@@ -89,14 +90,15 @@ struct Strings {
                 d_write_now = "Writing", d_read_total = "Read since boot", d_write_total = "Written since boot",
                 d_mount_fmt = "%.1f of %.1f GB";
     std::string t_sound = "Sound", s_sound = "Outputs & apps", t_cal = "Calendar", cal_fmt = "%a, %d %b", t_sys = "System",
-                sys_fmt = "CPU %d%% · RAM %d%%", t_time = "Screen time", i_cal = "󰃭", p_net = "Network";
+                sys_fmt = "CPU %d%% · RAM %d%%", t_time = "Digital wellbeing", i_cal = "󰃭", p_net = "Network";
     std::string t_wifi = "Wi-Fi", t_bt = "Bluetooth", t_dnd = "Do Not Disturb", t_awake = "Stay awake", t_game = "Game mode", t_power = "Power";
     std::string s_on = "On", s_off = "Off", s_none = "Not connected", s_unavail = "Unavailable", s_awake = "Idle lock paused";
     std::string i_awake = "󰅶", i_awake_off = "󰾪", i_dnd = "󰂛", i_bell_on = "󰂚", i_power = "󰾅", i_wifi_off = "󰖪", i_music = "󰝚";
     std::string profile_names[3] = {"Saver", "Balanced", "Turbo"};
     std::string p_notifs = "Notifications", p_clear = "Clear all", p_no_notifs = "No notifications";
     std::string f_cpu = "CPU", f_gpu = "GPU", f_ram = "RAM", f_up = "Uptime", gpu = "󰢮", uptime = "󰔟";
-    std::string st_icon = "󱎫", st_title = "Screen time", st_empty = "Nothing yet today", st_unknown = "Other";
+    std::string st_icon = "󱎫", st_title = "Digital wellbeing", st_empty = "Nothing recorded", st_week_t = "This week", st_avg_fmt = "%s · %s a day",
+                st_yesterday = "Yesterday", st_day_fmt = "%A, %d %b", st_report_title = "Your week", st_report_fmt = "%s in total, %s a day. Most used: %s", st_unknown = "Other";
     std::string dur_hm = "%dh %02dm", dur_m = "%dm";
     std::string game = "󰊴", game_on = "Game mode on", game_off = "Game mode off";
     std::string cpu = "󰻠", mem = "󰍛", temp = "󰔏", sys_title = "System", procs_title = "Processes";
@@ -153,6 +155,7 @@ struct Config {
     std::string panel_settings_cmd = "nsettings", panel_power_cmd = "npower";
     int st_w = 320, st_rows = 6, st_name_w = 110, st_dur_w = 84, st_chart_h = 64;  // screen time popup
     double st_col_fill = 0.5;  // week chart: bar width as a share of its column
+    int st_top_week = 3;       // most used apps in the week summary
     int st_idle_s = 120;       // no input this long: stop counting (and drop these seconds)
     int st_save_s = 60;
     std::string mem_col_sample = "1000.0M";  // widest memory text, sizes that column
@@ -591,8 +594,11 @@ std::string st_app, st_day, st_total_text;  // app being counted (empty: none), 
 int64_t st_since;                           // monotonic ms the current stretch began: suspend never counts
 bool st_idle, st_changed;
 std::map<std::string, int64_t> st_today;    // app -> ms today
-std::vector<std::pair<std::string, int64_t>> st_top;  // popup: today's top apps
+std::vector<std::pair<std::string, int64_t>> st_top;  // popup: the selected day's top apps
 int64_t st_week[7];                         // popup: ms per day, oldest first, today last
+std::map<std::string, int64_t> st_days[7];  // popup: each day's apps (6 = today, live)
+int st_sel = 6;                             // popup: the day being shown
+WbWeek st_wk;                               // popup: the 7 days added up
 int st_ticks;
 
 int64_t st_now() {
@@ -600,31 +606,7 @@ int64_t st_now() {
     clock_gettime(CLOCK_MONOTONIC, &t);
     return t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
-std::string st_dir() { return state_home() + "/niri-dots/screentime"; }
-tm st_tm(int days_ago) {  // local noon `days_ago` days back (mktime handles month ends and DST)
-    time_t t = time(nullptr);
-    tm l;
-    localtime_r(&t, &l);
-    l.tm_mday -= days_ago;
-    l.tm_hour = 12;
-    l.tm_isdst = -1;
-    mktime(&l);
-    return l;
-}
-std::string st_date(int days_ago) {
-    tm l = st_tm(days_ago);
-    char b[16];
-    strftime(b, sizeof b, "%F", &l);
-    return b;
-}
-
-std::string fmt_dur(int64_t ms) {
-    int m = int(ms / 60000);
-    char b[32];
-    if (m >= 60) snprintf(b, sizeof b, txt.dur_hm.c_str(), m / 60, m % 60);
-    else snprintf(b, sizeof b, txt.dur_m.c_str(), m);
-    return b;
-}
+std::string fmt_dur(int64_t ms) { return wb_dur(ms, txt.dur_hm, txt.dur_m); }
 
 std::string app_label(const std::string& id) {  // com.mojang.minecraft -> Minecraft
     size_t dot = id.rfind('.');
@@ -634,20 +616,11 @@ std::string app_label(const std::string& id) {  // com.mojang.minecraft -> Minec
     return n;
 }
 
-std::map<std::string, int64_t> st_load(const std::string& day) {  // lines: "<ms> <app>"
-    std::map<std::string, int64_t> m;
-    std::ifstream f(st_dir() + "/" + day);
-    int64_t ms;
-    std::string app;
-    while (f >> ms && std::getline(f >> std::ws, app)) m[app] += ms;
-    return m;
-}
-
 void st_save() {
     if (!st_changed || st_day.empty()) return;
     std::error_code ec;
-    std::filesystem::create_directories(st_dir(), ec);
-    std::string p = st_dir() + "/" + st_day, tmp = p + ".tmp";
+    std::filesystem::create_directories(wb_dir(), ec);
+    std::string p = wb_dir() + "/" + st_day, tmp = p + ".tmp";
     {
         std::ofstream o(tmp);
         for (auto& [a, ms] : st_today) o << ms << " " << a << "\n";
@@ -670,20 +643,22 @@ void st_focus(const std::string& app_id, bool any) {  // any = false: nothing fo
 }
 
 void st_popup_data() {
-    st_top.assign(st_today.begin(), st_today.end());
-    std::sort(st_top.begin(), st_top.end(), [](auto& a, auto& b) { return a.second > b.second; });
-    if (st_top.size() > size_t(cfg.st_rows)) st_top.resize(cfg.st_rows);
-    st_week[6] = 0;
-    for (auto& [a, ms] : st_today) st_week[6] += ms;
+    st_days[6] = st_today;
+    st_top = wb_top(st_days[st_sel], cfg.st_rows);
+    for (int d = 0; d < 7; d++) st_week[d] = wb_total(st_days[d]);
+    st_wk = wb_week({st_days, st_days + 7});
     dirty = true;
 }
 
+void wb_weekly_report();
+
 void st_tick() {
-    std::string d = st_date(0);
+    std::string d = wb_date(0);
     st_flush(st_now());
     if (d != st_day) {  // start, or midnight: the old day is saved, a new one begins
         st_save();
-        st_today = st_load(d);
+        wb_weekly_report();
+        st_today = wb_load(d);
         st_day = d;
     }
     if (++st_ticks % cfg.st_save_s == 0) st_save();
@@ -1689,6 +1664,27 @@ void bat_notify(int pct) {
     } catch (const sdbus::Error& e) { fprintf(stderr, "nbar: battery notify: %s\n", e.what()); }
 }
 
+// Once a week (first bar start of an ISO week): last 7 days as a notification (theme wellbeing.weekly_report).
+void wb_weekly_report() {
+    std::string week = wb_date(0, "%G-W%V");
+    if (!theme.wb_report || !notifd || session_get("wellbeing_report") == week) return;
+    session_set("wellbeing_report", week);
+    std::vector<std::map<std::string, int64_t>> days;
+    for (int d = 1; d <= 7; d++) days.push_back(wb_load(wb_date(d)));
+    WbWeek w = wb_week(days);
+    if (w.total < 60000) return;  // nothing worth reporting
+    std::string top;
+    for (auto& [a, ms] : wb_top(w.apps, cfg.st_top_week)) top += (top.empty() ? "" : ", ") + a;
+    char body[256];
+    snprintf(body, sizeof body, txt.st_report_fmt.c_str(), fmt_dur(w.total).c_str(), fmt_dur(w.avg).c_str(), top.c_str());
+    try {
+        notifd->callMethodAsync("Notify").onInterface("org.freedesktop.Notifications")
+            .withArguments(std::string("nbar"), uint32_t(0), std::string("preferences-desktop"), txt.st_report_title, std::string(body),
+                           std::vector<std::string>{}, std::map<std::string, sdbus::Variant>{}, int32_t(0))
+            .uponReplyInvoke([](std::optional<sdbus::Error>, uint32_t) {});
+    } catch (const sdbus::Error& e) { fprintf(stderr, "nbar: weekly report: %s\n", e.what()); }
+}
+
 void bat_suspend_now() {  // nidle locks the screen before the sleep goes through
     try {
         auto mgr = sdbus::createProxy(*ybus, sdbus::ServiceName{"org.freedesktop.login1"}, sdbus::ObjectPath{"/org/freedesktop/login1"});
@@ -1765,7 +1761,7 @@ using Group = std::vector<Seg>;
 struct Hit { int x0, x1; Act act; uint64_t arg; };
 std::vector<Hit> hits;
 
-enum PAct { PA_PREV, PA_PLAY, PA_NEXT, PA_SEEK, PA_WIFI_TOGGLE, PA_CONNECT, PA_FORGET, PA_SETTINGS, PA_DND, PA_CLEAR, PA_BT_POWER, PA_BT_DEV, PA_BT_SETTINGS, PA_SINK, PA_SOURCE, PA_MUTE, PA_VOL, PA_CAL_PREV, PA_CAL_NEXT, PA_CAL_TODAY };
+enum PAct { PA_PREV, PA_PLAY, PA_NEXT, PA_SEEK, PA_WIFI_TOGGLE, PA_CONNECT, PA_FORGET, PA_SETTINGS, PA_DND, PA_CLEAR, PA_BT_POWER, PA_BT_DEV, PA_BT_SETTINGS, PA_SINK, PA_SOURCE, PA_MUTE, PA_VOL, PA_CAL_PREV, PA_CAL_NEXT, PA_CAL_TODAY, PA_ST_DAY };
 struct PHit { double x0, y0, x1, y1; PAct act; int idx; };
 std::vector<PHit> phits;
 
@@ -1964,7 +1960,7 @@ int popup_height(Pop p) {
     if (p == P_NOTIF) return cfg.popup_pad + 2 * cfg.row_h + cfg.notif_rows * cfg.notif_row_h + 2 * cfg.line_w;
     if (p == P_BT) return cfg.popup_pad + (cfg.bt_rows + 2) * cfg.row_h + 2 * cfg.line_w;  // header + devices + footer
     if (p == P_DISK) return cfg.popup_pad + (5 + int(mounts.size())) * cfg.row_h + 2 * cfg.line_w + int(mounts.size()) * cfg.mount_bar_h;  // title, 4 figures, partitions
-    if (p == P_TIME) return 2 * cfg.popup_pad + (cfg.st_rows + 2) * cfg.row_h + cfg.line_w + cfg.st_chart_h;  // title, apps, chart, weekdays
+    if (p == P_TIME) return 2 * cfg.popup_pad + (cfg.st_rows + 2 + 1 + cfg.st_top_week) * cfg.row_h + 2 * cfg.line_w + cfg.st_chart_h;  // title, apps, chart, weekdays, week
     if (p == P_SYS) return cfg.popup_pad + (5 + cfg.sys_procs) * cfg.row_h + cfg.line_w;  // title, cpu, ram, temps, header, processes
     if (p == P_CAL) return 2 * cfg.popup_pad + 2 * cfg.row_h + 6 * cfg.cal_cell;  // title, weekdays, 6 weeks
     if (p == P_AUDIO) {  // follows the lists: sections are header + devices + volume row
@@ -2305,10 +2301,14 @@ void draw_time(cairo_t* cr, PangoLayout* L) {
     int p = cfg.popup_pad, rh = cfg.row_h;
     double y = p / 2.0;
     set_font(L, cfg.popup_pt, true);
-    auto [tw, th] = layout(L, txt.st_title);
+    char dayb[64];
+    tm sel_tm = wb_tm(6 - st_sel);
+    strftime(dayb, sizeof dayb, txt.st_day_fmt.c_str(), &sel_tm);
+    std::string title = st_sel == 6 ? txt.st_title : st_sel == 5 ? txt.st_yesterday : std::string(dayb);
+    auto [tw, th] = layout(L, esc(title));
     show(cr, L, p, y + (rh - th) / 2.0, pal.text);
     set_font(L, cfg.popup_pt);
-    auto [vw, vh] = layout(L, esc(st_total_text));
+    auto [vw, vh] = layout(L, esc(st_sel == 6 ? st_total_text : fmt_dur(st_week[st_sel])));
     show(cr, L, PW - p - vw, y + (rh - vh) / 2.0, pal.accent);
     y += rh;
     if (st_top.empty()) {
@@ -2339,11 +2339,34 @@ void draw_time(cairo_t* cr, PangoLayout* L) {
     for (int d = 0; d < 7; d++) {  // oldest left, today right
         double h = std::max(double(cfg.vol_track_h), cfg.st_chart_h * double(st_week[d]) / peak), x = p + d * cw + (cw - bw) / 2;
         round_rect(cr, x, y + cfg.st_chart_h - h, bw, h, std::min(bw, h) / 4);
-        rgb(cr, d == 6 ? pal.accent : pal.border);
+        rgb(cr, d == st_sel ? pal.accent : pal.border);
         cairo_fill(cr);
-        tm day = st_tm(6 - d);
+        tm day = wb_tm(6 - d);
         auto [lw, lh] = layout(L, txt.weekdays[(day.tm_wday + 6) % 7]);  // weekdays[] starts on Monday
-        show(cr, L, p + d * cw + (cw - lw) / 2, y + cfg.st_chart_h + (rh - lh) / 2.0, d == 6 ? pal.text : pal.muted);
+        show(cr, L, p + d * cw + (cw - lw) / 2, y + cfg.st_chart_h + (rh - lh) / 2.0, d == st_sel ? pal.text : pal.muted);
+        phits.push_back({p + d * cw, y, p + (d + 1) * cw, y + cfg.st_chart_h + rh, PA_ST_DAY, d});  // click a day to see it
+    }
+    y += cfg.st_chart_h + rh;
+    // the 7 days added up: total, a day on average, most used apps
+    rgb(cr, pal.border);
+    cairo_rectangle(cr, p, y, PW - 2 * p, cfg.line_w);
+    cairo_fill(cr);
+    y += cfg.line_w;
+    set_font(L, cfg.popup_pt, true);
+    auto [ww, wh] = layout(L, txt.st_week_t);
+    show(cr, L, p, y + (rh - wh) / 2.0, pal.text);
+    set_font(L, cfg.popup_pt);
+    char avg[96];
+    snprintf(avg, sizeof avg, txt.st_avg_fmt.c_str(), fmt_dur(st_wk.total).c_str(), fmt_dur(st_wk.avg).c_str());
+    auto [aw, ah] = layout(L, esc(avg));
+    show(cr, L, PW - p - aw, y + (rh - ah) / 2.0, pal.muted);
+    y += rh;
+    for (auto& [app, ms] : wb_top(st_wk.apps, cfg.st_top_week)) {
+        auto [nw, nh] = layout(L, esc(app), int(PW - 2 * p - cfg.st_dur_w));
+        show(cr, L, p, y + (rh - nh) / 2.0, pal.text);
+        auto [dw, dh] = layout(L, fmt_dur(ms));
+        show(cr, L, PW - p - dw, y + (rh - dh) / 2.0, pal.muted);
+        y += rh;
     }
 }
 
@@ -2620,10 +2643,8 @@ void open_popup(Pop kind, const Hit& h, uint32_t serial, bool from_panel = false
     else if (kind == P_AUDIO) refresh_audio();
     else if (kind == P_CAL) cal_offset = 0;
     else if (kind == P_TIME) {
-        for (int d = 0; d < 6; d++) {  // past days come from their files once; today is live
-            st_week[d] = 0;
-            for (auto& [a, ms] : st_load(st_date(6 - d))) st_week[d] += ms;
-        }
+        for (int d = 0; d < 6; d++) st_days[d] = wb_load(wb_date(6 - d));  // past days from their files once; today is live
+        st_sel = 6;
         st_popup_data();
     }
     else if (kind == P_SYS) { proc_prev.clear(); tick_sys(); read_procs(); read_temps(); }
@@ -3083,6 +3104,7 @@ void popup_click() {
         case PA_CAL_PREV: cal_offset--; pdirty = true; break;
         case PA_CAL_NEXT: cal_offset++; pdirty = true; break;
         case PA_CAL_TODAY: cal_offset = 0; pdirty = true; break;
+        case PA_ST_DAY: st_sel = h.idx; st_popup_data(); pdirty = true; break;
         case PA_MUTE: audio_toggle_mute(h.idx / 1000, h.idx % 1000); break;
         case PA_VOL:
             vdrag = {true, h.idx / 1000, h.idx % 1000, h.x0 + cfg.vol_knob, h.x1 - cfg.vol_knob};

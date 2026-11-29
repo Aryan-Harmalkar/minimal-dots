@@ -14,6 +14,7 @@
 #include "theme.hpp"
 #include "battery.hpp"
 #include "kbd.hpp"
+#include "wellbeing.hpp"
 #define namespace namespace_  // the generated header uses a C++ keyword as a parameter name
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
 #undef namespace
@@ -48,14 +49,14 @@ using json = nlohmann::json;
 namespace fs = std::filesystem;
 
 // ── config: every text, text size and pixel size lives here (colours: common/theme.hpp) ──
-enum Page { APPEARANCE, FONTS, DISPLAY, BAR, PANEL, WALLPAPER, NOTIFICATIONS, LOCK, GAME, BATTERY, KEYBOARD, ABOUT, PAGE_COUNT };
+enum Page { APPEARANCE, FONTS, DISPLAY, BAR, PANEL, WALLPAPER, NOTIFICATIONS, LOCK, WELLBEING, GAME, BATTERY, KEYBOARD, ABOUT, PAGE_COUNT };
 constexpr int PROGRAM_COUNT = sizeof(theme_programs) / sizeof(*theme_programs);
 constexpr int MODULE_COUNT = sizeof(bar_modules) / sizeof(*bar_modules);
 
 struct Strings {
     std::string title = "Settings";
-    std::string pages[PAGE_COUNT] = {"Appearance", "Fonts", "Display", "Bar", "Side panel", "Wallpaper", "Notifications", "Lock & idle", "Game mode", "Battery", "Keyboard", "About"};
-    std::string icons[PAGE_COUNT] = {"󰏘", "󰛖", "󰍹", "󰕮", "󰍜", "󰸉", "󰂚", "󰌾", "󰊴", "󰁹", "󰌌", "󰋽"};
+    std::string pages[PAGE_COUNT] = {"Appearance", "Fonts", "Display", "Bar", "Side panel", "Wallpaper", "Notifications", "Lock & idle", "Digital wellbeing", "Game mode", "Battery", "Keyboard", "About"};
+    std::string icons[PAGE_COUNT] = {"󰏘", "󰛖", "󰍹", "󰕮", "󰍜", "󰸉", "󰂚", "󰌾", "󱎫", "󰊴", "󰁹", "󰌌", "󰋽"};
     // appearance
     std::string theme_card = "Theme", mode = "Mode", mode_desc = "Also switches GTK apps";
     std::string modes[2] = {"Dark", "Light"};
@@ -64,7 +65,7 @@ struct Strings {
     std::string panel_width = "Width", panel_open = "Open now", panel_show = "Show", width_fmt = "%d %%";
     std::string panel_notifs = "Notifications shown", tiles_card = "Tiles", sections_card = "Sections";
     std::string panel_names[PANEL_ITEMS] = {"Wi-Fi", "Bluetooth", "Do Not Disturb", "Stay awake", "Game mode", "Power profile",
-                                   "Sound", "Calendar", "System monitor", "Screen time", "Disk activity", "Network speed & data",
+                                   "Sound", "Calendar", "System monitor", "Digital wellbeing", "Disk activity", "Network speed & data",
                                    "Volume & brightness", "Now playing", "Notifications", "Battery, CPU, RAM, time"};
     std::string fx_card = "Transitions", fx_speed = "Length", fx_speed_desc = "Each change picks one of the switched-on ones";
     std::string fx_all = "All", fx_none = "None", fx_pick = "Use", ms_fmt = "%.1f s";
@@ -84,6 +85,10 @@ struct Strings {
     std::string bat_limit = "Charge limit", bat_limit_desc = "80 % is gentler on the battery";
     std::string bat_once = "Charge to 100 % once", bat_once_desc = "For a trip; the limit comes back after", bat_once_btn = "Charge";
     std::string bat_history = "Health history", bat_history_empty = "One point a day from today on", bat_unknown = "–";
+    std::string wb_overview = "Overview", wb_today = "Today", wb_yesterday = "Yesterday", wb_week = "Last 7 days";
+    std::string wb_total = "Total", wb_avg = "Daily average", wb_top_fmt = "%d. %s", wb_days = "By day", wb_nothing = "Nothing recorded";
+    std::string wb_day_fmt = "%A, %d %b", wb_options = "Options", wb_report = "Weekly report", wb_report_desc = "A notification with last week's totals";
+    std::string dur_hm = "%dh %02dm", dur_m = "%dm";
     std::string kb_card = "Backlight", kb_bright = "Brightness", kb_none = "No keyboard backlight found";
     std::string kb_levels[4] = {"Off", "Low", "Medium", "High"}, kb_level_fmt = "%d";
     std::string kb_fx_card = "Lighting", kb_mode = "Effect", kb_colour = "Colour", kb_speed = "Speed";
@@ -119,7 +124,7 @@ struct Strings {
     std::string styles[3] = {"Fixed", "Floating", "Minimal"};
     const char* style_keys[3] = {"fixed", "floating", "minimal"};
     std::string modules[MODULE_COUNT] = {"Workspaces", "Music", "Clock", "Network speed", "Data usage", "System monitor", "Volume",
-                                         "Brightness", "Network", "Bluetooth", "Notifications", "Screen time", "Game mode", "Power mode", "Battery"};
+                                         "Brightness", "Network", "Bluetooth", "Notifications", "Digital wellbeing", "Game mode", "Power mode", "Battery"};
     // wallpaper
     std::string wall_card = "Current wallpaper", change_wall = "Change…", no_wall = "No wallpaper set";
     // notifications
@@ -138,8 +143,8 @@ struct Strings {
 } txt;
 
 struct Config {
-    int win_w = 900, win_h = 680;        // logical size of the window
-    int sidebar_w = 230, side_pad = 14, nav_h = 40, nav_gap = 4;
+    int win_w = 900, win_h = 740;        // logical size of the window
+    int sidebar_w = 254, side_pad = 14, nav_h = 40, nav_gap = 4;
     int pad = 32, gap = 24;              // content padding, space between cards
     int card_radius = 14, row_h = 58, row_pad = 18, header_h = 32, line_w = 1, radius = 18, nav_radius = 10;
     double title_pt = 15, page_pt = 21, header_pt = 9.5, label_pt = 10.5, desc_pt = 8.5, value_pt = 9.5, icon_pt = 13;
@@ -162,6 +167,7 @@ struct Config {
     int panel_notifs_max = 6;
     int fx_ms_min = 300, fx_ms_max = 1500, fx_ms_step = 100;            // transition length slider
     int limit_min = 50, limit_max = 100, limit_step = 5;  // charge limit slider
+    int wb_top = 3, wb_day_apps = 5, wb_chart_h = 80, wb_bar_fill = 50;  // digital wellbeing page (bar width in % of its column)
     int hue_steps = 12, hue_key_step = 10, sat_key_step = 10;  // keyboard colour picker
     int chart_h = 90, chart_pad = 12, chart_dot = 3;       // health history
     int suspend_max = 10;                                               // battery suspend slider: 0 (never) .. this %
@@ -1105,6 +1111,75 @@ void card_battery() {
     text(x1, y1, cfg.chart_pad * 2, pts.back().day, pal.muted, 2);
 }
 
+// ── digital wellbeing ──
+std::string d_title(int days_ago) {
+    if (days_ago == 0) return txt.wb_today;
+    if (days_ago == 1) return txt.wb_yesterday;
+    return wb_date(days_ago, txt.wb_day_fmt.c_str());
+}
+int wb_sel = 1;  // the day shown under the chart, in days ago (1 = yesterday)
+
+void page_wellbeing() {
+    std::vector<std::map<std::string, int64_t>> days;  // [0] today .. [6] six days ago
+    for (int d = 0; d < 7; d++) days.push_back(wb_load(wb_date(d)));
+    auto dur = [](int64_t ms) { return wb_dur(ms, txt.dur_hm, txt.dur_m); };
+    auto value = [&](double y, const std::string& v, bool strong = false) {
+        set_font(L, cfg.value_pt, strong);
+        text(cx1 - cfg.row_pad, y, cfg.row_h, v, strong ? pal.text : pal.muted, 2);
+    };
+    double t = card(txt.wb_overview, 2);
+    label(t, txt.wb_today);
+    value(t, dur(wb_total(days[0])), true);
+    label(t + cfg.row_h, txt.wb_yesterday);
+    value(t + cfg.row_h, dur(wb_total(days[1])));
+
+    WbWeek w = wb_week(days);
+    auto top = wb_top(w.apps, cfg.wb_top);
+    t = card(txt.wb_week, 2 + int(top.size()));
+    label(t, txt.wb_total);
+    value(t, dur(w.total), true);
+    label(t + cfg.row_h, txt.wb_avg);
+    value(t + cfg.row_h, dur(w.avg));
+    for (size_t i = 0; i < top.size(); i++) {
+        char b[160];
+        snprintf(b, sizeof b, txt.wb_top_fmt.c_str(), int(i + 1), top[i].first.c_str());
+        label(t + (2 + i) * cfg.row_h, b);
+        value(t + (2 + i) * cfg.row_h, dur(top[i].second));
+    }
+
+    // chart: oldest left, today right; click a day for its apps below
+    auto apps = wb_top(days[wb_sel], cfg.wb_day_apps);
+    int rows = 1 + std::max<int>(1, apps.size());
+    t = card(txt.wb_days, rows, cfg.wb_chart_h + cfg.row_h);
+    int64_t peak = 1;
+    for (auto& d : days) peak = std::max(peak, wb_total(d));
+    double x0 = cx0 + cfg.row_pad, x1 = cx1 - cfg.row_pad, cw = (x1 - x0) / 7, bw = cw * cfg.wb_bar_fill / 100.0, base = t + cfg.wb_chart_h;
+    for (int i = 0; i < 7; i++) {
+        int d = 6 - i;
+        double h = std::max(double(cfg.track_h), (cfg.wb_chart_h - cfg.row_pad) * double(wb_total(days[d])) / peak), x = x0 + i * cw + (cw - bw) / 2;
+        round_rect(cr, x, base - h, bw, h, std::min(bw, h) / 4);
+        fill(d == wb_sel ? pal.accent : pal.border);
+        set_font(L, cfg.desc_pt, d == wb_sel);
+        text(x0 + i * cw + cw / 2, base, cfg.row_h, wb_date(d, "%a"), d == wb_sel ? pal.text : pal.muted, 1);
+        add_hit({x0 + i * cw, t, x0 + (i + 1) * cw, base + cfg.row_h, 0, [d](double, double) { wb_sel = d; dirty = true; }, nullptr,
+                 [](int dir) { wb_sel = std::clamp(wb_sel - dir, 0, 6); dirty = true; }, nullptr}, i == 0);
+    }
+    double y = base + cfg.row_h;
+    label(y, d_title(wb_sel));
+    value(y, dur(wb_total(days[wb_sel])), true);
+    y += cfg.row_h;
+    if (apps.empty()) label(y, txt.wb_nothing, "", true);
+    for (auto& [a, ms] : apps) {
+        label(y, a);
+        value(y, dur(ms));
+        y += cfg.row_h;
+    }
+
+    t = card(txt.wb_options, 1);
+    double r = label(t, txt.wb_report, txt.wb_report_desc);
+    toggle(r, t, theme.wb_report, [](bool on) { theme.wb_report = on; commit(); });
+}
+
 void page_game() {
     double t = card(txt.game_card, 5);
     double r = label(t, txt.game_toggle, txt.game_toggle_desc);
@@ -1196,7 +1271,7 @@ void page_about() {
     }
 }
 
-void (*pages[PAGE_COUNT])() = {page_appearance, page_fonts, page_display, page_bar, page_panel, page_wallpaper, page_notifications, page_lock, page_game, page_battery, page_keyboard, page_about};
+void (*pages[PAGE_COUNT])() = {page_appearance, page_fonts, page_display, page_bar, page_panel, page_wallpaper, page_notifications, page_lock, page_wellbeing, page_game, page_battery, page_keyboard, page_about};
 
 // ── wayland ──────────────────────────────────────────────────────────────────
 wl_display* dpy;

@@ -181,12 +181,14 @@ Album art is cached in `~/.cache/nbar/art`. New secured networks ask for the pas
   prev/play/next; right click: next), network opens a Wi-Fi popup (on/off, tap a network to switch or connect,
   trash icon forgets a saved network, Network settings), volume mutes,
   power mode cycles. Scroll on volume or brightness: ±5%.
-- Screen time (󱎫 item): today's total; click for the top apps and a 7-day chart. Counts the focused window's app
+- Digital wellbeing (󱎫 item / panel tile): today's total; click for the top apps, a 7-day chart (click a day to see
+  it) and the week's total, daily average and top 3. A weekly summary notification (wellbeing.weekly_report) and a
+  Settings page with the same figures. Counts the focused window's app
   from niri's events; stops after `cfg.st_idle_s` without input and never counts suspend. One small file per day in
   `$XDG_STATE_HOME/niri-dots/screentime/`.
 - Side panel: move the pointer into the top-right corner (or Mod+Shift+C). Clock, quick tiles (Wi-Fi and Bluetooth
   with › for their lists, Do Not Disturb, Stay awake = idle inhibitor, game mode, power profile; Sound, Calendar, System,
-  Screen time open the bar's popups beside it), network speed and data, a Disk tile (its popup: read / write speed, totals since boot, each
+  Digital wellbeing open the bar's popups beside it), network speed and data, a Disk tile (its popup: read / write speed, totals since boot, each
   real partition with used / total; read only while that popup is open), sliders for screen brightness, keyboard backlight (when
   the laptop has one) and volume, now playing, recent notifications, battery / CPU / RAM / screen time. Closes when the pointer leaves, on
   Esc or the key again. Settings > Side panel: hot corner, width, notifications shown,
