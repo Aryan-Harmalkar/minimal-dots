@@ -1,6 +1,7 @@
 // nlive: live (video) wallpaper for niri-dots. nwall starts it when the wallpaper is a video and stops it otherwise.
 //   nlive FILE             play FILE on the background layer: looped, silent
 //   nlive poster FILE OUT  save one frame of FILE as a JPEG (picker thumbnail, the still under the video, lock screen)
+//   nlive convert FILE OUT W H  re-encode FILE to cover W x H (run by the player itself, see convert_if_big)
 // libmpv decodes on the GPU and draws straight into an EGL surface, so frames never pass through the CPU. Playback
 // pauses while a window covers the screen (Settings > Wallpaper > Live), on battery if asked, and while the
 // compositor stops asking for frames (the wallpaper is hidden).
@@ -25,6 +26,10 @@
 #include <poll.h>
 #include <signal.h>
 #include <sys/eventfd.h>
+#include <sys/syscall.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <spawn.h>
 #include <sys/prctl.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
@@ -42,6 +47,11 @@ struct Config {
     double cover = 0.9;                // "maximized": the active window's tile spans this much of the screen both ways
     int hidden_ms = 1500;              // no frame callback for this long: the wallpaper is hidden, pause
     int power_poll_s = 10;             // AC / battery check, only while "pause on battery" is on
+    // a video bigger than the screen is converted once to screen size: GPUs decode H.264 only up to 4K, so an 8K file
+    // decodes on the CPU (~2 cores) and holds ~50 MB a frame; the screen-size copy decodes on the GPU at ~5 % CPU
+    double convert_over = 1.25;        // either side this much bigger than the screen
+    std::string convert_cache = "nwall/live";  // under $XDG_CACHE_HOME
+    std::string encoder = "libx264", encoder_opts = "preset=veryfast,crf=20";
     int sleep_s = 30;                  // paused this long: restart without the player (~100 MB less), nwall's still shows
 } cfg;
 
@@ -84,6 +94,64 @@ int poster_main(const std::string& file, const std::string& out) {
     mpv_terminate_destroy_p(m);
     fs::remove_all(dir, ec);
     return rc;
+}
+
+// ── conversion ───────────────────────────────────────────────────────────────
+int convert_main(const std::string& file, const std::string& out, int w, int h) {
+    prctl(PR_SET_PDEATHSIG, SIGKILL);  // stops with the player
+    setpriority(PRIO_PROCESS, 0, 19);  // a one-off job: everything else first
+    mpv_handle* m = load_mpv() ? mpv_create_p() : nullptr;
+    if (!m) return 1;
+    std::string tmp = out + ".part", vf = "scale=w=" + std::to_string(w) + ":h=" + std::to_string(h) +
+                                         ":force_original_aspect_ratio=increase:force_divisible_by=2";
+    for (auto [k, v] : {std::pair{"o", tmp.c_str()}, {"of", "mp4"}, {"ovc", cfg.encoder.c_str()}, {"ovcopts", cfg.encoder_opts.c_str()},
+                        {"vf", vf.c_str()}, {"hwdec", "vaapi-copy"}, {"aid", "no"}, {"sid", "no"}, {"terminal", "no"}, {"load-scripts", "no"}})
+        mpv_set_option_string_p(m, k, v);
+    int rc = 1;
+    if (mpv_initialize_p(m) >= 0) {
+        const char* cmd[] = {"loadfile", file.c_str(), nullptr};
+        mpv_command_p(m, cmd);
+        for (;;) {
+            mpv_event* e = mpv_wait_event_p(m, -1);
+            if (e->event_id == MPV_EVENT_END_FILE) { rc = static_cast<mpv_event_end_file*>(e->data)->reason == MPV_END_FILE_REASON_EOF ? 0 : 1; break; }
+            if (e->event_id == MPV_EVENT_SHUTDOWN) break;
+        }
+    }
+    mpv_terminate_destroy_p(m);  // finishes the file
+    std::error_code ec;
+    if (rc == 0 && fs::file_size(tmp, ec) > 0 && rename(tmp.c_str(), out.c_str()) == 0) return 0;
+    fs::remove(tmp, ec);
+    return 1;
+}
+
+// The video size from the container, without decoding: 0 x 0 if unreadable.
+std::pair<int, int> video_size(const std::string& file) {
+    mpv_handle* m = load_mpv() ? mpv_create_p() : nullptr;
+    if (!m) return {0, 0};
+    for (auto [k, v] : {std::pair{"vo", "null"}, {"aid", "no"}, {"pause", "yes"}, {"terminal", "no"}, {"load-scripts", "no"}})
+        mpv_set_option_string_p(m, k, v);
+    int64_t w = 0, h = 0;
+    if (mpv_initialize_p(m) >= 0) {
+        const char* cmd[] = {"loadfile", file.c_str(), nullptr};
+        mpv_command_p(m, cmd);
+        for (mpv_event* e; (e = mpv_wait_event_p(m, cfg.poster_timeout_s))->event_id != MPV_EVENT_NONE;) {
+            if (e->event_id == MPV_EVENT_FILE_LOADED) {
+                mpv_get_property_p(m, "width", MPV_FORMAT_INT64, &w);
+                mpv_get_property_p(m, "height", MPV_FORMAT_INT64, &h);
+                break;
+            }
+            if (e->event_id == MPV_EVENT_END_FILE || e->event_id == MPV_EVENT_SHUTDOWN) break;
+        }
+    }
+    mpv_terminate_destroy_p(m);
+    return {int(w), int(h)};
+}
+
+std::string converted_path(const std::string& file, int w, int h) {
+    std::error_code ec;
+    auto t = fs::last_write_time(file, ec).time_since_epoch().count();
+    std::string key = file + "|" + std::to_string(t) + "|" + std::to_string(w) + "x" + std::to_string(h);
+    return cache_home() + "/" + cfg.convert_cache + "/" + std::to_string(std::hash<std::string>{}(key)) + ".mp4";
 }
 
 // ── wayland + EGL ────────────────────────────────────────────────────────────
@@ -306,6 +374,47 @@ bool player_start() {
     return true;
 }
 
+// The file to play: FILE, or its screen-size copy (made now in a child process, so the decoder's memory goes back
+// when it ends; the still poster shows meanwhile). "" when we were told to stop during the conversion.
+// shortcut: copies of videos no longer used stay in the cache dir, prune if it ever matters.
+std::string convert_if_big(const std::string& file, int sfd) {
+    std::string out = converted_path(file, W, H);
+    if (fs::exists(out)) return out;
+    auto [vw, vh] = video_size(file);
+    if (vw <= cfg.convert_over * W && vh <= cfg.convert_over * H) return file;
+    std::error_code ec;
+    fs::create_directories(fs::path(out).parent_path(), ec);
+    std::string exe = fs::read_symlink("/proc/self/exe").string(), ws = std::to_string(W), hs = std::to_string(H);
+    char* argv[] = {exe.data(), const_cast<char*>("convert"), const_cast<char*>(file.c_str()), out.data(), ws.data(), hs.data(), nullptr};
+    posix_spawnattr_t a;
+    posix_spawnattr_init(&a);
+    sigset_t none;
+    sigemptyset(&none);
+    posix_spawnattr_setsigmask(&a, &none);  // not our blocked signals
+    posix_spawnattr_setflags(&a, POSIX_SPAWN_SETSIGMASK);
+    pid_t pid;
+    int rc = posix_spawn(&pid, exe.c_str(), nullptr, &a, argv, environ);
+    posix_spawnattr_destroy(&a);
+    if (rc != 0) return file;
+    int pfd = int(syscall(SYS_pidfd_open, pid, 0));
+    if (pfd < 0) { int st = 1; waitpid(pid, &st, 0); return WIFEXITED(st) && WEXITSTATUS(st) == 0 ? out : file; }  // kernel < 5.3
+    for (;;) {
+        wl_display_flush(dpy);
+        pollfd fds[] = {{pfd, POLLIN, 0}, {sfd, POLLIN, 0}, {wl_display_get_fd(dpy), POLLIN, 0}};
+        if (poll(fds, 3, -1) < 0 && errno != EINTR) break;
+        if (fds[1].revents & POLLIN) { kill(pid, SIGTERM); waitpid(pid, nullptr, 0); return ""; }
+        if ((fds[2].revents & POLLIN) && wl_display_dispatch(dpy) < 0) break;
+        if (fds[0].revents & POLLIN) {
+            int st = 1;
+            waitpid(pid, &st, 0);
+            close(pfd);
+            return WIFEXITED(st) && WEXITSTATUS(st) == 0 ? out : file;
+        }
+    }
+    kill(pid, SIGTERM);
+    return file;
+}
+
 // Paused for a while: exec ourselves afresh, asleep. Only a new process gives every byte of the player back.
 void go_to_sleep() {
     double t = 0;
@@ -350,7 +459,8 @@ int play_main(const std::string& file, bool asleep) {
     sleep_fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
     hidden_fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
     power_fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
-    video = file;
+    video = asleep ? file : convert_if_big(file, sfd);  // asleep: file is already the one to play
+    if (video.empty()) return 0;
     int theme_fd = watch_theme(), niri_fd = niri_events();
     if (asleep && niri_fd >= 0) paused_for = P_ASLEEP;
     else if (!player_start()) return 1;
@@ -424,6 +534,7 @@ void selftest() {
 int main(int argc, char** argv) {
     std::string cmd = argc > 1 ? argv[1] : "";
     if (cmd == "poster" && argc > 3) return poster_main(argv[2], argv[3]);
+    if (cmd == "convert" && argc > 5) return convert_main(argv[2], argv[3], atoi(argv[4]), atoi(argv[5]));
     if (cmd == "--selftest") { selftest(); return 0; }
     if (argc == 2 && cmd[0] != '-') return play_main(cmd, false);
     if (argc == 4 && !strcmp(argv[2], "--asleep")) { resume_at = atof(argv[3]); return play_main(cmd, true); }  // from go_to_sleep
