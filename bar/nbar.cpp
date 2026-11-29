@@ -1603,6 +1603,31 @@ void session_track() {  // every second: remember what you changed (not what gam
     if (!power.empty()) session_set("power_profile", power);
 }
 
+// Keyboard light follows the accent (Settings > Keyboard): asusd's Aura object, found through its object manager.
+void kbd_follow_accent() {
+    if (!theme.kbd_accent || !ybus) return;
+    using Rgb = sdbus::Struct<uint8_t, uint8_t, uint8_t>;
+    using ModeData = sdbus::Struct<uint32_t, uint32_t, Rgb, Rgb, std::string, std::string>;
+    static std::unique_ptr<sdbus::IProxy> aura;
+    static bool looked;
+    try {
+        if (!looked) {
+            looked = true;
+            auto root = sdbus::createProxy(*ybus, sdbus::ServiceName{"xyz.ljones.Asusd"}, sdbus::ObjectPath{"/"});
+            std::map<sdbus::ObjectPath, std::map<std::string, std::map<std::string, sdbus::Variant>>> objs;
+            root->callMethod("GetManagedObjects").onInterface("org.freedesktop.DBus.ObjectManager").storeResultsTo(objs);
+            for (auto& [path, ifs] : objs)
+                if (ifs.count("xyz.ljones.Aura")) { aura = sdbus::createProxy(*ybus, sdbus::ServiceName{"xyz.ljones.Asusd"}, path); break; }
+        }
+        if (!aura) return;
+        ModeData d = aura->getProperty("LedModeData").onInterface("xyz.ljones.Aura").get<ModeData>();
+        Rgb want{uint8_t(pal.accent >> 16), uint8_t(pal.accent >> 8 & 255), uint8_t(pal.accent & 255)};
+        if (d.get<2>() == want) return;  // asusd saves its config on every change: write only when it differs
+        d.get<2>() = want;
+        aura->setProperty("LedModeData").onInterface("xyz.ljones.Aura").toValue(d);
+    } catch (const sdbus::Error& e) { fprintf(stderr, "nbar: keyboard accent: %s\n", e.what()); }
+}
+
 void read_notif_history() {
     std::vector<Past> v;
     try {
@@ -3213,6 +3238,7 @@ void theme_cb(pa_mainloop_api*, pa_io_event*, int fd, pa_io_event_flags_t, void*
     if ((S != old_s || style != old_style) && !hidden) { destroy_surface(); create_surface(); }
     if (S != old_s) panel_close();
     corner_update();
+    kbd_follow_accent();
     hide_osd();
     dirty = true;
 }
@@ -3563,6 +3589,7 @@ int main(int argc, char** argv) {
     create_surface();
     game_recover();
     session_restore();
+    kbd_follow_accent();
     if ((kbd_dir = find_kbd_led()) != "") { kbd_name = fs::path(kbd_dir).filename(); kbd_max = std::max(0, kbd_read(kbd_dir, "max_brightness")); }
     corner_update();
     int ret = 0;

@@ -90,6 +90,7 @@ struct Strings {
     std::map<uint32_t, std::string> kb_modes = {{0, "Static"}, {1, "Breathe"}, {2, "Colour cycle"}, {3, "Rainbow"}, {4, "Star"},
                                                 {5, "Rain"}, {6, "Highlight"}, {7, "Laser"}, {8, "Ripple"}, {10, "Pulse"}, {11, "Comet"}, {12, "Flash"}};
     std::string kb_speeds[3] = {"Low", "Med", "High"}, kb_speed_names[3] = {"Slow", "Medium", "Fast"};
+    std::string kb_colour2 = "Second colour", kb_sat = "Saturation", kb_follow = "Use the accent colour", kb_follow_desc = "Follows it, also from the wallpaper", hex_fmt = "#%06x";
     std::string kb_when = "Lit while", kb_awake = "Awake", kb_sleep = "Asleep", kb_boot = "Booting", kb_shutdown = "Shutting down";
     std::string bat_suspend = "Suspend at", bat_suspend_desc = "Locks first, then sleeps", pct_fmt = "%d %%";
     std::string accent_auto = "Accent from wallpaper", accent_auto_desc = "Picks it from every new wallpaper";
@@ -161,6 +162,7 @@ struct Config {
     int panel_notifs_max = 6;
     int fx_ms_min = 300, fx_ms_max = 1500, fx_ms_step = 100;            // transition length slider
     int limit_min = 50, limit_max = 100, limit_step = 5;  // charge limit slider
+    int hue_steps = 12, hue_key_step = 10, sat_key_step = 10;  // keyboard colour picker
     int chart_h = 90, chart_pad = 12, chart_dot = 3;       // health history
     int suspend_max = 10;                                               // battery suspend slider: 0 (never) .. this %
     std::vector<std::string> builtin_prefixes = {"eDP", "LVDS", "DSI"};
@@ -224,7 +226,9 @@ void set_gtk_mode(bool light) {
 
 // Save the theme, regenerate niri's include and reload it. The bar does the same on its own; doing it here
 // too keeps niri in step when the bar isn't running.
+std::function<void()> after_commit;  // work to do once a drag ends (the keyboard colour goes out then, not per pixel)
 void commit() {
+    if (after_commit) { auto f = std::move(after_commit); after_commit = nullptr; f(); }
     save_theme();
     write_niri_theme();
     niri_reload();
@@ -883,6 +887,76 @@ template <class T> void aura_set(const char* prop, const T& v) {
     dirty = true;
 }
 
+// hue 0..360, sat 0..1 at full value <-> 0xRRGGBB
+uint32_t hs_rgb(double h, double sat) {
+    double c = sat, x = c * (1 - std::fabs(std::fmod(h / 60, 2) - 1)), m = 1 - c, r = 0, g = 0, b = 0;
+    int k = int(h / 60) % 6;
+    if (k == 0) r = c, g = x; else if (k == 1) r = x, g = c; else if (k == 2) g = c, b = x;
+    else if (k == 3) g = x, b = c; else if (k == 4) r = x, b = c; else r = c, b = x;
+    auto byte = [m](double v) { return uint32_t(std::lround((v + m) * 255)); };
+    return byte(r) << 16 | byte(g) << 8 | byte(b);
+}
+void rgb_hs(uint32_t c, double& h, double& sat) {
+    double r = (c >> 16) / 255.0, g = (c >> 8 & 255) / 255.0, b = (c & 255) / 255.0;
+    double mx = std::max({r, g, b}), mn = std::min({r, g, b}), d = mx - mn;
+    sat = mx > 0 ? d / mx : 0;
+    h = d == 0 ? 0 : mx == r ? 60 * std::fmod((g - b) / d + 6, 6) : mx == g ? 60 * ((b - r) / d + 2) : 60 * ((r - g) / d + 4);
+}
+
+// What the picker shows while dragging (sent to asusd on release); -1 = show the keyboard's colour.
+int64_t kb_shown[2] = {-1, -1};
+
+// Two rows for colour `which` (0 = first, 1 = breathe's second): preview + hue bar, saturation bar.
+void colour_picker(double& y, int which, const ModeData& md, bool disabled) {
+    const Rgb& cur = which == 0 ? md.get<2>() : md.get<3>();
+    uint32_t c = kb_shown[which] >= 0 ? uint32_t(kb_shown[which]) : uint32_t(cur.get<0>()) << 16 | uint32_t(cur.get<1>()) << 8 | cur.get<2>();
+    double h, sat;
+    rgb_hs(c, h, sat);
+    char hex[16];
+    snprintf(hex, sizeof hex, txt.hex_fmt.c_str(), c);
+    auto send = [which, md](uint32_t col) {
+        after_commit = [which, md, col] {  // on release
+            ModeData d = md;
+            Rgb v{uint8_t(col >> 16), uint8_t(col >> 8 & 255), uint8_t(col & 255)};
+            (which == 0 ? d.get<2>() : d.get<3>()) = v;
+            aura_set("LedModeData", d);
+            kb_shown[which] = -1;
+        };
+    };
+    auto bar = [&](double yy, auto stop_colour, double t, auto on_pos) {  // a gradient track with a knob
+        double right = cx1 - cfg.row_pad, x1 = right - cfg.value_w, x0 = x1 - cfg.slider_w, cy = yy + cfg.row_h / 2.0, hh = cfg.track_h * 2.5;
+        cairo_pattern_t* g = cairo_pattern_create_linear(x0, 0, x1, 0);
+        for (int i = 0; i <= cfg.hue_steps; i++) {
+            uint32_t sc = stop_colour(double(i) / cfg.hue_steps);
+            cairo_pattern_add_color_stop_rgb(g, double(i) / cfg.hue_steps, (sc >> 16) / 255.0, (sc >> 8 & 255) / 255.0, (sc & 255) / 255.0);
+        }
+        round_rect(cr, x0, cy - hh / 2, x1 - x0, hh, hh / 2);
+        cairo_set_source(cr, g);
+        if (disabled) cairo_paint_with_alpha(cr, 0.3); else cairo_fill(cr);
+        cairo_new_path(cr);
+        cairo_pattern_destroy(g);
+        cairo_arc(cr, x0 + (x1 - x0) * t, cy, cfg.knob / 2.0, 0, 2 * M_PI);
+        fill(disabled ? pal.muted : pal.text);
+        auto at = [x0, x1](double px) { return std::clamp((px - x0) / (x1 - x0), 0.0, 1.0); };
+        add_hit({x0 - cfg.knob, cy - cfg.knob, x1 + cfg.knob, cy + cfg.knob, 0,
+                 [=](double px, double) { on_pos(at(px)); }, [=](double px, double) { on_pos(at(px)); },
+                 [=](int dir) { on_pos(std::clamp(t + dir * 0.03, 0.0, 1.0)); commit(); }, nullptr, disabled});
+        return right;
+    };
+    double r = label(y, which == 0 ? txt.kb_colour : txt.kb_colour2, hex, disabled);
+    double right = bar(y, [](double t) { return hs_rgb(t * 359.9, 1); }, h / 360.0,
+                       [which, sat, send](double t) { uint32_t col = hs_rgb(t * 359.9, std::max(sat, 0.05)); kb_shown[which] = col; send(col); dirty = true; });
+    cairo_new_sub_path(cr);  // preview
+    cairo_arc(cr, right - cfg.swatch / 2.0, y + cfg.row_h / 2.0, cfg.swatch / 2.0 - 1, 0, 2 * M_PI);
+    fill(c);
+    (void)r;
+    y += cfg.row_h;
+    label(y, txt.kb_sat, "", disabled);
+    bar(y, [h](double t) { return hs_rgb(h, t); }, sat,
+        [which, h, send](double t) { uint32_t col = hs_rgb(h, t); kb_shown[which] = col; send(col); dirty = true; });
+    y += cfg.row_h;
+}
+
 void page_keyboard() {
     std::string dir = find_kbd_led();
     if (dir.empty()) { label(card(txt.kb_card, 1), txt.kb_none, "", true); return; }
@@ -901,7 +975,7 @@ void page_keyboard() {
     ModeData md = aura_get<ModeData>("LedModeData", ModeData{});
     uint32_t mode = aura_get<uint32_t>("LedMode", 0);
     bool has_colour = mode == 0 || mode == 1, has_speed = mode != 0;
-    t = card(txt.kb_fx_card, 1 + (has_colour ? 1 : 0) + (has_speed ? 1 : 0));
+    t = card(txt.kb_fx_card, 1 + (has_colour ? 1 + 2 * (mode == 1 ? 2 : 1) : 0) + (has_speed ? 1 : 0));
     double y = t;
     r = label(y, txt.kb_mode);
     std::vector<std::string> names;
@@ -912,30 +986,20 @@ void page_keyboard() {
     }
     segmented(r, y, names, sel, [modes](int i) { aura_set("LedMode", modes[i]); });
     y += cfg.row_h;
-    if (has_colour) {  // the accent swatches, plus white
-        r = label(y, txt.kb_colour);
-        std::vector<uint32_t> cs = cfg.accents;
-        cs.push_back(0xffffff);
-        double n = cs.size(), rad = cfg.swatch / 2.0, sc = y + cfg.row_h / 2.0;
-        uint32_t cur = uint32_t(md.get<2>().get<0>()) << 16 | uint32_t(md.get<2>().get<1>()) << 8 | md.get<2>().get<2>();
-        for (size_t i = 0; i < cs.size(); i++) {
-            double sx = r - (n - i) * (cfg.swatch + cfg.swatch_gap) + cfg.swatch_gap + rad;
-            cairo_arc(cr, sx, sc, rad - cfg.ring_w - 1, 0, 2 * M_PI);
-            fill(cs[i]);
-            if (cs[i] == cur) {
-                cairo_arc(cr, sx, sc, rad, 0, 2 * M_PI);
-                rgb(cr, pal.text);
-                cairo_set_line_width(cr, cfg.ring_w);
-                cairo_stroke(cr);
+    if (has_colour) {  // any colour: hue and saturation bars (keyboards light at full value)
+        r = label(y, txt.kb_follow, txt.kb_follow_desc);
+        toggle(r, y, theme.kbd_accent, [md](bool on) {
+            theme.kbd_accent = on;
+            if (on) {  // apply now; nbar keeps it in step afterwards
+                ModeData d = md;
+                d.get<2>() = Rgb{uint8_t(pal.accent >> 16), uint8_t(pal.accent >> 8 & 255), uint8_t(pal.accent & 255)};
+                aura_set("LedModeData", d);
             }
-            uint32_t c = cs[i];
-            add_hit({sx - rad, sc - rad, sx + rad, sc + rad, 0, [c, md](double, double) {
-                         ModeData d = md;
-                         d.get<2>() = Rgb{uint8_t(c >> 16), uint8_t(c >> 8 & 255), uint8_t(c & 255)};
-                         aura_set("LedModeData", d);
-                     }, nullptr, nullptr, nullptr}, false);
-        }
+            commit();
+        });
         y += cfg.row_h;
+        for (int which = 0; which < (mode == 1 ? 2 : 1); which++)  // breathe fades between two colours
+            colour_picker(y, which, md, theme.kbd_accent && which == 0);
     }
     if (has_speed) {
         r = label(y, txt.kb_speed);

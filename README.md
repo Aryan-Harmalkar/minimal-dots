@@ -63,7 +63,8 @@ Build: `cd settings && make && make test && make install`. Needs gio, sdbus-c++,
   `nsettings apply` does the same by hand.
 
 Keyboard backlight (Settings > Keyboard): brightness levels for any `*kbd_backlight` LED through logind; with asusd
-also effect, colour, speed and when it is lit (awake / asleep / boot / shutdown), found through asusd's object manager.
+also effect, any colour (hue + saturation; Breathe has two), speed, "use the accent colour"
+(nbar re-applies it when the accent changes, writing only on a real change) and when it is lit (awake / asleep / boot / shutdown), found through asusd's object manager.
 
 ## nkeys
 
