@@ -183,7 +183,8 @@ Album art is cached in `~/.cache/nbar/art`. New secured networks ask for the pas
   `$XDG_STATE_HOME/niri-dots/screentime/`.
 - Side panel: move the pointer into the top-right corner (or Mod+Shift+C). Clock, quick tiles (Wi-Fi and Bluetooth
   with › for their lists, Do Not Disturb, Stay awake = idle inhibitor, game mode, power profile; Sound, Calendar, System,
-  Screen time open the bar's popups beside it), network speed and data, sliders for screen brightness, keyboard backlight (when
+  Screen time open the bar's popups beside it), network speed and data, disk read / write speed and totals since login (read only while
+  the panel is open; physical disks from /proc/diskstats), sliders for screen brightness, keyboard backlight (when
   the laptop has one) and volume, now playing, recent notifications, battery / CPU / RAM / screen time. Closes when the pointer leaves, on
   Esc or the key again. Settings > Side panel: hot corner, width, notifications shown,
   and a switch for every tile and section (`panel.*` in theme.conf).

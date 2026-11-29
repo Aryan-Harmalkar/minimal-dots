@@ -84,6 +84,7 @@ struct Strings {
     // side panel
     std::string panel_time_fmt = "%H:%M", panel_date_fmt = "%A, %d %B", panel_settings = "󰒓", panel_power = "󰐥", more = "󰅂";
     std::string kbd = "󰌌";
+    std::string d_now = "Disk now", d_read = "R", d_write = "W", d_session = "Since login";
     std::string t_sound = "Sound", s_sound = "Outputs & apps", t_cal = "Calendar", cal_fmt = "%a, %d %b", t_sys = "System",
                 sys_fmt = "CPU %d%% · RAM %d%%", t_time = "Screen time", i_cal = "󰃭", p_net = "Network";
     std::string t_wifi = "Wi-Fi", t_bt = "Bluetooth", t_dnd = "Do Not Disturb", t_awake = "Stay awake", t_game = "Game mode", t_power = "Power";
@@ -793,6 +794,47 @@ void tick_sys() {
 }
 
 void session_track();
+
+// ── disk activity for the side panel: counted once at login, then read only while the panel is open ──
+int64_t mono_ms();
+struct DiskIO { uint64_t rd = 0, wr = 0; };  // bytes since boot, all physical disks
+std::vector<std::string> disks;              // physical block devices (they have a device/ link; loop, zram, dm don't)
+DiskIO disk_base, disk_prev;                  // at login / at the last read
+int64_t disk_prev_ms;
+std::string disk_speed, disk_total;
+
+DiskIO disk_counters() {
+    if (disks.empty()) {
+        std::error_code ec;
+        for (auto& e : fs::directory_iterator("/sys/block", ec))
+            if (fs::exists(e.path() / "device")) disks.push_back(e.path().filename());
+    }
+    DiskIO d;
+    std::ifstream f("/proc/diskstats");
+    for (std::string line; std::getline(f, line);) {
+        std::istringstream l(line);
+        std::string major, minor, name;
+        uint64_t v[7] = {};
+        l >> major >> minor >> name;
+        for (auto& x : v) l >> x;  // reads, merged, sectors read, ms, writes, merged, sectors written
+        if (std::find(disks.begin(), disks.end(), name) != disks.end()) { d.rd += v[2] * 512; d.wr += v[6] * 512; }
+    }
+    return d;
+}
+
+void tick_disk() {
+    DiskIO now = disk_counters();
+    int64_t t = mono_ms();
+    if (disk_prev_ms && t > disk_prev_ms) {
+        double s = (t - disk_prev_ms) / 1000.0;
+        set(disk_speed, col(pal.muted, txt.d_read) + " " + fmt_speed(uint64_t((now.rd - disk_prev.rd) / s)) + "   " +
+                        col(pal.muted, txt.d_write) + " " + fmt_speed(uint64_t((now.wr - disk_prev.wr) / s)));
+    }
+    set(disk_total, col(pal.muted, txt.d_read) + " " + fmt_bytes(now.rd - disk_base.rd) + "   " + col(pal.muted, txt.d_write) + " " +
+                    fmt_bytes(now.wr - disk_base.wr));
+    disk_prev = now;
+    disk_prev_ms = t;
+}
 
 void tick_misc() {
     char b[64];
@@ -2558,6 +2600,8 @@ void panel_open_now() {
     read_notif_history();
     ensure_art();
     tick_sys();
+    disk_prev_ms = 0;  // first speed after a full second, not since the last time it was open
+    tick_disk();
 }
 
 void panel_toggle() { if (panel_open) panel_close(); else panel_open_now(); }
@@ -2716,6 +2760,17 @@ void draw_panel() {
         text(col(pal.muted, txt.today) + " " + data_day + "   " + col(pal.muted, txt.month) + " " + data_month, cfg.popup_pt, false,
              p + w - 16, y + nh * 0.72, pal.text, 2);
         y += nh + cfg.tile_gap + 2;
+    }
+
+    // disk: read / write speed now, totals since login
+    if (panel_shows("disk")) {
+        double dh = 2 * cfg.slider_row_h * 0.7;
+        card(p, y, w, dh, cfg.card_radius, pal.background, cfg.panel_card_alpha);
+        text("<b>" + txt.d_now + "</b>", cfg.small_pt, true, p + 16, y + dh * 0.3, pal.muted);
+        text("<b>" + txt.d_session + "</b>", cfg.small_pt, true, p + 16, y + dh * 0.72, pal.muted);
+        text(disk_speed.empty() ? "…" : disk_speed, cfg.popup_pt, false, p + w - 16, y + dh * 0.3, pal.text, 2);
+        text(disk_total, cfg.popup_pt, false, p + w - 16, y + dh * 0.72, pal.text, 2);
+        y += dh + cfg.tile_gap + 2;
     }
 
     // sliders
@@ -3293,6 +3348,7 @@ void tick_cb(pa_mainloop_api* a, pa_time_event* e, const timeval*, void*) {
     tick_misc();
     tick_net();
     if (bar_shows("sysmon") || pop == P_SYS || panel_open) tick_sys();
+    if (panel_open && panel_shows("disk")) tick_disk();
     if (bt_stale) read_bt();  // signals arrived faster than bt_reread_ms
     if (pop == P_MUSIC) read_pos();  // MPRIS never signals Position, so poll it only while visible
     timeval tv;
@@ -3419,6 +3475,7 @@ int main(int argc, char** argv) {
     create_surface();
     game_recover();
     session_restore();
+    disk_base = disk_counters();  // "this session" counts from login
     if ((kbd_dir = find_kbd_led()) != "") { kbd_name = fs::path(kbd_dir).filename(); kbd_max = std::max(0, kbd_read(kbd_dir, "max_brightness")); }
     corner_update();
     int ret = 0;
