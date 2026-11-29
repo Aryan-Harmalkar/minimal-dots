@@ -166,9 +166,11 @@ Build: `cd wallpaper && make && make test && make install`.
   CUDA does too). Pauses while a window is maximized / any window is open / on battery (Settings > Wallpaper > Live
   wallpaper, greyed out while off). Paused 30 s, it re-executes itself without libmpv loaded (~1 MB instead of ~105 MB)
   and resumes at the same spot when uncovered. Measured at 1080p30: ~4.6 % of one core and ~2 % GPU while visible.
-- A video more than 1.25x the screen on either side is converted once to screen size (libmpv's encoder, libx264, in a
-  low-priority child) and cached in `~/.cache/nwall/live`; the poster shows meanwhile. GPUs decode H.264 only up to 4K,
-  so an 8K file decoded on the CPU at ~170 % and 1.8 GB; its 1080p copy (made in ~10 s) plays at ~7 % and ~105 MB.
+- A video more than 1.25x the screen on either side, or faster than the screen's refresh rate, is converted once
+  (libmpv's encoder, libx264, in a low-priority child; the poster shows meanwhile) to screen size at
+  min(video fps, refresh rate). The result replaces the original as NAME.mp4 in the same folder (never over another
+  video: NAME-2.mp4). GPUs decode H.264 only up to 4K, so an 8K file decoded on the CPU at ~170 % and 1.8 GB; its
+  1080p version (made in ~10 s) plays at ~9 % of a core and ~115 MB.
 
 Accent from wallpaper (Settings > Appearance, `accent.auto`): on every wallpaper change nwall picks the image's most
 present vivid colour (hue histogram weighted by saturation x brightness), brightens it for dark mode or darkens it for

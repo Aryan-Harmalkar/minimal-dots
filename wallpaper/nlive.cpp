@@ -1,7 +1,7 @@
 // nlive: live (video) wallpaper for niri-dots. nwall starts it when the wallpaper is a video and stops it otherwise.
 //   nlive FILE             play FILE on the background layer: looped, silent
 //   nlive poster FILE OUT  save one frame of FILE as a JPEG (picker thumbnail, the still under the video, lock screen)
-//   nlive convert FILE OUT W H  re-encode FILE to cover W x H (run by the player itself, see convert_if_big)
+//   nlive convert FILE OUT W H FPS  re-encode FILE to cover W x H at most FPS (0 = keep); run by the player itself
 // libmpv decodes on the GPU and draws straight into an EGL surface, so frames never pass through the CPU. Playback
 // pauses while a window covers the screen (Settings > Wallpaper > Live), on battery if asked, and while the
 // compositor stops asking for frames (the wallpaper is hidden).
@@ -47,10 +47,10 @@ struct Config {
     double cover = 0.9;                // "maximized": the active window's tile spans this much of the screen both ways
     int hidden_ms = 1500;              // no frame callback for this long: the wallpaper is hidden, pause
     int power_poll_s = 10;             // AC / battery check, only while "pause on battery" is on
-    // a video bigger than the screen is converted once to screen size: GPUs decode H.264 only up to 4K, so an 8K file
-    // decodes on the CPU (~2 cores) and holds ~50 MB a frame; the screen-size copy decodes on the GPU at ~5 % CPU
+    // a video bigger than the screen (or faster than its refresh) is converted once, replacing the original: GPUs decode
+    // H.264 only up to 4K, so an 8K file decodes on the CPU (~2 cores) and holds ~50 MB a frame; the screen-size
+    // version decodes on the GPU at ~9 % of a core
     double convert_over = 1.25;        // either side this much bigger than the screen
-    std::string convert_cache = "nwall/live";  // under $XDG_CACHE_HOME
     std::string encoder = "libx264", encoder_opts = "preset=veryfast,crf=20";
     int sleep_s = 30;                  // paused this long: restart without the player (~100 MB less), nwall's still shows
 } cfg;
@@ -97,13 +97,14 @@ int poster_main(const std::string& file, const std::string& out) {
 }
 
 // ── conversion ───────────────────────────────────────────────────────────────
-int convert_main(const std::string& file, const std::string& out, int w, int h) {
+int convert_main(const std::string& file, const std::string& out, int w, int h, int fps) {
     prctl(PR_SET_PDEATHSIG, SIGKILL);  // stops with the player
     setpriority(PRIO_PROCESS, 0, 19);  // a one-off job: everything else first
     mpv_handle* m = load_mpv() ? mpv_create_p() : nullptr;
     if (!m) return 1;
     std::string tmp = out + ".part", vf = "scale=w=" + std::to_string(w) + ":h=" + std::to_string(h) +
-                                         ":force_original_aspect_ratio=increase:force_divisible_by=2";
+                                         ":force_original_aspect_ratio=increase:force_divisible_by=2" +
+                                         (fps > 0 ? ",fps=" + std::to_string(fps) : "");
     for (auto [k, v] : {std::pair{"o", tmp.c_str()}, {"of", "mp4"}, {"ovc", cfg.encoder.c_str()}, {"ovcopts", cfg.encoder_opts.c_str()},
                         {"vf", vf.c_str()}, {"hwdec", "vaapi-copy"}, {"aid", "no"}, {"sid", "no"}, {"terminal", "no"}, {"load-scripts", "no"}})
         mpv_set_option_string_p(m, k, v);
@@ -124,13 +125,15 @@ int convert_main(const std::string& file, const std::string& out, int w, int h) 
     return 1;
 }
 
-// The video size from the container, without decoding: 0 x 0 if unreadable.
-std::pair<int, int> video_size(const std::string& file) {
+// The video's size and frame rate from the container, without decoding: zeros if unreadable.
+struct VideoInfo { int w = 0, h = 0; double fps = 0; };
+VideoInfo video_info(const std::string& file) {
     mpv_handle* m = load_mpv() ? mpv_create_p() : nullptr;
-    if (!m) return {0, 0};
+    if (!m) return {};
     for (auto [k, v] : {std::pair{"vo", "null"}, {"aid", "no"}, {"pause", "yes"}, {"terminal", "no"}, {"load-scripts", "no"}})
         mpv_set_option_string_p(m, k, v);
     int64_t w = 0, h = 0;
+    double fps = 0;
     if (mpv_initialize_p(m) >= 0) {
         const char* cmd[] = {"loadfile", file.c_str(), nullptr};
         mpv_command_p(m, cmd);
@@ -138,20 +141,14 @@ std::pair<int, int> video_size(const std::string& file) {
             if (e->event_id == MPV_EVENT_FILE_LOADED) {
                 mpv_get_property_p(m, "width", MPV_FORMAT_INT64, &w);
                 mpv_get_property_p(m, "height", MPV_FORMAT_INT64, &h);
+                mpv_get_property_p(m, "container-fps", MPV_FORMAT_DOUBLE, &fps);
                 break;
             }
             if (e->event_id == MPV_EVENT_END_FILE || e->event_id == MPV_EVENT_SHUTDOWN) break;
         }
     }
     mpv_terminate_destroy_p(m);
-    return {int(w), int(h)};
-}
-
-std::string converted_path(const std::string& file, int w, int h) {
-    std::error_code ec;
-    auto t = fs::last_write_time(file, ec).time_since_epoch().count();
-    std::string key = file + "|" + std::to_string(t) + "|" + std::to_string(w) + "x" + std::to_string(h);
-    return cache_home() + "/" + cfg.convert_cache + "/" + std::to_string(std::hash<std::string>{}(key)) + ".mp4";
+    return {int(w), int(h), fps};
 }
 
 // ── wayland + EGL ────────────────────────────────────────────────────────────
@@ -164,12 +161,22 @@ EGLDisplay edpy = EGL_NO_DISPLAY;
 EGLSurface esurf;
 EGLContext ectx;
 int W, H;  // surface size; scale 1 (see the shortcut in nwall)
+int refresh_hz;  // first output's current mode
 bool configured, resized, running = true;
 
 const wl_registry_listener reg_lis = {
     .global = [](void*, wl_registry* r, uint32_t name, const char* iface, uint32_t ver) {
         std::string i = iface;
         if (i == wl_compositor_interface.name) comp = (wl_compositor*)wl_registry_bind(r, name, &wl_compositor_interface, 4);
+        else if (i == wl_output_interface.name && !refresh_hz) {
+            static const wl_output_listener out_lis = {
+                .geometry = [](void*, wl_output*, int32_t, int32_t, int32_t, int32_t, int32_t, const char*, const char*, int32_t) {},
+                .mode = [](void*, wl_output*, uint32_t flags, int32_t, int32_t, int32_t mhz) { if (flags & WL_OUTPUT_MODE_CURRENT) refresh_hz = (mhz + 500) / 1000; },
+                .done = [](void*, wl_output*) {}, .scale = [](void*, wl_output*, int32_t) {},
+                .name = [](void*, wl_output*, const char*) {}, .description = [](void*, wl_output*, const char*) {},
+            };
+            wl_output_add_listener((wl_output*)wl_registry_bind(r, name, &wl_output_interface, std::min(ver, 4u)), &out_lis, nullptr);
+        }
         else if (i == zwlr_layer_shell_v1_interface.name) lsh = (zwlr_layer_shell_v1*)wl_registry_bind(r, name, &zwlr_layer_shell_v1_interface, std::min(ver, 4u));
     },
     .global_remove = [](void*, wl_registry*, uint32_t) {},
@@ -374,18 +381,18 @@ bool player_start() {
     return true;
 }
 
-// The file to play: FILE, or its screen-size copy (made now in a child process, so the decoder's memory goes back
-// when it ends; the still poster shows meanwhile). "" when we were told to stop during the conversion.
-// shortcut: copies of videos no longer used stay in the cache dir, prune if it ever matters.
+// The file to play. A video bigger than the screen or faster than its refresh is converted first, in a child process
+// (the decoder's memory goes back when it ends; the still poster shows meanwhile), and the result replaces the
+// original as NAME.mp4 in the same folder. "" when we were told to stop during the conversion.
 std::string convert_if_big(const std::string& file, int sfd) {
-    std::string out = converted_path(file, W, H);
-    if (fs::exists(out)) return out;
-    auto [vw, vh] = video_size(file);
-    if (vw <= cfg.convert_over * W && vh <= cfg.convert_over * H) return file;
-    std::error_code ec;
-    fs::create_directories(fs::path(out).parent_path(), ec);
-    std::string exe = fs::read_symlink("/proc/self/exe").string(), ws = std::to_string(W), hs = std::to_string(H);
-    char* argv[] = {exe.data(), const_cast<char*>("convert"), const_cast<char*>(file.c_str()), out.data(), ws.data(), hs.data(), nullptr};
+    VideoInfo v = video_info(file);
+    bool too_fast = refresh_hz > 0 && v.fps > refresh_hz + 0.5;
+    if (!too_fast && v.w <= cfg.convert_over * W && v.h <= cfg.convert_over * H) return file;
+    fs::path src = file, out = src.parent_path() / (src.stem().string() + ".mp4");
+    for (int n = 2; out != src && fs::exists(out); n++) out = src.parent_path() / (src.stem().string() + "-" + std::to_string(n) + ".mp4");  // never over another video
+    std::string exe = fs::read_symlink("/proc/self/exe").string(), ws = std::to_string(W), hs = std::to_string(H),
+                fs_ = std::to_string(too_fast ? refresh_hz : 0), outs = out.string();
+    char* argv[] = {exe.data(), const_cast<char*>("convert"), const_cast<char*>(file.c_str()), outs.data(), ws.data(), hs.data(), fs_.data(), nullptr};
     posix_spawnattr_t a;
     posix_spawnattr_init(&a);
     sigset_t none;
@@ -397,7 +404,7 @@ std::string convert_if_big(const std::string& file, int sfd) {
     posix_spawnattr_destroy(&a);
     if (rc != 0) return file;
     int pfd = int(syscall(SYS_pidfd_open, pid, 0));
-    if (pfd < 0) { int st = 1; waitpid(pid, &st, 0); return WIFEXITED(st) && WEXITSTATUS(st) == 0 ? out : file; }  // kernel < 5.3
+    if (pfd < 0) { int st = 1; waitpid(pid, &st, 0); return WIFEXITED(st) && WEXITSTATUS(st) == 0 ? outs : file; }  // kernel < 5.3
     for (;;) {
         wl_display_flush(dpy);
         pollfd fds[] = {{pfd, POLLIN, 0}, {sfd, POLLIN, 0}, {wl_display_get_fd(dpy), POLLIN, 0}};
@@ -408,7 +415,13 @@ std::string convert_if_big(const std::string& file, int sfd) {
             int st = 1;
             waitpid(pid, &st, 0);
             close(pfd);
-            return WIFEXITED(st) && WEXITSTATUS(st) == 0 ? out : file;
+            if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) return file;
+            if (out != src) {  // another container (webm, gif...): the old file goes, nwall learns the new name
+                std::error_code ec;
+                fs::remove(src, ec);
+                std::ofstream(state_home() + "/nwall/live") << outs << "\n";
+            }
+            return outs;
         }
     }
     kill(pid, SIGTERM);
@@ -535,7 +548,7 @@ void selftest() {
 int main(int argc, char** argv) {
     std::string cmd = argc > 1 ? argv[1] : "";
     if (cmd == "poster" && argc > 3) return poster_main(argv[2], argv[3]);
-    if (cmd == "convert" && argc > 5) return convert_main(argv[2], argv[3], atoi(argv[4]), atoi(argv[5]));
+    if (cmd == "convert" && argc > 6) return convert_main(argv[2], argv[3], atoi(argv[4]), atoi(argv[5]), atoi(argv[6]));
     if (cmd == "--selftest") { selftest(); return 0; }
     if (argc == 2 && cmd[0] != '-') return play_main(cmd, false);
     if (argc == 4 && !strcmp(argv[2], "--asleep")) { resume_at = atof(argv[3]); return play_main(cmd, true); }  // from go_to_sleep
