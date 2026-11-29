@@ -57,6 +57,12 @@ struct Theme {
     bool game_dnd = true, game_hide_bar = true, game_pause_idle = true;
     bool bat_warnings = true;              // low-battery notifications and on-screen warning (nbar)
     int bat_suspend = 3;                   // suspend at this % while discharging, 0 = never
+    // game overlay (Mod+O, drawn by nbar): where, how see-through, column or row, which items
+    std::string ov_pos = "top-left";       // top-left | top-right | bottom-left | bottom-right | top | custom
+    int ov_x = 2, ov_y = 2;                // custom position, % of the free space
+    int ov_opacity = 70;                   // background, %
+    bool ov_row = false;
+    std::map<std::string, bool> ov_show;   // missing = shown, except those listed off in overlay_default_off
     bool wb_report = true;                 // digital wellbeing: a weekly summary notification
     bool kbd_accent = false;               // keyboard light follows the accent colour (nbar applies it)
     bool panel_corner = true;              // side panel opens from the top-right hot corner (nbar)
@@ -83,6 +89,13 @@ inline const char* panel_items[] = {"wifi", "bluetooth", "dnd", "awake", "game",
                                     "disk", "network", "sliders", "media", "notifications", "stats"};
 inline constexpr int PANEL_ITEMS = sizeof(panel_items) / sizeof(*panel_items), PANEL_TILES = 11;
 inline bool panel_shows(const std::string& m) { auto it = theme.panel_show.find(m); return it == theme.panel_show.end() || it->second; }
+
+inline const char* overlay_items[] = {"cpu", "gpu", "dgpu", "ram", "battery", "clock", "net"};
+inline constexpr int OVERLAY_ITEMS = sizeof(overlay_items) / sizeof(*overlay_items);
+inline bool overlay_shows(const std::string& m) {
+    auto it = theme.ov_show.find(m);
+    return it != theme.ov_show.end() ? it->second : m != "net" && m != "battery";  // the rest are on by default
+}
 
 inline bool bar_shows(const std::string& m) { auto it = theme.bar_show.find(m); return it == theme.bar_show.end() || it->second; }
 
@@ -163,6 +176,12 @@ inline void load_theme() {
         else if (k == "battery.warnings") theme.bat_warnings = yes(v);
         else if (k == "panel.hot_corner") theme.panel_corner = yes(v);
         else if (k == "wellbeing.weekly_report") theme.wb_report = yes(v);
+        else if (k == "overlay.position") theme.ov_pos = v;
+        else if (k == "overlay.x") theme.ov_x = std::clamp(atoi(v.c_str()), 0, 100);
+        else if (k == "overlay.y") theme.ov_y = std::clamp(atoi(v.c_str()), 0, 100);
+        else if (k == "overlay.opacity") theme.ov_opacity = std::clamp(atoi(v.c_str()), 0, 100);
+        else if (k == "overlay.layout") theme.ov_row = v == "row";
+        else if (k.rfind("overlay.show.", 0) == 0) theme.ov_show[k.substr(13)] = yes(v);
         else if (k == "keyboard.follow_accent") theme.kbd_accent = yes(v);
         else if (k == "panel.width_percent") theme.panel_width = std::clamp(atoi(v.c_str()), 15, 50);
         else if (k == "panel.notifications") theme.panel_notifs = std::clamp(atoi(v.c_str()), 1, 6);
@@ -227,7 +246,11 @@ inline bool save_theme() {
       << "game.pause_idle = " << (theme.game_pause_idle ? "true" : "false") << "\n\n"
       << "battery.warnings = " << (theme.bat_warnings ? "true" : "false") << "\n"
       << "battery.suspend_percent = " << theme.bat_suspend << "   # 0 = never\n\n"
-      << "wellbeing.weekly_report = " << (theme.wb_report ? "true" : "false") << "\n"
+      << "overlay.position = " << theme.ov_pos << "   # top-left | top-right | bottom-left | bottom-right | top | custom\n"
+      << "overlay.x = " << theme.ov_x << "\noverlay.y = " << theme.ov_y << "   # custom position, % of the free space\n"
+      << "overlay.opacity = " << theme.ov_opacity << "\noverlay.layout = " << (theme.ov_row ? "row" : "column") << "\n";
+    for (auto m : overlay_items) o << "overlay.show." << m << " = " << (overlay_shows(m) ? "true" : "false") << "\n";
+    o << "wellbeing.weekly_report = " << (theme.wb_report ? "true" : "false") << "\n"
       << "keyboard.follow_accent = " << (theme.kbd_accent ? "true" : "false") << "\n"
       << "panel.hot_corner = " << (theme.panel_corner ? "true" : "false") << "   # top-right corner opens the side panel\n"
       << "panel.width_percent = " << theme.panel_width << "\n"

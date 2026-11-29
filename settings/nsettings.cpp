@@ -85,6 +85,12 @@ struct Strings {
     std::string bat_limit = "Charge limit", bat_limit_desc = "80 % is gentler on the battery";
     std::string bat_once = "Charge to 100 % once", bat_once_desc = "For a trip; the limit comes back after", bat_once_btn = "Charge";
     std::string bat_history = "Health history", bat_history_empty = "One point a day from today on", bat_unknown = "–";
+    std::string ov_card = "Overlay", ov_now = "Show / hide", ov_now_desc = "Mod+O; shows changes live, for a preview", ov_switch = "Preview";
+    std::string ov_where = "Position", ov_x = "Across", ov_y = "Down", ov_opacity = "Background", ov_layout = "Layout", ov_items_card = "Overlay shows";
+    std::string ov_spots[6] = {"↖", "↑", "↗", "↙", "↘", "Custom"};
+    const char* ov_spot_keys[6] = {"top-left", "top", "top-right", "bottom-left", "bottom-right", "custom"};
+    std::string ov_layouts[2] = {"Column", "Row"};
+    std::string ov_names[OVERLAY_ITEMS] = {"CPU + temp", "iGPU + temp", "NVIDIA GPU + temp", "RAM", "Battery", "Clock", "Network speed"};
     std::string wb_overview = "Overview", wb_today = "Today", wb_yesterday = "Yesterday", wb_week = "Last 7 days";
     std::string wb_total = "Total", wb_avg = "Daily average", wb_top_fmt = "%d. %s", wb_days = "By day", wb_nothing = "Nothing recorded";
     std::string wb_day_fmt = "%A, %d %b", wb_options = "Options", wb_report = "Weekly report", wb_report_desc = "A notification with last week's totals";
@@ -1198,6 +1204,40 @@ void page_game() {
     y += cfg.row_h;
     r = label(y, txt.game_pause, txt.game_pause_desc);
     toggle(r, y, theme.game_pause_idle, [](bool on) { theme.game_pause_idle = on; commit(); });
+
+    // overlay: where and how it looks; Preview shows it so every change is visible as you make it
+    bool custom = theme.ov_pos == "custom";
+    t = card(txt.ov_card, 6);
+    r = label(t, txt.ov_now, txt.ov_now_desc);
+    button(r, t, txt.ov_switch, [] { niri_spawn({"pkill", "--signal", "SIGRTMIN+4", "-x", "nbar"}); }, true);
+    y = t + cfg.row_h;
+    r = label(y, txt.ov_where);
+    int sel2 = 0;
+    for (int i = 0; i < 6; i++) if (theme.ov_pos == txt.ov_spot_keys[i]) sel2 = i;
+    segmented(r, y, std::vector<std::string>(txt.ov_spots, txt.ov_spots + 6), sel2, [](int i) { theme.ov_pos = txt.ov_spot_keys[i]; commit(); });
+    y += cfg.row_h;
+    int* xy[2] = {&theme.ov_x, &theme.ov_y};
+    const std::string* xyn[2] = {&txt.ov_x, &txt.ov_y};
+    for (int i = 0; i < 2; i++, y += cfg.row_h) {
+        r = label(y, *xyn[i], "", !custom);
+        int* v = xy[i];
+        slider(r, y, *v, 0, 100, 1, pct(*v / 100.0), [v](double n) { *v = int(n); dirty = true; }, !custom);
+    }
+    r = label(y, txt.ov_opacity);
+    slider(r, y, theme.ov_opacity, 0, 100, 5, pct(theme.ov_opacity / 100.0), [](double n) { theme.ov_opacity = int(n); dirty = true; });
+    y += cfg.row_h;
+    r = label(y, txt.ov_layout);
+    segmented(r, y, {txt.ov_layouts[0], txt.ov_layouts[1]}, theme.ov_row, [](int i) { theme.ov_row = i == 1; commit(); });
+
+    t = card(txt.ov_items_card, (OVERLAY_ITEMS + 1) / 2);
+    double mid = (cx0 + cx1) / 2;
+    for (int i = 0; i < OVERLAY_ITEMS; i++) {
+        double ry = t + (i / 2) * cfg.row_h, left = i % 2 ? mid : cx0;
+        set_font(L, cfg.label_pt);
+        text(left + cfg.row_pad, ry, cfg.row_h, txt.ov_names[i], pal.text, 0, int(mid - cx0 - 2 * cfg.row_pad - cfg.switch_w - 8));
+        std::string key = overlay_items[i];
+        toggle((i % 2 ? cx1 : mid) - cfg.row_pad, ry, overlay_shows(key), [key](bool on) { theme.ov_show[key] = on; commit(); });
+    }
 }
 
 void page_battery() {

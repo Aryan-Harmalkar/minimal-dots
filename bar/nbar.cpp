@@ -4,6 +4,7 @@
 //   SIGRTMIN+1  brightness changed: show the OSD (sent by the brightness keys)
 //   SIGRTMIN+2  game mode on / off (Mod+Shift+G)
 //   SIGRTMIN+3  side panel open / close (Mod+Shift+C)
+//   SIGRTMIN+4  game overlay on / off (Mod+O)
 #include <cairo.h>
 #include <curl/curl.h>
 #include <pango/pangocairo.h>
@@ -39,6 +40,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <linux/input-event-codes.h>
 #include <poll.h>
@@ -86,6 +88,8 @@ struct Strings {
     // side panel
     std::string panel_time_fmt = "%H:%M", panel_date_fmt = "%A, %d %B", panel_settings = "󰒓", panel_power = "󰐥", more = "󰅂";
     std::string kbd = "󰌌";
+    std::string ov_cpu = "CPU", ov_igpu = "iGPU", ov_dgpu = "GPU", ov_ram = "RAM", ov_bat = "BAT", ov_time = "TIME", ov_net = "NET";
+    std::string ov_asleep = "asleep", ov_pct_temp = "%d%%  %d°C", ov_pct = "%d%%", ov_time_fmt = "%H:%M";
     std::string i_disk = "󰋊", t_disk = "Disk", s_disk = "Read & write", d_title = "Disk activity", d_read_now = "Reading",
                 d_write_now = "Writing", d_read_total = "Read since boot", d_write_total = "Written since boot",
                 d_mount_fmt = "%.1f of %.1f GB";
@@ -146,6 +150,12 @@ struct Config {
     double panel_min_w = 360, panel_max_w = 520;
     int panel_gap = 10, panel_radius = 20, panel_pad = 18, panel_header_h = 64, panel_btn_r = 17, panel_btn_gap = 44;
     int tile_h = 58, tile_gap = 10, tile_radius = 16, tile_icon_r = 16, tile_more_w = 26, card_radius = 16;
+    // game overlay
+    int ov_margin = 16, ov_pad = 10, ov_line_h = 20, ov_label_w = 44, ov_value_w = 96, ov_gap = 18, ov_radius = 10;
+    double ov_pt = 9.5;
+    std::string ov_value_sample = "100%  100°C";  // widest value, so the box keeps its size
+    int nv_awake_ticks = 5;  // NVML only after the GPU has been awake this many seconds in a row (a game, not a probe)
+    int nv_idle_ms = 10000, nv_cooldown_ms = 30000;  // let the NVIDIA GPU sleep: drop NVML after this long at 0 %, retry after
     int panel_scroll_step = 60, scrollbar_w = 3;  // side panel: everything above the footer scrolls
     int disk_mounts = 5, mount_bar_h = 4;        // disk popup: partitions listed
     int slider_value_w = 62;  // room right of a panel slider for "100%"
@@ -255,6 +265,12 @@ Pop pop = P_NONE;
 int PW, PH;    // popup, logical
 int PBW, PBH;  // popup buffer in pixels
 bool pconfigured, pdirty;
+// game overlay surface
+wl_surface* vsurf;
+zwlr_layer_surface_v1* vlsurf;
+int VBW, VBH;
+bool ov_on, vconfigured, vdirty;
+int out_w, out_h;  // first output's current mode, for the custom overlay position
 
 // side panel (hot corner top right, Mod+Shift+C) and its hot-corner surface
 wl_surface *nsurf, *csurf;
@@ -269,7 +285,7 @@ pa_mainloop* ml;
 pa_mainloop_api* api;
 
 struct Buf { wl_buffer* b = nullptr; void* data = nullptr; size_t size = 0; int w = 0, h = 0; bool busy = false; };
-Buf bufs[2], pbufs[2], obufs[2], nbufs[2], cbufs[2];
+Buf bufs[2], pbufs[2], obufs[2], nbufs[2], cbufs[2], vbufs[2];
 
 enum Osd { OSD_VOL, OSD_BRI, OSD_BAT, OSD_GAME };
 void show_osd(Osd kind);
@@ -3073,6 +3089,197 @@ void panel_click(double x, double y, uint32_t serial) {
     }
 }
 
+// ── game overlay (Mod+O): click-through, redrawn only when a number changes ──
+// NVIDIA through NVML, loaded at run time and used only while the GPU is already awake; dropped after it idles so the
+// card can suspend again (an open NVML handle keeps it awake).
+struct NvUtil { unsigned gpu, memory; };
+struct {
+    void* lib = nullptr;
+    void* dev = nullptr;
+    bool on = false, tried = false;
+    int awake_ticks = 0;
+    int64_t idle_since = 0, off_at = -1000000;
+    int (*init)() = nullptr;
+    int (*shutdown)() = nullptr;
+    int (*handle)(unsigned, void**) = nullptr;
+    int (*util)(void*, NvUtil*) = nullptr;
+    int (*temp)(void*, int, unsigned*) = nullptr;
+} nv;
+std::string nv_dir;  // /sys/class/drm/cardN/device of the NVIDIA GPU, "-" = none
+
+void nv_close() {
+    if (nv.on && nv.shutdown) nv.shutdown();
+    if (nv.on) nv.off_at = mono_ms();
+    nv.on = false;
+}
+
+bool nv_poll(int& u, int& t) {  // false: asleep / none / not now
+    if (nv_dir.empty()) {
+        std::error_code ec;
+        for (auto& e : fs::directory_iterator("/sys/class/drm", ec))
+            if (read_line(e.path() / "device/vendor") == "0x10de") { nv_dir = e.path() / "device"; break; }
+        if (nv_dir.empty()) nv_dir = "-";
+    }
+    if (nv_dir == "-" || read_line(nv_dir + "/power/runtime_status") != "active") { nv.awake_ticks = 0; nv_close(); return false; }
+    if (!nv.on) {
+        if (++nv.awake_ticks < cfg.nv_awake_ticks || mono_ms() - nv.off_at < cfg.nv_cooldown_ms) return false;
+        if (!nv.tried) {
+            nv.tried = true;
+            if ((nv.lib = dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL))) {
+                nv.init = (int (*)())dlsym(nv.lib, "nvmlInit_v2");
+                nv.shutdown = (int (*)())dlsym(nv.lib, "nvmlShutdown");
+                nv.handle = (int (*)(unsigned, void**))dlsym(nv.lib, "nvmlDeviceGetHandleByIndex_v2");
+                nv.util = (int (*)(void*, NvUtil*))dlsym(nv.lib, "nvmlDeviceGetUtilizationRates");
+                nv.temp = (int (*)(void*, int, unsigned*))dlsym(nv.lib, "nvmlDeviceGetTemperature");
+            }
+        }
+        if (!nv.init || !nv.handle || !nv.util || !nv.temp || nv.init() != 0) return false;
+        if (nv.handle(0, &nv.dev) != 0) { nv.shutdown(); return false; }
+        nv.on = true;
+        nv.idle_since = 0;
+    }
+    NvUtil ut{};
+    unsigned tc = 0;
+    if (nv.util(nv.dev, &ut) != 0 || nv.temp(nv.dev, 0, &tc) != 0) { nv_close(); return false; }
+    if (ut.gpu == 0) {
+        if (!nv.idle_since) nv.idle_since = mono_ms();
+        else if (mono_ms() - nv.idle_since > cfg.nv_idle_ms) { nv_close(); return false; }
+    } else nv.idle_since = 0;
+    u = int(ut.gpu);
+    t = int(tc);
+    return true;
+}
+
+int hwmon_temp(std::initializer_list<const char*> chips) {  // °C of the first chip found, -1 = none
+    std::error_code ec;
+    for (auto c : chips)
+        for (auto& e : fs::directory_iterator("/sys/class/hwmon", ec))
+            if (read_line(e.path() / "name") == c) return atoi(read_line(e.path() / "temp1_input").c_str()) / 1000;
+    return -1;
+}
+
+std::vector<std::pair<std::string, std::string>> ov_lines;
+
+void ov_tick() {
+    std::vector<std::pair<std::string, std::string>> v;
+    char b[64];
+    auto pct_temp = [&](int pct, int temp) {
+        if (temp >= 0) snprintf(b, sizeof b, txt.ov_pct_temp.c_str(), std::max(pct, 0), temp);
+        else snprintf(b, sizeof b, txt.ov_pct.c_str(), std::max(pct, 0));
+        return std::string(b);
+    };
+    if (overlay_shows("cpu")) v.push_back({txt.ov_cpu, pct_temp(cpu_pct, hwmon_temp({"k10temp", "coretemp", "zenpower"}))});
+    if (overlay_shows("gpu") && gpu_pct >= 0) v.push_back({txt.ov_igpu, pct_temp(gpu_pct, hwmon_temp({"amdgpu"}))});
+    if (overlay_shows("dgpu")) {
+        int u, t;
+        bool awake = nv_poll(u, t);
+        if (nv_dir != "-") v.push_back({txt.ov_dgpu, awake ? pct_temp(u, t) : txt.ov_asleep});
+    } else nv_close();
+    if (overlay_shows("ram")) { snprintf(b, sizeof b, txt.ov_pct.c_str(), std::max(mem_pct, 0)); v.push_back({txt.ov_ram, b}); }
+    if (overlay_shows("battery") && bat >= 0) { snprintf(b, sizeof b, txt.ov_pct.c_str(), bat); v.push_back({txt.ov_bat, b}); }
+    if (overlay_shows("clock")) {
+        time_t t = time(nullptr);
+        strftime(b, sizeof b, txt.ov_time_fmt.c_str(), localtime(&t));
+        v.push_back({txt.ov_time, b});
+    }
+    if (overlay_shows("net")) v.push_back({txt.ov_net, txt.down + fmt_short(rate_rx) + " " + txt.up + fmt_short(rate_tx)});
+    if (v != ov_lines) { ov_lines = v; vdirty = true; }
+}
+
+void ov_size(int& w, int& h) {  // logical; from the item count only, so values never resize it
+    int n = std::max<int>(1, ov_lines.size());
+    int cell = cfg.ov_label_w + cfg.ov_value_w;
+    if (theme.ov_row) { w = 2 * cfg.ov_pad + n * cell + (n - 1) * cfg.ov_gap; h = 2 * cfg.ov_pad + cfg.ov_line_h; }
+    else { w = 2 * cfg.ov_pad + cell; h = 2 * cfg.ov_pad + n * cfg.ov_line_h; }
+}
+
+void ov_hide() {
+    if (vlsurf) zwlr_layer_surface_v1_destroy(vlsurf);
+    if (vsurf) wl_surface_destroy(vsurf);
+    vlsurf = nullptr; vsurf = nullptr; vconfigured = false;
+    for (auto& b : vbufs) buf_free(b);
+    nv_close();
+}
+
+const zwlr_layer_surface_v1_listener vlsurf_lis = {
+    .configure = [](void*, zwlr_layer_surface_v1* s, uint32_t serial, uint32_t w, uint32_t h) {
+        zwlr_layer_surface_v1_ack_configure(s, serial);
+        VBW = w; VBH = h; vconfigured = vdirty = true;
+    },
+    .closed = [](void*, zwlr_layer_surface_v1*) { ov_hide(); },
+};
+
+void ov_show() {  // (re)create where theme.conf says
+    ov_hide();
+    if (!lsh || !comp) return;
+    ov_tick();
+    int w, h;
+    ov_size(w, h);
+    int pw = int(w * S), ph = int(h * S), m = int(cfg.ov_margin * S);
+    vsurf = wl_compositor_create_surface(comp);
+    vlsurf = zwlr_layer_shell_v1_get_layer_surface(lsh, vsurf, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "nbar-overlay");
+    const std::string& at = theme.ov_pos;
+    uint32_t T = ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP, B = ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM, Lf = ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT, R = ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT;
+    if (at == "custom" && out_w > 0) {
+        zwlr_layer_surface_v1_set_anchor(vlsurf, T | Lf);
+        zwlr_layer_surface_v1_set_margin(vlsurf, (out_h - ph) * theme.ov_y / 100, 0, 0, (out_w - pw) * theme.ov_x / 100);
+    } else {
+        uint32_t a = at == "top-right" ? T | R : at == "bottom-left" ? B | Lf : at == "bottom-right" ? B | R : at == "top" ? T : T | Lf;
+        zwlr_layer_surface_v1_set_anchor(vlsurf, a);
+        zwlr_layer_surface_v1_set_margin(vlsurf, m, m, m, m);
+    }
+    zwlr_layer_surface_v1_set_size(vlsurf, pw, ph);
+    zwlr_layer_surface_v1_set_exclusive_zone(vlsurf, -1);
+    zwlr_layer_surface_v1_add_listener(vlsurf, &vlsurf_lis, nullptr);
+    wl_region* r = wl_compositor_create_region(comp);  // empty input region: clicks go to the game
+    wl_surface_set_input_region(vsurf, r);
+    wl_region_destroy(r);
+    wl_surface_commit(vsurf);
+}
+
+void ov_toggle() {
+    ov_on = !ov_on;
+    if (ov_on) ov_show(); else ov_hide();
+}
+
+void draw_overlay() {
+    vdirty = false;
+    if (!vconfigured || !vsurf) return;
+    int w, h;
+    ov_size(w, h);
+    if (int(w * S) != VBW || int(h * S) != VBH) { ov_show(); return; }  // item count changed
+    Buf* b = get_buf(vbufs, VBW, VBH);
+    if (!b) { pending_draw = true; return; }
+    cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, VBW, VBH, VBW * 4);
+    cairo_t* cr = cairo_create(cs);
+    cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+    cairo_set_source_rgba(cr, 0, 0, 0, 0);
+    cairo_paint(cr);
+    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+    cairo_scale(cr, S, S);
+    round_rect(cr, 0, 0, w, h, cfg.ov_radius);
+    cairo_set_source_rgba(cr, (pal.surface >> 16 & 255) / 255.0, (pal.surface >> 8 & 255) / 255.0, (pal.surface & 255) / 255.0, theme.ov_opacity / 100.0);
+    cairo_fill(cr);
+    PangoLayout* L = pango_cairo_create_layout(cr);
+    for (size_t i = 0; i < ov_lines.size(); i++) {
+        double x = cfg.ov_pad + (theme.ov_row ? i * (cfg.ov_label_w + cfg.ov_value_w + cfg.ov_gap) : 0);
+        double y = cfg.ov_pad + (theme.ov_row ? 0 : i * cfg.ov_line_h);
+        set_font(L, cfg.ov_pt, true);
+        auto [lw, lh] = layout(L, esc(ov_lines[i].first));
+        show(cr, L, x, y + (cfg.ov_line_h - lh) / 2.0, pal.accent);
+        set_font(L, cfg.ov_pt);
+        auto [vw, vh] = layout(L, esc(ov_lines[i].second));
+        show(cr, L, x + cfg.ov_label_w, y + (cfg.ov_line_h - vh) / 2.0, pal.text);
+    }
+    g_object_unref(L);
+    cairo_destroy(cr);
+    cairo_surface_destroy(cs);
+    wl_surface_attach(vsurf, b->b, 0, 0);
+    wl_surface_damage_buffer(vsurf, 0, 0, VBW, VBH);
+    wl_surface_commit(vsurf);
+    b->busy = true;
+}
+
 // ── input ────────────────────────────────────────────────────────────────────
 wl_surface* ptr_surf;
 double px, py, scroll_acc;
@@ -3230,6 +3437,16 @@ const wl_registry_listener reg_lis = {
         else if (i == xdg_wm_base_interface.name) {
             wm = (xdg_wm_base*)wl_registry_bind(r, name, &xdg_wm_base_interface, std::min(ver, 3u));
             xdg_wm_base_add_listener(wm, &wm_lis, nullptr);
+        } else if (i == wl_output_interface.name && !out_w) {
+            static const wl_output_listener out_lis = {
+                .geometry = [](void*, wl_output*, int32_t, int32_t, int32_t, int32_t, int32_t, const char*, const char*, int32_t) {},
+                .mode = [](void*, wl_output*, uint32_t flags, int32_t w, int32_t h, int32_t) { if (flags & WL_OUTPUT_MODE_CURRENT) { out_w = w; out_h = h; } },
+                .done = [](void*, wl_output*) {},
+                .scale = [](void*, wl_output*, int32_t) {},
+                .name = [](void*, wl_output*, const char*) {},
+                .description = [](void*, wl_output*, const char*) {},
+            };
+            wl_output_add_listener((wl_output*)wl_registry_bind(r, name, &wl_output_interface, std::min(ver, 4u)), &out_lis, nullptr);
         } else if (i == wl_seat_interface.name && !seat) {
             seat = (wl_seat*)wl_registry_bind(r, name, &wl_seat_interface, std::min(ver, 5u));
             wl_seat_add_listener(seat, &seat_lis, nullptr);
@@ -3261,6 +3478,7 @@ void theme_cb(pa_mainloop_api*, pa_io_event*, int fd, pa_io_event_flags_t, void*
     if (S != old_s) panel_close();
     corner_update();
     kbd_follow_accent();
+    if (ov_on) ov_show();  // position / opacity / items may have changed
     hide_osd();
     dirty = true;
 }
@@ -3476,6 +3694,7 @@ void signal_cb(pa_mainloop_api*, pa_io_event*, int fd, pa_io_event_flags_t, void
             show_osd(OSD_BRI);
         } else if (int(si.ssi_signo) == SIGRTMIN + 2) game_toggle();
         else if (int(si.ssi_signo) == SIGRTMIN + 3) panel_toggle();
+        else if (int(si.ssi_signo) == SIGRTMIN + 4) ov_toggle();
         else pa_mainloop_quit(ml, 0);
     }
 }
@@ -3483,7 +3702,8 @@ void signal_cb(pa_mainloop_api*, pa_io_event*, int fd, pa_io_event_flags_t, void
 void tick_cb(pa_mainloop_api* a, pa_time_event* e, const timeval*, void*) {
     tick_misc();
     tick_net();
-    if (bar_shows("sysmon") || pop == P_SYS || panel_open) tick_sys();
+    if (bar_shows("sysmon") || pop == P_SYS || panel_open || ov_on) tick_sys();
+    if (ov_on) ov_tick();
     if (pop == P_DISK) tick_disk();  // only while its popup is open
     if (bt_stale) read_bt();  // signals arrived faster than bt_reread_ms
     if (pop == P_MUSIC) read_pos();  // MPRIS never signals Position, so poll it only while visible
@@ -3499,6 +3719,7 @@ int poll_func(pollfd* fds, unsigned long n, int timeout, void*) {
     if (dirty) { draw(); if (pop != P_NONE) pdirty = true; if (panel_open) ndirty = true; }
     if (pdirty) draw_popup();
     if (ndirty) draw_panel();
+    if (vdirty) draw_overlay();
     if (odirty) draw_osd();
     wl_display_dispatch_pending(dpy);
     wl_display_flush(dpy);
@@ -3557,7 +3778,7 @@ int main(int argc, char** argv) {
     signal(SIGCHLD, SIG_IGN);  // auto-reap spawned apps
     sigset_t ss;
     sigemptyset(&ss);
-    for (int s : {SIGUSR1, SIGUSR2, SIGTERM, SIGINT, SIGHUP, SIGRTMIN + 1, SIGRTMIN + 2, SIGRTMIN + 3}) sigaddset(&ss, s);
+    for (int s : {SIGUSR1, SIGUSR2, SIGTERM, SIGINT, SIGHUP, SIGRTMIN + 1, SIGRTMIN + 2, SIGRTMIN + 3, SIGRTMIN + 4}) sigaddset(&ss, s);
     sigprocmask(SIG_BLOCK, &ss, nullptr);
     int sfd = signalfd(-1, &ss, SFD_CLOEXEC);
 
