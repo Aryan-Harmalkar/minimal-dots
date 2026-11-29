@@ -86,8 +86,8 @@ struct Strings {
     std::string panel_time_fmt = "%H:%M", panel_date_fmt = "%A, %d %B", panel_settings = "󰒓", panel_power = "󰐥", more = "󰅂";
     std::string kbd = "󰌌";
     std::string i_disk = "󰋊", t_disk = "Disk", s_disk = "Read & write", d_title = "Disk activity", d_read_now = "Reading",
-                d_write_now = "Writing", d_read_total = "Read since login", d_write_total = "Written since login", d_root = "Root",
-                d_root_fmt = "%.0f of %.0f GB used";
+                d_write_now = "Writing", d_read_total = "Read since boot", d_write_total = "Written since boot",
+                d_mount_fmt = "%.1f of %.1f GB";
     std::string t_sound = "Sound", s_sound = "Outputs & apps", t_cal = "Calendar", cal_fmt = "%a, %d %b", t_sys = "System",
                 sys_fmt = "CPU %d%% · RAM %d%%", t_time = "Screen time", i_cal = "󰃭", p_net = "Network";
     std::string t_wifi = "Wi-Fi", t_bt = "Bluetooth", t_dnd = "Do Not Disturb", t_awake = "Stay awake", t_game = "Game mode", t_power = "Power";
@@ -95,7 +95,7 @@ struct Strings {
     std::string i_awake = "󰅶", i_awake_off = "󰾪", i_dnd = "󰂛", i_bell_on = "󰂚", i_power = "󰾅", i_wifi_off = "󰖪", i_music = "󰝚";
     std::string profile_names[3] = {"Saver", "Balanced", "Turbo"};
     std::string p_notifs = "Notifications", p_clear = "Clear all", p_no_notifs = "No notifications";
-    std::string f_bat = "Battery", f_cpu = "CPU", f_ram = "RAM", f_today = "Today";
+    std::string f_cpu = "CPU", f_gpu = "GPU", f_ram = "RAM", f_up = "Uptime", gpu = "󰢮", uptime = "󰔟";
     std::string st_icon = "󱎫", st_title = "Screen time", st_empty = "Nothing yet today", st_unknown = "Other";
     std::string dur_hm = "%dh %02dm", dur_m = "%dm";
     std::string game = "󰊴", game_on = "Game mode on", game_off = "Game mode off";
@@ -144,6 +144,8 @@ struct Config {
     double panel_min_w = 360, panel_max_w = 520;
     int panel_gap = 10, panel_radius = 20, panel_pad = 18, panel_header_h = 64, panel_btn_r = 17, panel_btn_gap = 44;
     int tile_h = 58, tile_gap = 10, tile_radius = 16, tile_icon_r = 16, tile_more_w = 26, card_radius = 16;
+    int panel_scroll_step = 60, scrollbar_w = 3;  // side panel: everything above the footer scrolls
+    int disk_mounts = 5, mount_bar_h = 4;        // disk popup: partitions listed
     int slider_value_w = 62;  // room right of a panel slider for "100%"
     int slider_row_h = 44, slider_knob = 8, media_h = 76, panel_art = 52, notif_card_h = 62, notif_icon_r = 13, footer_h = 54;
     int panel_anim_ms = 180, panel_leave_ms = 350, corner_px = 2;
@@ -703,7 +705,8 @@ const ext_idle_notification_v1_listener st_idle_lis = {
 ext_idle_notifier_v1* idle_notifier;
 
 // ── system monitor (/proc, /sys) ─────────────────────────────────────────────
-int cpu_pct = -1, mem_pct = -1;
+int cpu_pct = -1, mem_pct = -1, gpu_pct = -1;
+std::string gpu_busy_file, uptime_text;  // gpu: the first card reporting gpu_busy_percent (AMD); NVIDIA is left asleep
 uint64_t mem_used_kb, mem_total_kb, cpu_prev_total, cpu_prev_idle, cpu_delta;  // cpu_delta: jiffies of all CPUs per tick
 struct Proc {
     std::string name;
@@ -793,6 +796,14 @@ void tick_sys() {
         set(mem_used_kb, mem_total_kb - std::min(avail, mem_total_kb));
         set(mem_pct, int(std::lround(100.0 * mem_used_kb / mem_total_kb)));
     }
+    if (gpu_busy_file.empty()) {
+        std::error_code ec;
+        for (auto& e : fs::directory_iterator("/sys/class/drm", ec))
+            if (fs::exists(e.path() / "device/gpu_busy_percent")) { gpu_busy_file = e.path() / "device/gpu_busy_percent"; break; }
+        if (gpu_busy_file.empty()) gpu_busy_file = "-";
+    }
+    if (gpu_busy_file != "-") set(gpu_pct, atoi(read_line(gpu_busy_file).c_str()));
+    set(uptime_text, fmt_dur(int64_t(atof(read_line("/proc/uptime").c_str()) * 1000)));
     if (pop == P_SYS) { read_procs(); read_temps(); }
 }
 
@@ -800,12 +811,14 @@ void session_track();
 
 // ── disk activity for the side panel: counted once at login, then read only while the panel is open ──
 int64_t mono_ms();
+void popup_resize();
 struct DiskIO { uint64_t rd = 0, wr = 0; };  // bytes since boot, all physical disks
 std::vector<std::string> disks;              // physical block devices (they have a device/ link; loop, zram, dm don't)
-DiskIO disk_base, disk_prev;                  // at login / at the last read
+DiskIO disk_prev;                             // at the last read
 int64_t disk_prev_ms;
-std::string disk_rd_now, disk_wr_now, disk_rd_total, disk_wr_total, disk_root;
-std::string disk_base_file() { return runtime_dir() + "/nbar-disk-base"; }
+std::string disk_rd_now, disk_wr_now, disk_rd_total, disk_wr_total;
+struct Mount { std::string where, text; double used; bool operator==(const Mount&) const = default; };
+std::vector<Mount> mounts;  // real partitions (source under /dev), like df without the virtual ones
 
 DiskIO disk_counters() {
     if (disks.empty()) {
@@ -834,15 +847,23 @@ void tick_disk() {
         set(disk_rd_now, fmt_speed(uint64_t((now.rd - disk_prev.rd) / s)));
         set(disk_wr_now, fmt_speed(uint64_t((now.wr - disk_prev.wr) / s)));
     }
-    set(disk_rd_total, fmt_bytes(now.rd - disk_base.rd));
-    set(disk_wr_total, fmt_bytes(now.wr - disk_base.wr));
-    struct statvfs v;
-    if (statvfs("/", &v) == 0) {
-        char b[96];
-        uint64_t total = uint64_t(v.f_blocks) * v.f_frsize, avail = uint64_t(v.f_bavail) * v.f_frsize;
-        snprintf(b, sizeof b, txt.d_root_fmt.c_str(), (total - avail) / 1e9, total / 1e9);
-        set(disk_root, std::string(b));
+    set(disk_rd_total, fmt_bytes(now.rd));  // the kernel counts since boot, as DARK_NIRI's monitor shows
+    set(disk_wr_total, fmt_bytes(now.wr));
+    std::vector<Mount> ms;
+    std::set<std::string> seen;
+    std::ifstream mf("/proc/mounts");
+    for (std::string line; std::getline(mf, line) && int(ms.size()) < cfg.disk_mounts;) {
+        std::istringstream l(line);
+        std::string src, where;
+        l >> src >> where;
+        struct statvfs v;
+        if (src.rfind("/dev/", 0) != 0 || !seen.insert(src).second || statvfs(where.c_str(), &v) != 0 || v.f_blocks == 0) continue;
+        double total = double(v.f_blocks) * v.f_frsize, avail = double(v.f_bavail) * v.f_frsize;
+        char b[64];
+        snprintf(b, sizeof b, txt.d_mount_fmt.c_str(), (total - avail) / 1073741824.0, total / 1073741824.0);  // GiB, as df shows
+        ms.push_back({where, b, (total - avail) / total});
     }
+    if (ms != mounts) { mounts = ms; popup_resize(); }
     disk_prev = now;
     disk_prev_ms = t;
 }
@@ -1917,7 +1938,7 @@ int popup_height(Pop p) {
                line_h(cfg.small_pt) + cfg.gap_times + cfg.btn;
     if (p == P_NOTIF) return cfg.popup_pad + 2 * cfg.row_h + cfg.notif_rows * cfg.notif_row_h + 2 * cfg.line_w;
     if (p == P_BT) return cfg.popup_pad + (cfg.bt_rows + 2) * cfg.row_h + 2 * cfg.line_w;  // header + devices + footer
-    if (p == P_DISK) return cfg.popup_pad + 6 * cfg.row_h + cfg.line_w;  // title, 4 figures, root
+    if (p == P_DISK) return cfg.popup_pad + (5 + int(mounts.size())) * cfg.row_h + 2 * cfg.line_w + int(mounts.size()) * cfg.mount_bar_h;  // title, 4 figures, partitions
     if (p == P_TIME) return 2 * cfg.popup_pad + (cfg.st_rows + 2) * cfg.row_h + cfg.line_w + cfg.st_chart_h;  // title, apps, chart, weekdays
     if (p == P_SYS) return cfg.popup_pad + (5 + cfg.sys_procs) * cfg.row_h + cfg.line_w;  // title, cpu, ram, temps, header, processes
     if (p == P_CAL) return 2 * cfg.popup_pad + 2 * cfg.row_h + 6 * cfg.cal_cell;  // title, weekdays, 6 weeks
@@ -2235,10 +2256,24 @@ void draw_disk(cairo_t* cr, PangoLayout* L) {
         auto [vw, vh] = layout(L, esc(rows[i].second));
         show(cr, L, PW - p - vw, y + (rh - vh) / 2.0, pal.text);
     }
-    auto [lw, lh] = layout(L, txt.d_root);
-    show(cr, L, p, y + (rh - lh) / 2.0, pal.muted);
-    auto [vw, vh] = layout(L, esc(disk_root));
-    show(cr, L, PW - p - vw, y + (rh - vh) / 2.0, pal.text);
+    rgb(cr, pal.border);
+    cairo_rectangle(cr, p, y, PW - 2 * p, cfg.line_w);
+    cairo_fill(cr);
+    y += cfg.line_w;
+    for (auto& m : mounts) {  // one partition: mount point, used of total, a bar
+        auto [lw, lh] = layout(L, esc(m.where));
+        show(cr, L, p, y + (rh - lh) / 2.0, pal.muted);
+        auto [vw, vh] = layout(L, esc(m.text));
+        show(cr, L, PW - p - vw, y + (rh - vh) / 2.0, pal.text);
+        double by = y + rh - 2, r = cfg.mount_bar_h / 2.0;
+        round_rect(cr, p, by, PW - 2 * p, cfg.mount_bar_h, r);
+        rgb(cr, pal.border);
+        cairo_fill(cr);
+        round_rect(cr, p, by, std::max(2 * r, (PW - 2 * p) * m.used), cfg.mount_bar_h, r);
+        rgb(cr, m.used >= cfg.sys_hot ? pal.warn : pal.accent);
+        cairo_fill(cr);
+        y += rh + cfg.mount_bar_h;
+    }
 }
 
 void draw_time(cairo_t* cr, PangoLayout* L) {
@@ -2521,8 +2556,8 @@ xdg_positioner* popup_positioner() {
 
 // The audio popup grows / shrinks with its lists (xdg_popup.reposition, xdg-shell v3).
 void popup_resize() {
-    if (pop != P_AUDIO || !ppop || xdg_popup_get_version(ppop) < XDG_POPUP_REPOSITION_SINCE_VERSION) { dirty = true; return; }
-    int h = popup_height(P_AUDIO);
+    if ((pop != P_AUDIO && pop != P_DISK) || !ppop || xdg_popup_get_version(ppop) < XDG_POPUP_REPOSITION_SINCE_VERSION) { dirty = true; return; }
+    int h = popup_height(pop);
     if (h == PH) { dirty = true; return; }
     PH = h;
     PBH = int(PH * S);
@@ -2540,6 +2575,7 @@ void open_popup(Pop kind, const Hit& h, uint32_t serial, bool from_panel = false
     pop = kind;
     PW = kind == P_MUSIC ? cfg.music_w : kind == P_NOTIF ? cfg.notif_w : kind == P_BT ? cfg.bt_w : kind == P_AUDIO ? cfg.audio_w : kind == P_CAL ? 2 * cfg.popup_pad + 7 * cfg.cal_cell : kind == P_SYS ? cfg.sys_w : kind == P_TIME ? cfg.st_w : kind == P_DISK ? cfg.sys_w : cfg.wifi_w;
     popup_anchor = h;
+    if (kind == P_DISK) { disk_prev_ms = 0; tick_disk(); }  // partitions decide the height; speeds come a second later
     PH = popup_height(kind);
     PBW = int(PW * S);
     PBH = int(PH * S);
@@ -2558,7 +2594,6 @@ void open_popup(Pop kind, const Hit& h, uint32_t serial, bool from_panel = false
     else if (kind == P_BT) { read_bt(); bt_scan(true); }
     else if (kind == P_AUDIO) refresh_audio();
     else if (kind == P_CAL) cal_offset = 0;
-    else if (kind == P_DISK) { disk_prev_ms = 0; tick_disk(); }  // speeds appear after a second
     else if (kind == P_TIME) {
         for (int d = 0; d < 6; d++) {  // past days come from their files once; today is live
             st_week[d] = 0;
@@ -2581,6 +2616,7 @@ struct { bool on = false; Slider kind = SL_VOL; double x0 = 0, x1 = 1; } ndrag; 
 
 bool awake;                     // "Stay awake": nidle's idle lock / screen-off paused
 int64_t panel_t0;               // open time, for the slide-in
+double panel_scroll, panel_max_scroll;  // how far the part above the footer is scrolled, and can be
 pa_time_event* panel_timer;     // close after the pointer left
 void idle_pause_sync();
 void signal_named(const std::string& name, int sig);
@@ -2628,6 +2664,7 @@ void panel_open_now() {
     if (panel_open || !lsh || !comp) return;
     panel_open = true;
     panel_t0 = mono_ms();
+    panel_scroll = 0;
     nsurf = wl_compositor_create_surface(comp);
     nlsurf = zwlr_layer_shell_v1_get_layer_surface(lsh, nsurf, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "nbar-panel");
     zwlr_layer_surface_v1_set_anchor(nlsurf, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM);
@@ -2735,6 +2772,12 @@ void draw_panel() {
     cairo_stroke(cr);
 
     double p = cfg.panel_pad, w = NW - 2 * p, y = p;
+    bool stats = panel_shows("stats");
+    double footer_y = stats ? NH - p - cfg.footer_h : NH - p, view_h = footer_y - cfg.tile_gap / 2.0;
+    cairo_save(cr);  // everything above the footer scrolls inside this clip
+    cairo_rectangle(cr, 0, 0, NW, view_h);
+    cairo_clip(cr);
+    cairo_translate(cr, 0, -panel_scroll);
     // header: clock, date, settings + power
     time_t now = time(nullptr);
     char tb[32], db[64];
@@ -2866,9 +2909,7 @@ void draw_panel() {
         y += cfg.media_h + cfg.tile_gap + 8;
     }
 
-    // notifications, as many as fit above the footer
-    bool stats = panel_shows("stats");
-    double footer_y = stats ? NH - p - cfg.footer_h : NH - p;
+    // notifications
     if (panel_shows("notifications")) {
     text("<b>" + txt.p_notifs + "</b>", cfg.popup_pt, true, p + 4, y, pal.text);
     if (!notif_hist.empty()) {
@@ -2879,7 +2920,7 @@ void draw_panel() {
     if (notif_hist.empty()) text(txt.p_no_notifs, cfg.small_pt, false, p + 4, y + 14, pal.muted);
     int shown = 0;
     for (auto& n : notif_hist) {
-        if (shown == theme.panel_notifs || y + cfg.notif_card_h > footer_y - cfg.tile_gap) break;
+        if (shown == theme.panel_notifs) break;
         card(p, y, w, cfg.notif_card_h, cfg.card_radius - 2, pal.background, cfg.panel_card_alpha);
         double cy = y + cfg.notif_card_h / 2.0;
         circle(p + 24, cy, cfg.notif_icon_r, pal.border, 1);
@@ -2893,14 +2934,24 @@ void draw_panel() {
     }
     }
 
-    // footer: battery, CPU, RAM, screen time
+    cairo_restore(cr);
+    double max_scroll = std::max(0.0, y + p - view_h);
+    panel_max_scroll = max_scroll;
+    if (panel_scroll > max_scroll) { panel_scroll = max_scroll; ndirty = true; }
+    if (max_scroll > 0) {  // thin scrollbar on the right edge
+        double bar_h = view_h * view_h / (view_h + max_scroll), bar_y = (view_h - bar_h) * panel_scroll / max_scroll;
+        round_rect(cr, NW - cfg.scrollbar_w - 4, bar_y + 4, cfg.scrollbar_w, bar_h - 8, cfg.scrollbar_w / 2.0);
+        rgb(cr, pal.border);
+        cairo_fill(cr);
+    }
+
+    // footer, fixed: CPU, GPU, RAM, uptime
     if (stats) {
     card(p, footer_y, w, cfg.footer_h, cfg.card_radius, pal.background, cfg.panel_card_alpha);
-    std::string fv[4] = {bat >= 0 ? std::to_string(bat) + "%" : "–", std::to_string(std::max(cpu_pct, 0)) + "%",
-                         std::to_string(std::max(mem_pct, 0)) + "%", st_total_text.empty() ? "0m" : st_total_text};
-    std::string fi[4] = {charging ? txt.charging : txt.battery[std::clamp(std::max(bat, 0) * int(txt.battery.size()) / 100, 0, int(txt.battery.size()) - 1)],
-                         txt.cpu, txt.mem, txt.st_icon};
-    std::string fl[4] = {txt.f_bat, txt.f_cpu, txt.f_ram, txt.f_today};
+    std::string fv[4] = {std::to_string(std::max(cpu_pct, 0)) + "%", gpu_pct >= 0 ? std::to_string(gpu_pct) + "%" : "–",
+                         std::to_string(std::max(mem_pct, 0)) + "%", uptime_text};
+    std::string fi[4] = {txt.cpu, txt.gpu, txt.mem, txt.uptime};
+    std::string fl[4] = {txt.f_cpu, txt.f_gpu, txt.f_ram, txt.f_up};
     for (int i = 0; i < 4; i++) {
         double cx = p + w / 8 + i * w / 4;
         text(fi[i] + " <b>" + esc(fv[i]) + "</b>", cfg.popup_pt, true, cx, footer_y + cfg.footer_h / 2.0 - 6, pal.text, 1);
@@ -2942,8 +2993,8 @@ void panel_click(double x, double y, uint32_t serial) {
         case NA_BT: bt_power(!bt_powered); break;
         case NA_WIFI_MORE:
         case NA_BT_MORE:
-            panel_anchor_y0 = h.y0;
-            panel_anchor_y1 = h.y1;
+            panel_anchor_y0 = h.y0 - panel_scroll;
+            panel_anchor_y1 = h.y1 - panel_scroll;
             open_popup(h.act == NA_WIFI_MORE ? P_WIFI : P_BT, anchor, serial, true);
             break;
         case NA_DND: notif_call("SetDnd", !dnd_on); break;
@@ -2955,8 +3006,8 @@ void panel_click(double x, double y, uint32_t serial) {
         case NA_SYS:
         case NA_TIME:
         case NA_DISK:
-            panel_anchor_y0 = h.y0;
-            panel_anchor_y1 = h.y1;
+            panel_anchor_y0 = h.y0 - panel_scroll;
+            panel_anchor_y1 = h.y1 - panel_scroll;
             open_popup(h.act == NA_SOUND ? P_AUDIO : h.act == NA_CAL ? P_CAL : h.act == NA_SYS ? P_SYS : h.act == NA_TIME ? P_TIME : P_DISK, anchor, serial, true);
             break;
         case NA_VOL:
@@ -3063,12 +3114,17 @@ const wl_pointer_listener ptr_lis = {
             return;
         }
         if (!ptr_surf) return;
-        if (ptr_surf == nsurf) panel_click(px, py, serial);
+        if (ptr_surf == nsurf) panel_click(px, py + panel_scroll, serial);  // hits are in scrolled coordinates
         else if (ptr_surf == psurf) popup_click();
         else if (ptr_surf == surf) bar_click(button, serial);
     },
     .axis = [](void*, wl_pointer*, uint32_t, uint32_t axis, wl_fixed_t v) {
         if (axis != WL_POINTER_AXIS_VERTICAL_SCROLL) return;
+        if (ptr_surf && ptr_surf == nsurf) {  // the side panel scrolls (drawing clamps it)
+            panel_scroll = std::clamp(panel_scroll + (wl_fixed_to_double(v) > 0 ? cfg.panel_scroll_step : -cfg.panel_scroll_step), 0.0, panel_max_scroll);
+            ndirty = true;
+            return;
+        }
         if (ptr_surf && ptr_surf == psurf && pop == P_CAL) {  // wheel over the calendar: months
             scroll_acc += wl_fixed_to_double(v);
             for (; scroll_acc >= cfg.scroll_step; scroll_acc -= cfg.scroll_step) { cal_offset++; pdirty = true; }
@@ -3507,13 +3563,6 @@ int main(int argc, char** argv) {
     create_surface();
     game_recover();
     session_restore();
-    {  // "since login": counters at the first bar start of this login, kept in the runtime dir (cleared at logout)
-        std::ifstream f(disk_base_file());
-        if (!(f >> disk_base.rd >> disk_base.wr)) {
-            disk_base = disk_counters();
-            std::ofstream(disk_base_file()) << disk_base.rd << " " << disk_base.wr << "\n";
-        }
-    }
     if ((kbd_dir = find_kbd_led()) != "") { kbd_name = fs::path(kbd_dir).filename(); kbd_max = std::max(0, kbd_read(kbd_dir, "max_brightness")); }
     corner_update();
     int ret = 0;
