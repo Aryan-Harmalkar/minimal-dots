@@ -88,7 +88,7 @@ struct Strings {
     // side panel
     std::string panel_time_fmt = "%H:%M", panel_date_fmt = "%A, %d %B", panel_settings = "󰒓", panel_power = "󰐥", more = "󰅂";
     std::string kbd = "󰌌";
-    std::string ov_cpu = "CPU", ov_igpu = "iGPU", ov_dgpu = "GPU", ov_ram = "RAM", ov_bat = "BAT", ov_time = "TIME", ov_net = "NET";
+    std::string ov_cpu = "CPU", ov_igpu = "iGPU", ov_dgpu = "GPU", ov_ram = "RAM", ov_bat = "BAT", ov_time = "TIME", ov_net = "NET", ov_fans = "FANS", ov_rpm_fmt = "%.1fk  %.1fk";
     std::string ov_asleep = "asleep", ov_pct_temp = "%d%%  %d°C", ov_pct = "%d%%", ov_time_fmt = "%H:%M";
     std::string i_disk = "󰋊", t_disk = "Disk", s_disk = "Read & write", d_title = "Disk activity", d_read_now = "Reading",
                 d_write_now = "Writing", d_read_total = "Read since boot", d_write_total = "Written since boot",
@@ -3175,6 +3175,18 @@ void ov_tick() {
         bool awake = nv_poll(u, t);
         if (nv_dir != "-") v.push_back({txt.ov_dgpu, awake ? pct_temp(u, t) : txt.ov_asleep});
     } else nv_close();
+    if (overlay_shows("fans")) {  // CPU and GPU fan, thousands of rpm (hwmon fan labels, else the first two fans)
+        int f[2] = {-1, -1};
+        std::error_code ec;
+        for (auto& e : fs::directory_iterator("/sys/class/hwmon", ec))
+            for (int i = 1; i <= 4; i++) {
+                std::string in = read_line(e.path() / ("fan" + std::to_string(i) + "_input")), lab = read_line(e.path() / ("fan" + std::to_string(i) + "_label"));
+                if (in.empty()) continue;
+                int k = lab == "cpu_fan" ? 0 : lab == "gpu_fan" ? 1 : f[0] < 0 ? 0 : 1;
+                if (f[k] < 0 || !lab.empty()) f[k] = atoi(in.c_str());
+            }
+        if (f[0] >= 0) { snprintf(b, sizeof b, txt.ov_rpm_fmt.c_str(), f[0] / 1000.0, std::max(f[1], 0) / 1000.0); v.push_back({txt.ov_fans, b}); }
+    }
     if (overlay_shows("ram")) { snprintf(b, sizeof b, txt.ov_pct.c_str(), std::max(mem_pct, 0)); v.push_back({txt.ov_ram, b}); }
     if (overlay_shows("battery") && bat >= 0) { snprintf(b, sizeof b, txt.ov_pct.c_str(), bat); v.push_back({txt.ov_bat, b}); }
     if (overlay_shows("clock")) {

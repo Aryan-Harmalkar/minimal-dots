@@ -90,11 +90,11 @@ inline const char* panel_items[] = {"wifi", "bluetooth", "dnd", "awake", "game",
 inline constexpr int PANEL_ITEMS = sizeof(panel_items) / sizeof(*panel_items), PANEL_TILES = 11;
 inline bool panel_shows(const std::string& m) { auto it = theme.panel_show.find(m); return it == theme.panel_show.end() || it->second; }
 
-inline const char* overlay_items[] = {"cpu", "gpu", "dgpu", "ram", "battery", "clock", "net"};
+inline const char* overlay_items[] = {"cpu", "gpu", "dgpu", "fans", "ram", "battery", "clock", "net", "fps"};
 inline constexpr int OVERLAY_ITEMS = sizeof(overlay_items) / sizeof(*overlay_items);
 inline bool overlay_shows(const std::string& m) {
     auto it = theme.ov_show.find(m);
-    return it != theme.ov_show.end() ? it->second : m != "net" && m != "battery";  // the rest are on by default
+    return it != theme.ov_show.end() ? it->second : m != "net" && m != "battery" && m != "fps";  // the rest are on by default
 }
 
 inline bool bar_shows(const std::string& m) { auto it = theme.bar_show.find(m); return it == theme.bar_show.end() || it->second; }

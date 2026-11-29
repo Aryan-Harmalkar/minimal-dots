@@ -196,7 +196,8 @@ Album art is cached in `~/.cache/nbar/art`. New secured networks ask for the pas
 - Game mode (Mod+Shift+G or the 󰊴 item): what it does is set in Settings > Game mode (power profile, Do Not
   Disturb, hide the bar, pause nidle's idle lock / screen-off); off undoes exactly what it changed, also after a bar crash.
 - Game overlay (Mod+O): a small click-through box over games with CPU / iGPU / NVIDIA (use + temperature), RAM,
-  battery, clock, network; position (corners, top, custom X/Y), background, column or row and items in Settings >
+  fan speeds, battery, clock, network (All / None); FPS through MangoHud in the game (Settings writes a MangoHud
+  config styled and placed to match, only if the existing file is its own); position (corners, top, custom X/Y), background, column or row and items in Settings >
   Game mode (Preview shows it live). Updates once a second, redraws only on change. NVIDIA via NVML only after the
   GPU has been awake 5 s in a row, released after 10 s at 0 % so it can suspend. No FPS: that needs MangoHud.
 - System monitor: CPU % and RAM % (warn colour from 85 %); click for CPU / RAM meters, CPU and GPU temperature
