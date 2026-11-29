@@ -45,6 +45,7 @@
 #include <spawn.h>
 #include <sys/eventfd.h>
 #include <sys/mman.h>
+#include <sys/statvfs.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -84,7 +85,9 @@ struct Strings {
     // side panel
     std::string panel_time_fmt = "%H:%M", panel_date_fmt = "%A, %d %B", panel_settings = "󰒓", panel_power = "󰐥", more = "󰅂";
     std::string kbd = "󰌌";
-    std::string d_now = "Disk now", d_read = "R", d_write = "W", d_session = "Since login";
+    std::string i_disk = "󰋊", t_disk = "Disk", s_disk = "Read & write", d_title = "Disk activity", d_read_now = "Reading",
+                d_write_now = "Writing", d_read_total = "Read since login", d_write_total = "Written since login", d_root = "Root",
+                d_root_fmt = "%.0f of %.0f GB used";
     std::string t_sound = "Sound", s_sound = "Outputs & apps", t_cal = "Calendar", cal_fmt = "%a, %d %b", t_sys = "System",
                 sys_fmt = "CPU %d%% · RAM %d%%", t_time = "Screen time", i_cal = "󰃭", p_net = "Network";
     std::string t_wifi = "Wi-Fi", t_bt = "Bluetooth", t_dnd = "Do Not Disturb", t_awake = "Stay awake", t_game = "Game mode", t_power = "Power";
@@ -239,7 +242,7 @@ double S = 1;  // ui scale from the theme (bar, popups, OSD)
 bool configured, hidden, pending_draw;
 Style style = FIXED;
 
-enum Pop { P_NONE, P_MUSIC, P_WIFI, P_NOTIF, P_BT, P_AUDIO, P_CAL, P_SYS, P_TIME };
+enum Pop { P_NONE, P_MUSIC, P_WIFI, P_NOTIF, P_BT, P_AUDIO, P_CAL, P_SYS, P_TIME, P_DISK };
 wl_surface* psurf;
 xdg_surface* pxs;
 xdg_popup* ppop;
@@ -801,7 +804,8 @@ struct DiskIO { uint64_t rd = 0, wr = 0; };  // bytes since boot, all physical d
 std::vector<std::string> disks;              // physical block devices (they have a device/ link; loop, zram, dm don't)
 DiskIO disk_base, disk_prev;                  // at login / at the last read
 int64_t disk_prev_ms;
-std::string disk_speed, disk_total;
+std::string disk_rd_now, disk_wr_now, disk_rd_total, disk_wr_total, disk_root;
+std::string disk_base_file() { return runtime_dir() + "/nbar-disk-base"; }
 
 DiskIO disk_counters() {
     if (disks.empty()) {
@@ -827,11 +831,18 @@ void tick_disk() {
     int64_t t = mono_ms();
     if (disk_prev_ms && t > disk_prev_ms) {
         double s = (t - disk_prev_ms) / 1000.0;
-        set(disk_speed, col(pal.muted, txt.d_read) + " " + fmt_speed(uint64_t((now.rd - disk_prev.rd) / s)) + "   " +
-                        col(pal.muted, txt.d_write) + " " + fmt_speed(uint64_t((now.wr - disk_prev.wr) / s)));
+        set(disk_rd_now, fmt_speed(uint64_t((now.rd - disk_prev.rd) / s)));
+        set(disk_wr_now, fmt_speed(uint64_t((now.wr - disk_prev.wr) / s)));
     }
-    set(disk_total, col(pal.muted, txt.d_read) + " " + fmt_bytes(now.rd - disk_base.rd) + "   " + col(pal.muted, txt.d_write) + " " +
-                    fmt_bytes(now.wr - disk_base.wr));
+    set(disk_rd_total, fmt_bytes(now.rd - disk_base.rd));
+    set(disk_wr_total, fmt_bytes(now.wr - disk_base.wr));
+    struct statvfs v;
+    if (statvfs("/", &v) == 0) {
+        char b[96];
+        uint64_t total = uint64_t(v.f_blocks) * v.f_frsize, avail = uint64_t(v.f_bavail) * v.f_frsize;
+        snprintf(b, sizeof b, txt.d_root_fmt.c_str(), (total - avail) / 1e9, total / 1e9);
+        set(disk_root, std::string(b));
+    }
     disk_prev = now;
     disk_prev_ms = t;
 }
@@ -1906,6 +1917,7 @@ int popup_height(Pop p) {
                line_h(cfg.small_pt) + cfg.gap_times + cfg.btn;
     if (p == P_NOTIF) return cfg.popup_pad + 2 * cfg.row_h + cfg.notif_rows * cfg.notif_row_h + 2 * cfg.line_w;
     if (p == P_BT) return cfg.popup_pad + (cfg.bt_rows + 2) * cfg.row_h + 2 * cfg.line_w;  // header + devices + footer
+    if (p == P_DISK) return cfg.popup_pad + 6 * cfg.row_h + cfg.line_w;  // title, 4 figures, root
     if (p == P_TIME) return 2 * cfg.popup_pad + (cfg.st_rows + 2) * cfg.row_h + cfg.line_w + cfg.st_chart_h;  // title, apps, chart, weekdays
     if (p == P_SYS) return cfg.popup_pad + (5 + cfg.sys_procs) * cfg.row_h + cfg.line_w;  // title, cpu, ram, temps, header, processes
     if (p == P_CAL) return 2 * cfg.popup_pad + 2 * cfg.row_h + 6 * cfg.cal_cell;  // title, weekdays, 6 weeks
@@ -2200,6 +2212,35 @@ void draw_cal(cairo_t* cr, PangoLayout* L) {
     }
 }
 
+void draw_disk(cairo_t* cr, PangoLayout* L) {
+    int p = cfg.popup_pad, rh = cfg.row_h;
+    double y = p / 2.0;
+    set_font(L, cfg.popup_pt, true);
+    auto [tw, th] = layout(L, txt.d_title);
+    show(cr, L, p, y + (rh - th) / 2.0, pal.text);
+    y += rh;
+    std::pair<std::string, std::string> rows[] = {{txt.d_read_now, disk_rd_now.empty() ? "…" : disk_rd_now},
+                                                  {txt.d_write_now, disk_wr_now.empty() ? "…" : disk_wr_now},
+                                                  {txt.d_read_total, disk_rd_total}, {txt.d_write_total, disk_wr_total}};
+    set_font(L, cfg.popup_pt);
+    for (int i = 0; i < 4; i++, y += rh) {
+        if (i == 2) {  // separator between "now" and "since login"
+            rgb(cr, pal.border);
+            cairo_rectangle(cr, p, y, PW - 2 * p, cfg.line_w);
+            cairo_fill(cr);
+            y += cfg.line_w;
+        }
+        auto [lw, lh] = layout(L, rows[i].first);
+        show(cr, L, p, y + (rh - lh) / 2.0, pal.muted);
+        auto [vw, vh] = layout(L, esc(rows[i].second));
+        show(cr, L, PW - p - vw, y + (rh - vh) / 2.0, pal.text);
+    }
+    auto [lw, lh] = layout(L, txt.d_root);
+    show(cr, L, p, y + (rh - lh) / 2.0, pal.muted);
+    auto [vw, vh] = layout(L, esc(disk_root));
+    show(cr, L, PW - p - vw, y + (rh - vh) / 2.0, pal.text);
+}
+
 void draw_time(cairo_t* cr, PangoLayout* L) {
     int p = cfg.popup_pad, rh = cfg.row_h;
     double y = p / 2.0;
@@ -2427,6 +2468,7 @@ void draw_popup() {
     else if (pop == P_CAL) draw_cal(cr, L);
     else if (pop == P_SYS) draw_sys(cr, L);
     else if (pop == P_TIME) draw_time(cr, L);
+    else if (pop == P_DISK) draw_disk(cr, L);
     else draw_wifi(cr, L);
     g_object_unref(L);
     cairo_destroy(cr);
@@ -2496,7 +2538,7 @@ void open_popup(Pop kind, const Hit& h, uint32_t serial, bool from_panel = false
     if (same || !wm || !parent) return;  // tapping the same module again closes it
     popup_from_panel = from_panel;
     pop = kind;
-    PW = kind == P_MUSIC ? cfg.music_w : kind == P_NOTIF ? cfg.notif_w : kind == P_BT ? cfg.bt_w : kind == P_AUDIO ? cfg.audio_w : kind == P_CAL ? 2 * cfg.popup_pad + 7 * cfg.cal_cell : kind == P_SYS ? cfg.sys_w : kind == P_TIME ? cfg.st_w : cfg.wifi_w;
+    PW = kind == P_MUSIC ? cfg.music_w : kind == P_NOTIF ? cfg.notif_w : kind == P_BT ? cfg.bt_w : kind == P_AUDIO ? cfg.audio_w : kind == P_CAL ? 2 * cfg.popup_pad + 7 * cfg.cal_cell : kind == P_SYS ? cfg.sys_w : kind == P_TIME ? cfg.st_w : kind == P_DISK ? cfg.sys_w : cfg.wifi_w;
     popup_anchor = h;
     PH = popup_height(kind);
     PBW = int(PW * S);
@@ -2516,6 +2558,7 @@ void open_popup(Pop kind, const Hit& h, uint32_t serial, bool from_panel = false
     else if (kind == P_BT) { read_bt(); bt_scan(true); }
     else if (kind == P_AUDIO) refresh_audio();
     else if (kind == P_CAL) cal_offset = 0;
+    else if (kind == P_DISK) { disk_prev_ms = 0; tick_disk(); }  // speeds appear after a second
     else if (kind == P_TIME) {
         for (int d = 0; d < 6; d++) {  // past days come from their files once; today is live
             st_week[d] = 0;
@@ -2530,7 +2573,7 @@ void open_popup(Pop kind, const Hit& h, uint32_t serial, bool from_panel = false
 
 // ── side panel ───────────────────────────────────────────────────────────────
 enum NAct { NA_WIFI, NA_WIFI_MORE, NA_BT, NA_BT_MORE, NA_DND, NA_AWAKE, NA_GAME, NA_POWER, NA_VOL, NA_BRI, NA_PREV, NA_PLAY, NA_NEXT,
-            NA_CLEAR, NA_SETTINGS, NA_POWERMENU, NA_SOUND, NA_CAL, NA_SYS, NA_TIME, NA_KBD };
+            NA_CLEAR, NA_SETTINGS, NA_POWERMENU, NA_SOUND, NA_CAL, NA_SYS, NA_TIME, NA_KBD, NA_DISK };
 struct NHit { double x0, y0, x1, y1; NAct act; };
 std::vector<NHit> nhits;
 enum Slider { SL_BRI, SL_KBD, SL_VOL };
@@ -2600,8 +2643,6 @@ void panel_open_now() {
     read_notif_history();
     ensure_art();
     tick_sys();
-    disk_prev_ms = 0;  // first speed after a full second, not since the last time it was open
-    tick_disk();
 }
 
 void panel_toggle() { if (panel_open) panel_close(); else panel_open_now(); }
@@ -2728,6 +2769,7 @@ void draw_panel() {
         {txt.i_cal, txt.t_cal, calb, false, NA_CAL, NA_CAL, true},
         {txt.cpu, txt.t_sys, sysb, false, NA_SYS, NA_SYS, true},
         {txt.st_icon, txt.t_time, st_total_text.empty() ? "0m" : st_total_text, false, NA_TIME, NA_TIME, true},
+        {txt.i_disk, txt.t_disk, txt.s_disk, false, NA_DISK, NA_DISK, true},
     };
     std::vector<Tile> tiles;  // the ones switched on in Settings > Side panel
     for (size_t i = 0; i < all.size(); i++) if (panel_shows(panel_items[i])) tiles.push_back(all[i]);
@@ -2760,17 +2802,6 @@ void draw_panel() {
         text(col(pal.muted, txt.today) + " " + data_day + "   " + col(pal.muted, txt.month) + " " + data_month, cfg.popup_pt, false,
              p + w - 16, y + nh * 0.72, pal.text, 2);
         y += nh + cfg.tile_gap + 2;
-    }
-
-    // disk: read / write speed now, totals since login
-    if (panel_shows("disk")) {
-        double dh = 2 * cfg.slider_row_h * 0.7;
-        card(p, y, w, dh, cfg.card_radius, pal.background, cfg.panel_card_alpha);
-        text("<b>" + txt.d_now + "</b>", cfg.small_pt, true, p + 16, y + dh * 0.3, pal.muted);
-        text("<b>" + txt.d_session + "</b>", cfg.small_pt, true, p + 16, y + dh * 0.72, pal.muted);
-        text(disk_speed.empty() ? "…" : disk_speed, cfg.popup_pt, false, p + w - 16, y + dh * 0.3, pal.text, 2);
-        text(disk_total, cfg.popup_pt, false, p + w - 16, y + dh * 0.72, pal.text, 2);
-        y += dh + cfg.tile_gap + 2;
     }
 
     // sliders
@@ -2923,9 +2954,10 @@ void panel_click(double x, double y, uint32_t serial) {
         case NA_CAL:
         case NA_SYS:
         case NA_TIME:
+        case NA_DISK:
             panel_anchor_y0 = h.y0;
             panel_anchor_y1 = h.y1;
-            open_popup(h.act == NA_SOUND ? P_AUDIO : h.act == NA_CAL ? P_CAL : h.act == NA_SYS ? P_SYS : P_TIME, anchor, serial, true);
+            open_popup(h.act == NA_SOUND ? P_AUDIO : h.act == NA_CAL ? P_CAL : h.act == NA_SYS ? P_SYS : h.act == NA_TIME ? P_TIME : P_DISK, anchor, serial, true);
             break;
         case NA_VOL:
         case NA_BRI:
@@ -3348,7 +3380,7 @@ void tick_cb(pa_mainloop_api* a, pa_time_event* e, const timeval*, void*) {
     tick_misc();
     tick_net();
     if (bar_shows("sysmon") || pop == P_SYS || panel_open) tick_sys();
-    if (panel_open && panel_shows("disk")) tick_disk();
+    if (pop == P_DISK) tick_disk();  // only while its popup is open
     if (bt_stale) read_bt();  // signals arrived faster than bt_reread_ms
     if (pop == P_MUSIC) read_pos();  // MPRIS never signals Position, so poll it only while visible
     timeval tv;
@@ -3475,7 +3507,13 @@ int main(int argc, char** argv) {
     create_surface();
     game_recover();
     session_restore();
-    disk_base = disk_counters();  // "this session" counts from login
+    {  // "since login": counters at the first bar start of this login, kept in the runtime dir (cleared at logout)
+        std::ifstream f(disk_base_file());
+        if (!(f >> disk_base.rd >> disk_base.wr)) {
+            disk_base = disk_counters();
+            std::ofstream(disk_base_file()) << disk_base.rd << " " << disk_base.wr << "\n";
+        }
+    }
     if ((kbd_dir = find_kbd_led()) != "") { kbd_name = fs::path(kbd_dir).filename(); kbd_max = std::max(0, kbd_read(kbd_dir, "max_brightness")); }
     corner_update();
     int ret = 0;
