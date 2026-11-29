@@ -47,7 +47,8 @@ struct Strings {
 
 struct Config {
     double icon_pt = 26, label_pt = 11, key_pt = 8.5;
-    int btn = 96, gap = 28;            // button diameter, space between buttons
+    int btn = 96, gap = 28;            // button diameter, least space between buttons
+    int label_space = 24;              // least space between two labels; the gap grows to keep it
     int label_gap = 12, key_gap = 2, confirm_gap = 28;
     int ring_w = 2;                    // selection ring
     double dim = 0.72;                 // background darkening (labels must stay readable on bright wallpapers)
@@ -125,6 +126,7 @@ void run(Action a) {
 }
 
 // ── state ────────────────────────────────────────────────────────────────────
+int gap = cfg.gap;  // even spacing wide enough for the longest label (set when drawing)
 int sel = LOCK;
 int armed = -1;
 time_t armed_at;
@@ -189,12 +191,12 @@ Buf* get_buf(int w, int h) {
     return nullptr;
 }
 
-double row_x0() { return (W - (ACTION_COUNT * cfg.btn + (ACTION_COUNT - 1) * cfg.gap)) / 2.0; }
+double row_x0() { return (W - (ACTION_COUNT * cfg.btn + (ACTION_COUNT - 1) * gap)) / 2.0; }
 double row_y0() { return (H - cfg.btn) / 2.0; }
 
 int button_at(double x, double y) {
     for (int i = 0; i < ACTION_COUNT; i++) {
-        double cx = row_x0() + i * (cfg.btn + cfg.gap) + cfg.btn / 2.0, cy = row_y0() + cfg.btn / 2.0;
+        double cx = row_x0() + i * (cfg.btn + gap) + cfg.btn / 2.0, cy = row_y0() + cfg.btn / 2.0;
         if ((x - cx) * (x - cx) + (y - cy) * (y - cy) <= cfg.btn * cfg.btn / 4.0) return i;
     }
     return -1;
@@ -223,9 +225,18 @@ void draw() {
     cairo_paint(cr);
     cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
     PangoLayout* L = pango_cairo_create_layout(cr);
+    set_font(L, cfg.label_pt);
+    int widest = 0;
+    for (auto& l : txt.labels) {
+        pango_layout_set_text(L, l.c_str(), -1);
+        int lw;
+        pango_layout_get_pixel_size(L, &lw, nullptr);
+        widest = std::max(widest, lw);
+    }
+    gap = std::max(cfg.gap, widest - cfg.btn + cfg.label_space);
     double y = row_y0(), r = cfg.btn / 2.0;
     for (int i = 0; i < ACTION_COUNT; i++) {
-        double cx = row_x0() + i * (cfg.btn + cfg.gap) + r;
+        double cx = row_x0() + i * (cfg.btn + gap) + r;
         bool is_armed = armed == i;
         cairo_arc(cr, cx, y + r, r, 0, 2 * M_PI);
         rgb(cr, is_armed ? pal.warn : pal.surface);
@@ -375,7 +386,7 @@ void selftest() {
     assert(!press(LOGOUT, 200) && armed == LOGOUT);  // arming another action replaces the old one
     W = 1000; H = 600;
     double cx = row_x0() + cfg.btn / 2.0, cy = row_y0() + cfg.btn / 2.0;
-    assert(button_at(cx, cy) == 0 && button_at(cx + cfg.btn + cfg.gap, cy) == 1 && button_at(0, 0) == -1);
+    assert(button_at(cx, cy) == 0 && button_at(cx + cfg.btn + gap, cy) == 1 && button_at(0, 0) == -1);
     puts("selftest ok");
 }
 
