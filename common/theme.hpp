@@ -64,6 +64,8 @@ struct Theme {
     int ov_alpha = 100;                    // the whole overlay (text too), %
     int ov_size = 100;                     // text and spacing, %
     std::string ov_style = "minimal";      // minimal | pills | outline | shadow | bars
+    std::string ov_border = "none";        // none | subtle | accent
+    int ov_border_w = 1, ov_corner = 10;   // border width, corner radius (px)
     bool ov_row = false;
     std::map<std::string, bool> ov_show;   // missing = shown, except those listed off in overlay_default_off
     bool wb_report = true;                 // digital wellbeing: a weekly summary notification
@@ -187,6 +189,9 @@ inline void load_theme() {
         else if (k == "overlay.alpha") theme.ov_alpha = std::clamp(atoi(v.c_str()), 10, 100);
         else if (k == "overlay.size") theme.ov_size = std::clamp(atoi(v.c_str()), 60, 200);
         else if (k == "overlay.style") theme.ov_style = v;
+        else if (k == "overlay.border") theme.ov_border = v;
+        else if (k == "overlay.border_width") theme.ov_border_w = std::clamp(atoi(v.c_str()), 1, 6);
+        else if (k == "overlay.corner") theme.ov_corner = std::clamp(atoi(v.c_str()), 0, 30);
         else if (k.rfind("overlay.show.", 0) == 0) theme.ov_show[k.substr(13)] = yes(v);
         else if (k == "keyboard.follow_accent") theme.kbd_accent = yes(v);
         else if (k == "panel.width_percent") theme.panel_width = std::clamp(atoi(v.c_str()), 15, 50);
@@ -256,6 +261,7 @@ inline bool save_theme() {
       << "overlay.x = " << theme.ov_x << "\noverlay.y = " << theme.ov_y << "   # custom position, % of the free space\n"
       << "overlay.opacity = " << theme.ov_opacity << "   # background\noverlay.alpha = " << theme.ov_alpha << "   # everything\n"
       << "overlay.size = " << theme.ov_size << "\noverlay.style = " << theme.ov_style << "   # minimal | pills | outline | shadow | bars\n"
+      << "overlay.border = " << theme.ov_border << "   # none | subtle | accent\noverlay.border_width = " << theme.ov_border_w << "\noverlay.corner = " << theme.ov_corner << "\n"
       << "overlay.layout = " << (theme.ov_row ? "row" : "column") << "\n";
     for (auto m : overlay_items) o << "overlay.show." << m << " = " << (overlay_shows(m) ? "true" : "false") << "\n";
     o << "wellbeing.weekly_report = " << (theme.wb_report ? "true" : "false") << "\n"

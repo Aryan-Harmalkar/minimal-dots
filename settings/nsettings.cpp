@@ -94,8 +94,11 @@ struct Strings {
     std::string ov_styles[5] = {"Minimal", "Pills", "Outline", "Shadow", "Bars"};
     const char* ov_style_keys[5] = {"minimal", "pills", "outline", "shadow", "bars"};
     std::string ov_pick = "Use", ov_all = "All", ov_none = "None";
-    std::string ov_fps_note = "FPS shows in-game via MangoHud: run games with mangohud";
-    std::string ov_names[OVERLAY_ITEMS] = {"CPU + temp", "iGPU + temp", "NVIDIA GPU + temp", "Fan speeds", "RAM", "Battery", "Clock", "Network speed", "FPS (MangoHud)"};
+    std::string ov_fps_note = "FPS counts the frames reaching the screen (up to its refresh rate)";
+    std::string ov_border = "Border", ov_border_w = "Border width", ov_corner = "Corners";
+    std::string ov_borders[3] = {"None", "Subtle", "Accent"};
+    const char* ov_border_keys[3] = {"none", "subtle", "accent"};
+    std::string ov_names[OVERLAY_ITEMS] = {"CPU + temp", "iGPU + temp", "NVIDIA GPU + temp", "Fan speeds", "RAM", "Battery", "Clock", "Network speed", "FPS"};
     std::string wb_overview = "Overview", wb_today = "Today", wb_yesterday = "Yesterday", wb_week = "Last 7 days";
     std::string wb_total = "Total", wb_avg = "Daily average", wb_top_fmt = "%d. %s", wb_days = "By day", wb_nothing = "Nothing recorded";
     std::string wb_day_fmt = "%A, %d %b", wb_options = "Options", wb_report = "Weekly report", wb_report_desc = "A notification with last week's totals";
@@ -244,35 +247,7 @@ void set_gtk_mode(bool light) {
 // Save the theme, regenerate niri's include and reload it. The bar does the same on its own; doing it here
 // too keeps niri in step when the bar isn't running.
 std::function<void()> after_commit;  // work to do once a drag ends (the keyboard colour goes out then, not per pixel)
-// FPS comes from MangoHud inside the game: keep its config in step with the overlay (only a file we wrote ourselves).
-void write_mangohud_conf() {
-    std::string path = config_home() + "/MangoHud/MangoHud.conf", mark = "# niri-dots";
-    std::ifstream in(path);
-    std::string first;
-    if (in && std::getline(in, first) && first.rfind(mark, 0) != 0) return;  // yours: leave it alone
-    in.close();
-    if (!overlay_shows("fps")) { if (!first.empty()) std::filesystem::remove(path); return; }
-    int items = 0;
-    for (auto m : overlay_items) if (overlay_shows(m) && std::string(m) != "fps") items++;
-    int below = theme.ov_row ? 1 : std::max(1, items);  // sit under the overlay box: margin + its height (nbar's sizes)
-    int off = int((16 + 2 * 10 + below * 20 + 8) * ui_scale("bar"));
-    std::string pos = theme.ov_pos == "custom" ? "top-left" : theme.ov_pos == "top" ? "top-center" : theme.ov_pos;
-    bool bottom = pos.rfind("bottom", 0) == 0;
-    char acc[8], fg[8];
-    snprintf(acc, sizeof acc, "%06x", pal.accent);
-    snprintf(fg, sizeof fg, "%06x", pal.text);
-    std::error_code ec;
-    std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
-    std::ofstream o(path);
-    o << mark << ": written by Settings > Game mode > Overlay; edit or delete the first line to keep your own changes\n"
-      << "fps_only\nposition=" << pos << "\noffset_x=" << int(16 * ui_scale("bar")) << "\noffset_y=" << (bottom ? 0 : off) << "\n"
-      << "background_alpha=" << theme.ov_opacity / 100.0 << "\nround_corners=10\nfont_size=" << int(18 * ui_scale("bar")) << "\n"
-      << "text_color=" << fg << "\nfps_color=" << acc << "," << acc << "," << acc << "\n"
-      << "toggle_hud=Shift_R+F12\n";
-}
-
 void commit() {
-    write_mangohud_conf();
     if (after_commit) { auto f = std::move(after_commit); after_commit = nullptr; f(); }
     save_theme();
     write_niri_theme();
@@ -1240,7 +1215,7 @@ void page_game() {
 
     // overlay: where and how it looks; Preview shows it so every change is visible as you make it
     bool custom = theme.ov_pos == "custom";
-    t = card(txt.ov_card, 9);
+    t = card(txt.ov_card, 12);
     r = label(t, txt.ov_now, txt.ov_now_desc);
     button(r, t, txt.ov_switch, [] { niri_spawn({"pkill", "--signal", "SIGRTMIN+4", "-x", "nbar"}); }, true);
     y = t + cfg.row_h;
@@ -1269,6 +1244,17 @@ void page_game() {
     y += cfg.row_h;
     r = label(y, txt.ov_size);
     slider(r, y, theme.ov_size, 60, 200, 10, pct(theme.ov_size / 100.0), [](double n) { theme.ov_size = int(n); dirty = true; });
+    y += cfg.row_h;
+    r = label(y, txt.ov_border);
+    int bi = 0;
+    for (int i = 0; i < 3; i++) if (theme.ov_border == txt.ov_border_keys[i]) bi = i;
+    segmented(r, y, {txt.ov_borders[0], txt.ov_borders[1], txt.ov_borders[2]}, bi, [](int i) { theme.ov_border = txt.ov_border_keys[i]; commit(); });
+    y += cfg.row_h;
+    r = label(y, txt.ov_border_w, "", theme.ov_border == "none");
+    slider(r, y, theme.ov_border_w, 1, 6, 1, std::to_string(theme.ov_border_w) + " px", [](double n) { theme.ov_border_w = int(n); dirty = true; }, theme.ov_border == "none");
+    y += cfg.row_h;
+    r = label(y, txt.ov_corner);
+    slider(r, y, theme.ov_corner, 0, 30, 1, std::to_string(theme.ov_corner) + " px", [](double n) { theme.ov_corner = int(n); dirty = true; });
     y += cfg.row_h;
     r = label(y, txt.ov_layout);
     segmented(r, y, {txt.ov_layouts[0], txt.ov_layouts[1]}, theme.ov_row, [](int i) { theme.ov_row = i == 1; commit(); });

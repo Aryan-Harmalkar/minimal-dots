@@ -24,6 +24,7 @@
 #define namespace namespace_  // the generated header uses a C++ keyword as a parameter name
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
 #include "ext-idle-notify-v1-client-protocol.h"
+#include "wlr-screencopy-unstable-v1-client-protocol.h"
 #undef namespace
 
 #include <algorithm>
@@ -88,7 +89,7 @@ struct Strings {
     // side panel
     std::string panel_time_fmt = "%H:%M", panel_date_fmt = "%A, %d %B", panel_settings = "󰒓", panel_power = "󰐥", more = "󰅂";
     std::string kbd = "󰌌";
-    std::string ov_cpu = "CPU", ov_igpu = "iGPU", ov_dgpu = "GPU", ov_ram = "RAM", ov_bat = "BAT", ov_time = "TIME", ov_net = "NET", ov_fans = "FANS", ov_rpm_fmt = "%.1fk  %.1fk";
+    std::string ov_cpu = "CPU", ov_igpu = "iGPU", ov_dgpu = "GPU", ov_ram = "RAM", ov_bat = "BAT", ov_time = "TIME", ov_net = "NET", ov_fans = "FANS", ov_rpm_fmt = "%.1fk  %.1fk", ov_fps = "FPS", ov_fps_fmt = "%d";
     std::string ov_asleep = "asleep", ov_pct_temp = "%d%%  %d°C", ov_pct = "%d%%", ov_time_fmt = "%H:%M";
     std::string i_disk = "󰋊", t_disk = "Disk", s_disk = "Read & write", d_title = "Disk activity", d_read_now = "Reading",
                 d_write_now = "Writing", d_read_total = "Read since boot", d_write_total = "Written since boot",
@@ -155,7 +156,7 @@ struct Config {
     double ov_pt = 9.5;
     // widest value each kind of item can show, so the box never changes size while values change
     std::string ov_sample_pt = "100%  100°C", ov_sample_p = "100%", ov_sample_fans = "9.9k  9.9k", ov_sample_time = "00:00",
-                ov_sample_net = "↓999K ↑999K";
+                ov_sample_net = "↓999K ↑999K", ov_sample_fps = "999";
     int nv_awake_ticks = 5;  // NVML only after the GPU has been awake this many seconds in a row (a game, not a probe)
     int nv_idle_ms = 10000, nv_cooldown_ms = 30000;  // let the NVIDIA GPU sleep: drop NVML after this long at 0 %, retry after
     int panel_scroll_step = 60, scrollbar_w = 3;  // side panel: everything above the footer scrolls
@@ -272,7 +273,9 @@ wl_surface* vsurf;
 zwlr_layer_surface_v1* vlsurf;
 int VBW, VBH;
 bool ov_on, vconfigured, vdirty;
-int out_w, out_h;  // first output's current mode, for the custom overlay position
+int out_w, out_h, out_scale = 1;  // first output's current mode and scale, for the overlay position and FPS
+wl_output* first_output;
+zwlr_screencopy_manager_v1* scm;
 
 // side panel (hot corner top right, Mod+Shift+C) and its hot-corner surface
 wl_surface *nsurf, *csurf;
@@ -3161,6 +3164,60 @@ int hwmon_temp(std::initializer_list<const char*> chips) {  // °C of the first 
 }
 
 // One overlay item: label, value, the widest value it can show (so the box keeps its size), a 0..1 fill for Bars.
+// ── FPS: count the frames that reach the screen ──
+// A 1x1 screencopy of the screen's centre with copy_with_damage: the compositor answers once per presented frame
+// that changed that pixel, so frames per second = the game's frame rate (capped at the refresh rate). One tiny copy
+// per frame, only while the overlay shows FPS.
+zwlr_screencopy_frame_v1* fps_frame;
+wl_buffer* fps_buffer;
+uint32_t fps_fmt, fps_w, fps_h, fps_stride;
+int fps_frames, fps_value = -1;
+int64_t fps_since;
+bool fps_on;
+
+void fps_request();
+const zwlr_screencopy_frame_v1_listener fps_lis = {
+    .buffer = [](void*, zwlr_screencopy_frame_v1*, uint32_t fmt, uint32_t w, uint32_t h, uint32_t stride) { fps_fmt = fmt; fps_w = w; fps_h = h; fps_stride = stride; },
+    .flags = [](void*, zwlr_screencopy_frame_v1*, uint32_t) {},
+    .ready = [](void*, zwlr_screencopy_frame_v1* f, uint32_t, uint32_t, uint32_t) {
+        zwlr_screencopy_frame_v1_destroy(f);
+        fps_frame = nullptr;
+        fps_frames++;
+        fps_request();  // wait for the next changed frame
+    },
+    .failed = [](void*, zwlr_screencopy_frame_v1* f) { zwlr_screencopy_frame_v1_destroy(f); fps_frame = nullptr; },  // the tick retries
+    .damage = [](void*, zwlr_screencopy_frame_v1*, uint32_t, uint32_t, uint32_t, uint32_t) {},
+    .linux_dmabuf = [](void*, zwlr_screencopy_frame_v1*, uint32_t, uint32_t, uint32_t) {},
+    .buffer_done = [](void*, zwlr_screencopy_frame_v1* f) {
+        if (!fps_buffer) {  // one tiny shm buffer, reused for every copy
+            size_t size = size_t(fps_stride) * fps_h;
+            int fd = memfd_create("nbar-fps", MFD_CLOEXEC);
+            if (fd < 0 || ftruncate(fd, size) < 0) { if (fd >= 0) close(fd); return; }
+            wl_shm_pool* pool = wl_shm_create_pool(shm, fd, size);
+            fps_buffer = wl_shm_pool_create_buffer(pool, 0, fps_w, fps_h, fps_stride, fps_fmt);
+            wl_shm_pool_destroy(pool);
+            close(fd);
+        }
+        zwlr_screencopy_frame_v1_copy_with_damage(f, fps_buffer);
+    },
+};
+
+void fps_request() {
+    if (!fps_on || !scm || !first_output || fps_frame || out_w <= 0) return;
+    fps_frame = zwlr_screencopy_manager_v1_capture_output_region(scm, 0, first_output, out_w / out_scale / 2, out_h / out_scale / 2, 1, 1);
+    zwlr_screencopy_frame_v1_add_listener(fps_frame, &fps_lis, nullptr);
+}
+
+void fps_set(bool on) {  // start / stop counting
+    if (on == fps_on) { if (on) fps_request(); return; }
+    fps_on = on;
+    fps_frames = 0;
+    fps_value = -1;
+    fps_since = mono_ms();
+    if (on) fps_request();
+    else if (fps_frame) { zwlr_screencopy_frame_v1_destroy(fps_frame); fps_frame = nullptr; }
+}
+
 struct OvLine {
     std::string label, value, sample;
     double frac = -1;
@@ -3205,6 +3262,15 @@ void ov_tick() {
         v.push_back({txt.ov_time, b, cfg.ov_sample_time});
     }
     if (overlay_shows("net")) v.push_back({txt.ov_net, txt.down + fmt_short(rate_rx) + " " + txt.up + fmt_short(rate_tx), cfg.ov_sample_net});
+    fps_set(overlay_shows("fps"));
+    if (fps_on) {
+        int64_t now = mono_ms();
+        if (now > fps_since) fps_value = int(std::lround(fps_frames * 1000.0 / (now - fps_since)));
+        fps_frames = 0;
+        fps_since = now;
+        snprintf(b, sizeof b, txt.ov_fps_fmt.c_str(), std::max(fps_value, 0));
+        v.insert(v.begin(), {txt.ov_fps, b, cfg.ov_sample_fps});  // first, it is what games care about
+    }
     if (v != ov_lines) { ov_lines = v; vdirty = true; }
 }
 
@@ -3254,6 +3320,7 @@ void ov_hide() {
     vlsurf = nullptr; vsurf = nullptr; vconfigured = false;
     for (auto& b : vbufs) buf_free(b);
     nv_close();
+    fps_set(false);
 }
 
 const zwlr_layer_surface_v1_listener vlsurf_lis = {
@@ -3313,21 +3380,20 @@ void draw_overlay() {
     cairo_scale(cr, S, S);
     cairo_push_group(cr);  // drawn whole, then painted at the overall opacity
     const std::string& st = theme.ov_style;
-    double k = g.k, pad = cfg.ov_pad * k, gap = cfg.ov_gap * k, sp = cfg.ov_label_gap * k, lh = cfg.ov_line_h * k, rad = cfg.ov_radius * k;
+    double k = g.k, pad = cfg.ov_pad * k, gap = cfg.ov_gap * k, sp = cfg.ov_label_gap * k, lh = cfg.ov_line_h * k, rad = theme.ov_corner * k;
     double bar_h = cfg.ov_bar_h * k, bar_gap = cfg.ov_bar_gap * k, row_h = lh + (st == "bars" ? bar_gap + bar_h : 0);
     double bg_a = theme.ov_opacity / 100.0;
     auto bg = [&](double x, double y, double w, double h, double r) {  // the style's backdrop for a box
-        round_rect(cr, x, y, w, h, r);
-        if (st == "outline") {
-            cairo_set_source_rgba(cr, (pal.surface >> 16 & 255) / 255.0, (pal.surface >> 8 & 255) / 255.0, (pal.surface & 255) / 255.0, bg_a * 0.35);
-            cairo_fill_preserve(cr);
-            rgb(cr, pal.accent);
-            cairo_set_line_width(cr, cfg.line_w * 1.5);
-            cairo_stroke(cr);
-        } else if (st != "shadow") {
-            cairo_set_source_rgba(cr, (pal.surface >> 16 & 255) / 255.0, (pal.surface >> 8 & 255) / 255.0, (pal.surface & 255) / 255.0, bg_a);
-            cairo_fill(cr);
-        } else cairo_new_path(cr);
+        if (st == "shadow") return;  // no box at all
+        double bw = theme.ov_border == "none" && st != "outline" ? 0 : theme.ov_border_w * k;
+        round_rect(cr, x + bw / 2, y + bw / 2, w - bw, h - bw, std::max(0.0, r - bw / 2));
+        cairo_set_source_rgba(cr, (pal.surface >> 16 & 255) / 255.0, (pal.surface >> 8 & 255) / 255.0, (pal.surface & 255) / 255.0,
+                              st == "outline" ? bg_a * 0.35 : bg_a);
+        if (bw <= 0) { cairo_fill(cr); return; }
+        cairo_fill_preserve(cr);
+        rgb(cr, theme.ov_border == "subtle" ? pal.border : pal.accent);  // Outline without a border choice uses the accent
+        cairo_set_line_width(cr, bw);
+        cairo_stroke(cr);
     };
     PangoLayout* L = pango_cairo_create_layout(cr);
     auto put = [&](const std::string& t, double x, double cy, bool bold, uint32_t c) {  // text, vertically centred
@@ -3547,11 +3613,14 @@ const wl_registry_listener reg_lis = {
                 .geometry = [](void*, wl_output*, int32_t, int32_t, int32_t, int32_t, int32_t, const char*, const char*, int32_t) {},
                 .mode = [](void*, wl_output*, uint32_t flags, int32_t w, int32_t h, int32_t) { if (flags & WL_OUTPUT_MODE_CURRENT) { out_w = w; out_h = h; } },
                 .done = [](void*, wl_output*) {},
-                .scale = [](void*, wl_output*, int32_t) {},
+                .scale = [](void*, wl_output*, int32_t f) { out_scale = std::max(1, f); },
                 .name = [](void*, wl_output*, const char*) {},
                 .description = [](void*, wl_output*, const char*) {},
             };
-            wl_output_add_listener((wl_output*)wl_registry_bind(r, name, &wl_output_interface, std::min(ver, 4u)), &out_lis, nullptr);
+            first_output = (wl_output*)wl_registry_bind(r, name, &wl_output_interface, std::min(ver, 4u));
+            wl_output_add_listener(first_output, &out_lis, nullptr);
+        } else if (i == zwlr_screencopy_manager_v1_interface.name) {
+            scm = (zwlr_screencopy_manager_v1*)wl_registry_bind(r, name, &zwlr_screencopy_manager_v1_interface, std::min(ver, 3u));
         } else if (i == wl_seat_interface.name && !seat) {
             seat = (wl_seat*)wl_registry_bind(r, name, &wl_seat_interface, std::min(ver, 5u));
             wl_seat_add_listener(seat, &seat_lis, nullptr);
