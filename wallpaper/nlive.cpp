@@ -1,11 +1,14 @@
-// nlive: live (video) wallpaper for niri-dots. nwall starts it when the wallpaper is a video and stops it otherwise.
+// nlive: live (video) and interactive wallpapers for niri-dots. nwall starts it when the wallpaper is one, stops it otherwise.
 //   nlive FILE             play FILE on the background layer: looped, silent
+//   nlive scene:NAME       draw an interactive scene (scenes.hpp) that follows the cursor and clicks on the desktop
 //   nlive poster FILE OUT  save one frame of FILE as a JPEG (picker thumbnail, the still under the video, lock screen)
 //   nlive convert FILE OUT W H FPS  re-encode FILE to cover W x H at most FPS (0 = keep); run by the player itself
 // libmpv decodes on the GPU and draws straight into an EGL surface, so frames never pass through the CPU. Playback
 // pauses while a window covers the screen (Settings > Wallpaper > Live), on battery if asked, and while the
 // compositor stops asking for frames (the wallpaper is hidden).
 #include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <turbojpeg.h>
 #include <mpv/client.h>
 #include <mpv/render_gl.h>
 #include <nlohmann/json.hpp>
@@ -13,6 +16,8 @@
 #include <wayland-egl.h>
 #include "battery.hpp"
 #include "theme.hpp"
+#define SCENES_GL
+#include "scenes.hpp"
 #define namespace namespace_  // the generated header uses a C++ keyword as a parameter name
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
 #undef namespace
@@ -52,7 +57,10 @@ struct Config {
     // version decodes on the GPU at ~9 % of a core
     double convert_over = 1.25;        // either side this much bigger than the screen
     std::string encoder = "libx264", encoder_opts = "preset=veryfast,crf=20";
-    int sleep_s = 30;                  // paused this long: restart without the player (~100 MB less), nwall's still shows
+    int sleep_s = 30;
+    int poster_w = 1920, poster_h = 1080, poster_quality = 90;  // scene stills
+    double poster_t = 1.2;             // seconds into the scene
+    int poster_steps = 30;             // particles drift this many frames first                  // paused this long: restart without the player (~100 MB less), nwall's still shows
 } cfg;
 
 // libmpv is opened only when a video is about to play: asleep, nlive maps none of its ~40 libraries.
@@ -71,7 +79,9 @@ bool load_mpv() {
 
 // ── poster ───────────────────────────────────────────────────────────────────
 // mpv's image output writes the frame as 00000001.jpg into a folder; it is moved to OUT.
+int scene_poster(const std::string& name, const std::string& out);
 int poster_main(const std::string& file, const std::string& out) {
+    if (is_scene(file)) return scene_poster(file, out);
     std::string dir = out + ".d";
     std::error_code ec;
     fs::create_directories(dir, ec);
@@ -154,6 +164,7 @@ VideoInfo video_info(const std::string& file) {
 // ── wayland + EGL ────────────────────────────────────────────────────────────
 wl_display* dpy;
 wl_compositor* comp;
+wl_seat* seat;  // scenes only: the cursor and clicks on the desktop
 zwlr_layer_shell_v1* lsh;
 wl_surface* surf;
 wl_egl_window* ewin;
@@ -177,6 +188,7 @@ const wl_registry_listener reg_lis = {
             };
             wl_output_add_listener((wl_output*)wl_registry_bind(r, name, &wl_output_interface, std::min(ver, 4u)), &out_lis, nullptr);
         }
+        else if (i == wl_seat_interface.name && !seat) seat = (wl_seat*)wl_registry_bind(r, name, &wl_seat_interface, std::min(ver, 5u));
         else if (i == zwlr_layer_shell_v1_interface.name) lsh = (zwlr_layer_shell_v1*)wl_registry_bind(r, name, &zwlr_layer_shell_v1_interface, std::min(ver, 4u));
     },
     .global_remove = [](void*, wl_registry*, uint32_t) {},
@@ -227,6 +239,10 @@ bool egl_init() {
 // ── pause reasons ────────────────────────────────────────────────────────────
 enum { P_COVER = 1, P_BATTERY = 2, P_HIDDEN = 4, P_ASLEEP = 8 };  // asleep: until niri's first window list arrives
 mpv_handle* mpv;
+Scene scene;
+SceneInput scene_in;
+bool scene_on;  // a scene is drawing (no mpv)
+int64_t scene_t0, scene_last;  // ms
 int paused_for, sleep_fd = -1;
 bool want_start;
 
@@ -239,7 +255,7 @@ void set_pause(int reason, bool on) {
     timerfd_settime(sleep_fd, 0, &t, nullptr);
     int flag = paused_for != 0;
     if (mpv) mpv_set_property_async_p(mpv, 0, "pause", MPV_FORMAT_FLAG, &flag);
-    else if (!paused_for) want_start = true;  // asleep: back to playing (from the main loop, not inside a callback)
+    else if (!paused_for && !scene_on) want_start = true;  // asleep: back to playing (from the main loop, not inside a callback)
 }
 
 // niri's window state from its event stream: is the screen covered?
@@ -329,13 +345,31 @@ void arm_hidden(bool on) {
     timerfd_settime(hidden_fd, 0, &t, nullptr);
 }
 
+int64_t mono_ms() {
+    timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+void rgbf(uint32_t c, float* f) { f[0] = (c >> 16 & 255) / 255.0f; f[1] = (c >> 8 & 255) / 255.0f; f[2] = (c & 255) / 255.0f; }
+
 void render() {
     want_render = false;
     if (resized) { wl_egl_window_resize(ewin, W, H, 0, 0); resized = false; }
-    mpv_opengl_fbo fbo{0, W, H, 0};
-    int flip = 1;
-    mpv_render_param p[] = {{MPV_RENDER_PARAM_OPENGL_FBO, &fbo}, {MPV_RENDER_PARAM_FLIP_Y, &flip}, {MPV_RENDER_PARAM_INVALID, nullptr}};
-    mpv_render_context_render_p(rctx, p);
+    if (scene_on) {
+        int64_t now = mono_ms();
+        double dt = std::min((now - scene_last) / 1000.0, 0.1);  // after a pause: no jump
+        scene_last = now;
+        scene_in.t = (now - scene_t0) / 1000.0;
+        rgbf(pal.accent, scene_in.accent);
+        rgbf(pal.background, scene_in.bg);
+        scene.draw(W, H, scene_in, dt);
+    } else {
+        mpv_opengl_fbo fbo{0, W, H, 0};
+        int flip = 1;
+        mpv_render_param p[] = {{MPV_RENDER_PARAM_OPENGL_FBO, &fbo}, {MPV_RENDER_PARAM_FLIP_Y, &flip}, {MPV_RENDER_PARAM_INVALID, nullptr}};
+        mpv_render_context_render_p(rctx, p);
+    }
     static const wl_callback_listener frame_lis = {.done = [](void*, wl_callback* cb, uint32_t) {
         wl_callback_destroy(cb);
         frame_pending = false;
@@ -346,8 +380,28 @@ void render() {
     frame_pending = true;
     arm_hidden(true);
     eglSwapBuffers(edpy, esurf);
-    mpv_render_context_report_swap_p(rctx);
+    if (rctx) mpv_render_context_report_swap_p(rctx);
 }
+
+// Scenes: the cursor and clicks over the desktop (the surface takes pointer input only in scene mode).
+const wl_pointer_listener ptr_lis = {
+    .enter = [](void*, wl_pointer*, uint32_t, wl_surface*, wl_fixed_t x, wl_fixed_t y) { scene_in.mx = wl_fixed_to_double(x); scene_in.my = wl_fixed_to_double(y); },
+    .leave = [](void*, wl_pointer*, uint32_t, wl_surface*) { scene_in.mx = scene_in.my = -1e4; },
+    .motion = [](void*, wl_pointer*, uint32_t, wl_fixed_t x, wl_fixed_t y) {
+        scene_in.mx = wl_fixed_to_double(x); scene_in.my = wl_fixed_to_double(y);
+        scene.moved(scene_in.mx, scene_in.my, (mono_ms() - scene_t0) / 1000.0);
+    },
+    .button = [](void*, wl_pointer*, uint32_t, uint32_t, uint32_t, uint32_t st) {
+        if (st == WL_POINTER_BUTTON_STATE_PRESSED) scene.click(scene_in.mx, scene_in.my, (mono_ms() - scene_t0) / 1000.0);
+    },
+    .axis = [](void*, wl_pointer*, uint32_t, uint32_t, wl_fixed_t) {},
+    .frame = [](void*, wl_pointer*) {},
+    .axis_source = [](void*, wl_pointer*, uint32_t) {},
+    .axis_stop = [](void*, wl_pointer*, uint32_t, uint32_t) {},
+    .axis_discrete = [](void*, wl_pointer*, uint32_t, int32_t) {},
+    .axis_value120 = [](void*, wl_pointer*, uint32_t, int32_t) {},
+    .axis_relative_direction = [](void*, wl_pointer*, uint32_t, uint32_t) {},
+};
 
 void* get_proc(void*, const char* name) { return (void*)eglGetProcAddress(name); }
 
@@ -357,6 +411,14 @@ double resume_at;  // seconds into the video when the player was freed
 bool player_start() {
     want_start = false;
     if (!egl_init()) { fprintf(stderr, "nlive: EGL setup failed\n"); return false; }
+    if (is_scene(video)) {
+        if (!scene.init(video, W, H)) { fprintf(stderr, "nlive: no such scene: %s\n", video.c_str()); return false; }
+        scene_on = true;
+        scene_t0 = scene_last = mono_ms();
+        if (seat) wl_pointer_add_listener(wl_seat_get_pointer(seat), &ptr_lis, nullptr);
+        apply_theme();
+        return true;
+    }
     mpv = load_mpv() ? mpv_create_p() : nullptr;
     if (!mpv) return false;
     std::string start = std::to_string(resume_at);
@@ -385,6 +447,7 @@ bool player_start() {
 // (the decoder's memory goes back when it ends; the still poster shows meanwhile), and the result replaces the
 // original as NAME.mp4 in the same folder. "" when we were told to stop during the conversion.
 std::string convert_if_big(const std::string& file, int sfd) {
+    if (is_scene(file)) return file;
     VideoInfo v = video_info(file);
     bool too_fast = refresh_hz > 0 && v.fps > refresh_hz + 0.5;
     if (!too_fast && v.w <= cfg.convert_over * W && v.h <= cfg.convert_over * H) return file;
@@ -431,7 +494,7 @@ std::string convert_if_big(const std::string& file, int sfd) {
 // Paused for a while: exec ourselves afresh, asleep. Only a new process gives every byte of the player back.
 void go_to_sleep() {
     double t = 0;
-    mpv_get_property_p(mpv, "time-pos", MPV_FORMAT_DOUBLE, &t);
+    if (mpv) mpv_get_property_p(mpv, "time-pos", MPV_FORMAT_DOUBLE, &t);
     std::string exe = fs::read_symlink("/proc/self/exe").string(), at = std::to_string(t);
     char* argv[] = {exe.data(), video.data(), const_cast<char*>("--asleep"), at.data(), nullptr};
     execv(exe.c_str(), argv);  // every fd is close-on-exec
@@ -459,9 +522,11 @@ int play_main(const std::string& file, bool asleep) {
         ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
     zwlr_layer_surface_v1_set_exclusive_zone(ls, -1);
     zwlr_layer_surface_v1_add_listener(ls, &lsurf_lis, nullptr);
-    wl_region* empty = wl_compositor_create_region(comp);
-    wl_surface_set_input_region(surf, empty);  // clicks on the desktop go to nwall as before
-    wl_region_destroy(empty);
+    if (!is_scene(file)) {
+        wl_region* empty = wl_compositor_create_region(comp);
+        wl_surface_set_input_region(surf, empty);  // clicks on the desktop go to nwall as before
+        wl_region_destroy(empty);
+    }
     wl_surface_commit(surf);
     while (!configured && wl_display_dispatch(dpy) >= 0) {}
     wl_region* opaque = wl_compositor_create_region(comp);
@@ -484,12 +549,18 @@ int play_main(const std::string& file, bool asleep) {
     while (running) {
         wl_display_dispatch_pending(dpy);
         if (want_start && !mpv && !player_start()) break;
+        int timeout = -1;
+        if (scene_on && !paused_for && !frame_pending) {  // scenes animate on their own, at scfg.fps
+            int64_t due = scene_last + 1000 / scfg.fps[scene.kind], now = mono_ms();
+            if (now >= due) render();
+            else timeout = int(due - now);
+        }
         if (want_render && !frame_pending && rctx) render();
         while (wl_display_prepare_read(dpy) != 0) wl_display_dispatch_pending(dpy);
         wl_display_flush(dpy);
         pollfd fds[] = {{wl_display_get_fd(dpy), POLLIN, 0}, {wake_fd, POLLIN, 0}, {sfd, POLLIN, 0}, {theme_fd, POLLIN, 0},
                         {niri_fd, POLLIN, 0}, {hidden_fd, POLLIN, 0}, {power_fd, POLLIN, 0}, {sleep_fd, POLLIN, 0}};
-        if (poll(fds, 8, -1) < 0) {
+        if (poll(fds, 8, timeout) < 0) {
             wl_display_cancel_read(dpy);
             if (errno == EINTR) continue;
             break;
@@ -517,10 +588,56 @@ int play_main(const std::string& file, bool asleep) {
         }
         if (fds[5].revents & POLLIN) { (void)!read(hidden_fd, &n, sizeof n); if (frame_pending) set_pause(P_HIDDEN, true); }
         if (fds[6].revents & POLLIN) { (void)!read(power_fd, &n, sizeof n); set_pause(P_BATTERY, !ac_online()); }
-        if (fds[7].revents & POLLIN) { (void)!read(sleep_fd, &n, sizeof n); if (paused_for && mpv) go_to_sleep(); }
+        if (fds[7].revents & POLLIN) { (void)!read(sleep_fd, &n, sizeof n); if (paused_for && (mpv || scene_on)) go_to_sleep(); }
     }
     if (mpv) { mpv_render_context_free_p(rctx); mpv_terminate_destroy_p(mpv); }
     return 0;
+}
+
+// A scene's still: drawn once off-screen (an FBO, no window) and saved as a JPEG.
+int scene_poster(const std::string& name, const std::string& out) {
+    load_theme();
+    prefer_mesa_egl();
+    wl_display* wd = wl_display_connect(nullptr);  // niri's GPU; Mesa's surfaceless mode would probe (and wake) a dGPU
+    EGLDisplay d = wd ? eglGetDisplay((EGLNativeDisplayType)wd) : EGL_NO_DISPLAY;
+    if (d == EGL_NO_DISPLAY || !eglInitialize(d, nullptr, nullptr) || !eglBindAPI(EGL_OPENGL_ES_API)) return 1;
+    const EGLint attr[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT, EGL_NONE};
+    EGLConfig conf;
+    EGLint n = 0;
+    const EGLint ctx_attr[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
+    if (!eglChooseConfig(d, attr, &conf, 1, &n) || n < 1) return 1;
+    EGLContext c = eglCreateContext(d, conf, EGL_NO_CONTEXT, ctx_attr);
+    if (c == EGL_NO_CONTEXT || !eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, c)) return 1;
+    int w = cfg.poster_w, h = cfg.poster_h;
+    GLuint tex, fbo;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+    Scene sc;
+    if (!sc.init(name, w, h)) return 1;
+    SceneInput in;
+    in.t = cfg.poster_t;
+    in.mx = w / 2.0; in.my = h / 2.0;
+    rgbf(pal.accent, in.accent);
+    rgbf(pal.background, in.bg);
+    sc.click(w / 2.0, h / 2.0, 0);  // a ripple / burst caught mid-way
+    for (int i = 0; i < cfg.poster_steps; i++) sc.draw(w, h, in, 1.0 / scfg.fps[sc.kind]);
+    std::vector<unsigned char> px(size_t(w) * h * 4);
+    glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+    tjhandle tj = tj3Init(TJINIT_COMPRESS);
+    tj3Set(tj, TJPARAM_QUALITY, cfg.poster_quality);
+    tj3Set(tj, TJPARAM_SUBSAMP, TJSAMP_420);
+    tj3Set(tj, TJPARAM_BOTTOMUP, 1);  // GL rows start at the bottom
+    unsigned char* jpg = nullptr;
+    size_t len = 0;
+    int rc = tj3Compress8(tj, px.data(), w, w * 4, h, TJPF_RGBA, &jpg, &len) == 0 ? 0 : 1;
+    if (!rc) { std::ofstream(out, std::ios::binary).write((const char*)jpg, len); }
+    tj3Free(jpg);
+    tj3Destroy(tj);
+    return rc;
 }
 
 void selftest() {

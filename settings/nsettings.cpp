@@ -815,7 +815,7 @@ void page_wallpaper() {
     }
     cairo_restore(cr);
     double y = py + cfg.preview_h;
-    double r = label(y, wall_path.empty() ? txt.no_wall : fs::path(wall_live.empty() ? wall_path : wall_live).filename().string());
+    double r = label(y, wall_path.empty() ? txt.no_wall : fs::path(wall_live.empty() ? wall_path : wall_live.substr(wall_live.find(':') + 1)).filename().string());
     button(r, y, txt.change_wall, [] { niri_spawn({"nwall", "pick"}); running = false; }, true);
 
     // live wallpaper: everything below the switch greys out while it is off
