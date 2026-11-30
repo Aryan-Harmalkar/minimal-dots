@@ -240,6 +240,9 @@ Album art is cached in `~/.cache/nbar/art`. New secured networks ask for the pas
 - Kept across reboots (`$XDG_STATE_HOME/niri-dots/session`): Bluetooth on/off and the power profile (BlueZ powers
   the adapter on at boot, asusd picks a profile for the charger; nbar puts yours back after login) and Do Not Disturb
   (nnotify). Brightness, keyboard light, volume and Wi-Fi are already kept by systemd / asusd / WirePlumber / NM.
+  asusd's own "profile on AC / battery" switching fires shortly after login, after nbar's restore window, and nbar then
+  saved it as yours; Settings > Battery > "Profile follows charger" turns that asusd switching off (it is saved in
+  asusd's config).
 - Low battery (discharging): notification at 20 %, 10 % and 5 % (from 10 % they stay until dismissed); at 5 % a red
   warning also stays on screen until you plug in; suspend level and warnings in Settings > Battery.
 - Calendar: click the clock. Month grid (weeks start on `cfg.week_start`), today highlighted; ‹ › or the wheel

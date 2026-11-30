@@ -84,6 +84,7 @@ struct Strings {
                 st_discharging = "On battery";
     std::string bat_limit = "Charge limit", bat_limit_desc = "80 % is gentler on the battery";
     std::string bat_once = "Charge to 100 % once", bat_once_desc = "For a trip; the limit comes back after", bat_once_btn = "Charge";
+    std::string bat_follow = "Profile follows charger", bat_follow_desc = "asusd switches the power profile on plug / unplug";
     std::string bat_history = "Health history", bat_history_empty = "One point a day from today on", bat_unknown = "–";
     std::string ov_card = "Overlay", ov_now = "Show / hide", ov_now_desc = "Mod+O; shows changes live, for a preview", ov_switch = "Preview";
     std::string ov_where = "Position", ov_x = "Across", ov_y = "Down", ov_opacity = "Background", ov_layout = "Layout", ov_items_card = "Overlay shows";
@@ -1092,7 +1093,7 @@ void card_battery() {
     BatteryInfo b = read_battery();
     if (!b.present) return;
     bool can_once = asusd_ready();
-    int rows = 4 + (b.limit >= 0 ? 1 : 0) + (can_once ? 1 : 0);
+    int rows = 4 + (b.limit >= 0 ? 1 : 0) + (can_once ? 2 : 0);
     double t = card(txt.bat_info, rows, cfg.chart_h + 2 * cfg.chart_pad);
     char s[96];
     if (b.status == "Charging") snprintf(s, sizeof s, "%s", txt.st_charging.c_str());
@@ -1130,6 +1131,22 @@ void card_battery() {
         button(r, y, txt.bat_once_btn, [] {
             try { asusd->callMethod("OneShotFullCharge").onInterface("xyz.ljones.Platform"); dirty = true; }
             catch (const sdbus::Error& e) { fprintf(stderr, "nsettings: full charge: %s\n", e.what()); }
+        });
+        y += cfg.row_h;
+        // asusd's own profile switching on plug / unplug: it overrides the profile you chose (and nbar restores at login)
+        static int follows = -1;  // read once, a D-Bus call per frame is too much
+        if (follows < 0) {
+            try { follows = asusd->getProperty("ChangePlatformProfileOnAc").onInterface("xyz.ljones.Platform").get<bool>(); }
+            catch (const sdbus::Error&) { follows = 0; }
+        }
+        r = label(y, txt.bat_follow, txt.bat_follow_desc);
+        toggle(r, y, follows == 1, [](bool on) {
+            try {
+                for (auto prop : {"ChangePlatformProfileOnAc", "ChangePlatformProfileOnBattery"})
+                    asusd->setProperty(prop).onInterface("xyz.ljones.Platform").toValue(on);
+                follows = on;
+            } catch (const sdbus::Error& e) { fprintf(stderr, "nsettings: profile on AC: %s\n", e.what()); }
+            dirty = true;
         });
         y += cfg.row_h;
     }
