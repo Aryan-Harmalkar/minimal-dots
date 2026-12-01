@@ -25,3 +25,5 @@ settings/nsettings
 fps/nfps
 fps/libnfps.so
 wallpaper/nlive
+sddm/build/
+sddm/nsddm

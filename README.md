@@ -17,6 +17,7 @@ Minimal niri setup. Long-running programs in C++ (raw Wayland + cairo/pango).
 | power menu (`npower`) | `power/` | done |
 | settings panel + theme (`nsettings`) | `settings/`, `common/theme.hpp` | done |
 | game FPS counter (`nfps`, `libnfps.so`) | `fps/` | done |
+| login screen (SDDM theme, `nsddm`) | `sddm/` | done |
 
 Licence: MIT (`LICENSE`).
 
@@ -132,6 +133,17 @@ Build: `cd lock && make && make test && make install`. Needs pam.
   work while locked. Art comes from the bar's cache; the locker never goes online.
 - Battery top right. After a wrong password: attempts left before faillock locks the account; during a lockout a
   countdown and no PAM call. Bottom right: suspend, restart, shut down (restart/shut down need a second click).
+
+## SDDM login screen
+
+Build: `cd sddm && make && make test`, then `sudo make install`. `make preview` opens it as a window.
+- Looks like nlock: blurred wallpaper, clock, date, password dots, wrong password / Caps Lock, power buttons
+  bottom right (restart and shut down need a second click), session bottom left (click to cycle).
+- QML (`sddm/theme/Main.qml`), since SDDM themes can only be QML. SDDM can't read your home, so `nsddm` stages a
+  copy with the colours, font, size (`scale.lock`) and current wallpaper from theme.conf; run `make` and
+  `sudo make install` again after changing them.
+- Install selects it in `/etc/sddm.conf.d/99-niri-dots.conf`; delete that file to go back to the previous theme.
+- Logs in as the last user (SDDM remembers it); no user picker.
 
 ## nidle
 
