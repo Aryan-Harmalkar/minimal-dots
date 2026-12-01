@@ -9,7 +9,6 @@
 namespace fs = std::filesystem;
 
 struct Config {
-    std::string wallpaper = "nwall/current";  // under $XDG_STATE_HOME, written by nwall
     std::string program = "lock";             // per-program scale used (the login screen looks like nlock)
     std::string background = "background";    // staged wallpaper name; the extension is kept
 } cfg;
@@ -35,9 +34,7 @@ int main(int argc, char** argv) {
     if (argc != 2) { std::cerr << "usage: nsddm OUT_DIR | --selftest\n"; return 2; }
     load_theme();
     fs::path out = argv[1];
-    std::string wall, bg;
-    std::ifstream f(state_home() + "/" + cfg.wallpaper);
-    std::getline(f >> std::ws, wall);
+    std::string wall = lock_wallpaper_path(), bg;
     std::error_code ec;
     for (auto& e : fs::directory_iterator(out, ec))  // drop a wallpaper staged earlier with another extension
         if (e.path().stem() == cfg.background) fs::remove(e.path(), ec);

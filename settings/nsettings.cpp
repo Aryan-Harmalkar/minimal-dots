@@ -142,6 +142,7 @@ struct Strings {
                                          "Brightness", "Network", "Bluetooth", "Notifications", "Digital wellbeing", "Game mode", "Power mode", "Battery"};
     // wallpaper
     std::string wall_card = "Current wallpaper", change_wall = "Change…", no_wall = "No wallpaper set";
+    std::string lock_wall_card = "Lock screen wallpaper", lock_same = "Same as desktop", lock_same_desc = "Off: pick a still image for the lock and login screens";
     std::string live_card = "Live wallpaper", live_on = "Live wallpapers", live_on_desc = "Play videos picked in the Live tab (Mod+T)";
     std::string live_pause = "Pause when", live_pause_desc = "Stops decoding while covered";
     std::vector<std::string> live_pause_opts = {"Never", "Maximized", "Any window"};
@@ -280,6 +281,7 @@ uint32_t notif_count = 0;
 std::unique_ptr<sdbus::IConnection> sbus;
 std::unique_ptr<sdbus::IProxy> notifd;
 cairo_surface_t* wall_preview;
+cairo_surface_t* lock_preview;  // nulled when the lock wallpaper changes, decoded again on the next frame
 std::string wall_path, wall_live;  // the still nwall shows; the video while a live wallpaper is chosen
 
 bool is_builtin(const std::string& n) {
@@ -797,27 +799,53 @@ void page_bar() {
     }
 }
 
-void page_wallpaper() {
-    double pw = cx1 - cx0 - 2 * cfg.row_pad;
-    double t = card(txt.wall_card, 1, cfg.preview_h + cfg.row_pad);
-    if (!wall_preview || cairo_image_surface_get_width(wall_preview) != int(pw * S)) read_wallpaper(int(pw * S), int(cfg.preview_h * S));
-    double px = cx0 + cfg.row_pad, py = t + cfg.row_pad;
+// A wallpaper preview filling the card's width at y; returns the y below it.
+double preview(double y, cairo_surface_t* img) {
+    double px = cx0 + cfg.row_pad, py = y + cfg.row_pad;
     cairo_save(cr);
-    round_rect(cr, px, py, pw, cfg.preview_h, cfg.nav_radius);
+    round_rect(cr, px, py, cx1 - cx0 - 2 * cfg.row_pad, cfg.preview_h, cfg.nav_radius);
     cairo_clip(cr);
-    if (wall_preview) {
+    if (img) {
         cairo_translate(cr, px, py);
         cairo_scale(cr, 1 / S, 1 / S);  // the preview is decoded at pixel size
-        cairo_set_source_surface(cr, wall_preview, 0, 0);
+        cairo_set_source_surface(cr, img, 0, 0);
         cairo_paint(cr);
     } else {
         rgb(cr, pal.border);
         cairo_paint(cr);
     }
     cairo_restore(cr);
-    double y = py + cfg.preview_h;
+    return py + cfg.preview_h;
+}
+
+void page_wallpaper() {
+    double pw = cx1 - cx0 - 2 * cfg.row_pad;
+    double t = card(txt.wall_card, 1, cfg.preview_h + cfg.row_pad);
+    if (!wall_preview || cairo_image_surface_get_width(wall_preview) != int(pw * S)) read_wallpaper(int(pw * S), int(cfg.preview_h * S));
+    double y = preview(t, wall_preview);
     double r = label(y, wall_path.empty() ? txt.no_wall : fs::path(wall_live.empty() ? wall_path : wall_live.substr(wall_live.find(':') + 1)).filename().string());
     button(r, y, txt.change_wall, [] { niri_spawn({"nwall", "pick"}); running = false; }, true);
+
+    // lock screen: the desktop's still, or an own image picked in `nwall pick lock`
+    t = card(txt.lock_wall_card, 2, cfg.preview_h + cfg.row_pad);
+    if (!lock_preview || cairo_image_surface_get_width(lock_preview) != int(pw * S)) {
+        if (lock_preview) cairo_surface_destroy(lock_preview);
+        std::string lp = lock_wallpaper_path();
+        lock_preview = lp.empty() ? nullptr : to_cover(load_image(lp, int(pw * S)), int(pw * S), int(cfg.preview_h * S));
+    }
+    y = preview(t, lock_preview);
+    bool same = theme.lock_wallpaper.empty();
+    r = label(y, same ? txt.lock_same : fs::path(theme.lock_wallpaper).filename().string());
+    button(r, y, txt.change_wall, [] { niri_spawn({"nwall", "pick", "lock"}); running = false; }, true);
+    y += cfg.row_h;
+    r = label(y, txt.lock_same, txt.lock_same_desc);
+    toggle(r, y, same, [](bool on) {
+        if (!on) { niri_spawn({"nwall", "pick", "lock"}); running = false; return; }  // off = choose an image
+        theme.lock_wallpaper.clear();
+        commit();
+        if (lock_preview) cairo_surface_destroy(lock_preview);
+        lock_preview = nullptr;
+    });
 
     // live wallpaper: everything below the switch greys out while it is off
     t = card(txt.live_card, 5);

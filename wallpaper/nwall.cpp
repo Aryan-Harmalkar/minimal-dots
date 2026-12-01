@@ -2,6 +2,7 @@
 //   nwall            daemon: draws the current wallpaper on the background layer, then idles
 //   nwall set FILE   switch wallpaper (starts the daemon if needed)
 //   nwall pick       thumbnail picker (Mod+T), Static / Live / Interactive tabs; a second Mod+T closes it
+//   nwall pick lock  the same picker, still images only: sets the lock screen's wallpaper (lock.wallpaper in theme.conf)
 // A live wallpaper is a video, an interactive one a scene ("scene:NAME"): nwall shows a still frame of it (the
 // poster) and starts nlive to play it on top.
 #include <cairo.h>
@@ -46,7 +47,7 @@ namespace fs = std::filesystem;
 
 // ── config: every text, text size and pixel size lives here (colours: common/theme.hpp) ──
 struct Strings {
-    std::string title = "Wallpapers", empty = "No images in the wallpaper folders", empty_live = "No videos in the live wallpaper folders";
+    std::string title = "Wallpapers", lock_title = "Lock screen wallpaper", empty = "No images in the wallpaper folders", empty_live = "No videos in the live wallpaper folders";
     std::string scene_titles[SCENE_COUNT] = {"Ripples", "Particles", "Aurora"};  // same order as scene_names
     std::string tabs[3] = {"Static", "Live", "Interactive"}, live_off = "Live wallpapers are off in Settings > Wallpaper", sep = "  ·  ";
 } txt;
@@ -679,6 +680,8 @@ std::vector<std::string> imgs, lists[3];  // imgs: the open tab's list (0 static
 std::map<int, cairo_surface_t*> thumbs;
 int sel, scroll, grid_y0, tab;
 double tab_x[4], tab_y0;  // tab edges in the header, for clicks
+bool lock_pick;           // `nwall pick lock`: still images only, the choice goes to lock.wallpaper
+int ntabs = 3;
 std::string current, current_live;
 
 std::string display_name(const std::string& p) {
@@ -739,22 +742,23 @@ void draw_picker() {
     pango_layout_set_ellipsize(L, PANGO_ELLIPSIZE_MIDDLE);
     int p = cfg.pad, tw, th;
     set_font(L, cfg.title_pt, true);
-    pango_layout_set_text(L, txt.title.c_str(), -1);
+    pango_layout_set_text(L, (lock_pick ? txt.lock_title : txt.title).c_str(), -1);
     pango_layout_get_pixel_size(L, &tw, &th);
     rgb(cr, pal.text);
     cairo_move_to(cr, p, p + (cfg.header_h - th) / 2.0);
     pango_cairo_show_layout(cr, L);
     set_font(L, cfg.tab_pt, true);  // Static | Live, right-aligned; the open one filled
     double tws[3];
-    for (int t = 0; t < 3; t++) {
+    tab_x[0] = W - p;
+    for (int t = 0; t < ntabs; t++) {
         pango_layout_set_text(L, (txt.tabs[t] + "  " + std::to_string(lists[t].size())).c_str(), -1);
         pango_layout_get_pixel_size(L, &tw, &th);
         tws[t] = tw + 2 * cfg.tab_pad;
+        tab_x[0] -= tws[t];
     }
-    tab_x[0] = W - p - tws[0] - tws[1] - tws[2];
-    for (int t = 0; t < 3; t++) tab_x[t + 1] = tab_x[t] + tws[t];
+    for (int t = 0; t < ntabs; t++) tab_x[t + 1] = tab_x[t] + tws[t];
     tab_y0 = p + (cfg.header_h - cfg.tab_h) / 2.0;
-    for (int t = 0; t < 3; t++) {
+    for (int t = 0; t < ntabs; t++) {
         if (t == tab) { round_rect(cr, tab_x[t], tab_y0, tws[t], cfg.tab_h, cfg.tab_radius); rgb(cr, pal.accent); cairo_fill(cr); }
         pango_layout_set_text(L, (txt.tabs[t] + "  " + std::to_string(lists[t].size())).c_str(), -1);
         pango_layout_get_pixel_size(L, &tw, &th);
@@ -837,7 +841,8 @@ void open_tab(int t) {
 
 void choose(int i) {
     if (i < 0 || i >= int(imgs.size())) return;
-    set_wallpaper(imgs[i], self_path);
+    if (lock_pick) { theme.lock_wallpaper = imgs[i]; save_theme(); }
+    else set_wallpaper(imgs[i], self_path);
     running = false;
 }
 
@@ -858,8 +863,8 @@ void handle_key(uint32_t code) {
     switch (xkb_state_key_get_one_sym(kstate, code)) {
     case XKB_KEY_Escape: case XKB_KEY_q: running = false; break;
     case XKB_KEY_Return: case XKB_KEY_KP_Enter: case XKB_KEY_space: choose(sel); break;
-    case XKB_KEY_Tab: open_tab((tab + 1) % 3); break;
-    case XKB_KEY_ISO_Left_Tab: open_tab((tab + 2) % 3); break;
+    case XKB_KEY_Tab: open_tab((tab + 1) % ntabs); break;
+    case XKB_KEY_ISO_Left_Tab: open_tab((tab + ntabs - 1) % ntabs); break;
     case XKB_KEY_Left: case XKB_KEY_h: move_sel(-1); break;
     case XKB_KEY_Right: case XKB_KEY_l: move_sel(1); break;
     case XKB_KEY_Up: case XKB_KEY_k: move_sel(-cfg.cols); break;
@@ -922,7 +927,7 @@ const wl_pointer_listener ptr_lis = {
     },
     .button = [](void*, wl_pointer*, uint32_t, uint32_t, uint32_t button, uint32_t st) {
         if (st != WL_POINTER_BUTTON_STATE_PRESSED || button != BTN_LEFT) return;
-        if (py >= tab_y0 && py <= tab_y0 + cfg.tab_h && px >= tab_x[0] && px <= tab_x[3]) open_tab(px >= tab_x[2] ? 2 : px >= tab_x[1]);
+        if (py >= tab_y0 && py <= tab_y0 + cfg.tab_h && px >= tab_x[0] && px <= tab_x[ntabs]) open_tab(px >= tab_x[2] ? 2 : px >= tab_x[1]);
         else choose(hit(px, py));
     },
     .axis = [](void*, wl_pointer*, uint32_t, uint32_t axis, wl_fixed_t v) {
@@ -947,7 +952,7 @@ void seat_caps(wl_seat* s, uint32_t caps) {
     if ((caps & WL_SEAT_CAPABILITY_POINTER) && !ptr) { ptr = wl_seat_get_pointer(s); wl_pointer_add_listener(ptr, &ptr_lis, nullptr); }
 }
 
-int picker_main() {
+int picker_main(bool lock) {
     pid_t holder = 0;
     if (take_lock("nwall-pick.lock", &holder) == -1) {  // second Mod+T closes the open picker
         if (holder > 0) kill(holder, SIGTERM);
@@ -958,11 +963,17 @@ int picker_main() {
     S = ui_scale("wallpaper");
     if (!connect_wayland()) return 1;
     lists[0] = list_images();
-    lists[1] = list_videos();
-    for (auto n : scene_names) lists[2].push_back(scene_prefix + n);
-    current = read_current();
-    current_live = read_live();
-    open_tab(is_scene(current_live) ? 2 : !current_live.empty());  // opens on the kind of wallpaper in use
+    if ((lock_pick = lock)) {
+        ntabs = 1;
+        current = theme.lock_wallpaper;
+        open_tab(0);
+    } else {
+        lists[1] = list_videos();
+        for (auto n : scene_names) lists[2].push_back(scene_prefix + n);
+        current = read_current();
+        current_live = read_live();
+        open_tab(is_scene(current_live) ? 2 : !current_live.empty());  // opens on the kind of wallpaper in use
+    }
 
     surf = wl_compositor_create_surface(comp);
     lsurf = zwlr_layer_shell_v1_get_layer_surface(lsh, surf, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "nwall-pick");
@@ -1056,7 +1067,7 @@ int main(int argc, char** argv) {
     std::string cmd = argc > 1 ? argv[1] : "";
     if (cmd.empty()) return daemon_main();
     if (cmd == "set" && argc > 2) return set_wallpaper(argv[2], self_path);
-    if (cmd == "pick") return picker_main();
+    if (cmd == "pick") return picker_main(argc > 2 && std::string(argv[2]) == "lock");
     if (cmd == "cache" && argc > 3) return cache_main(atoi(argv[2]), atoi(argv[3]));
     if (cmd == "--selftest") { selftest(); return 0; }
     fprintf(stderr, "usage: nwall [set FILE | pick]\n");

@@ -69,7 +69,6 @@ struct Config {
     int blur_div = 8;               // wallpaper decoded at 1/blur_div width, blurred there, stretched back
     int blur_radius = 4, blur_passes = 3;  // box blur on the small image (3 passes ≈ gaussian)
     double dim = 0.55;              // surface-colour overlay on the wallpaper
-    std::string wallpaper = "nwall/current";  // under $XDG_STATE_HOME, written by nwall
     // first PAM service that exists in pam_dir: an own nlock file, swaylock's (auth include login), or login itself
     std::vector<std::string> pam_services = {"nlock", "swaylock", "login"};
     std::string pam_dir = "/etc/pam.d";
@@ -347,9 +346,7 @@ void box_blur(cairo_surface_t* s, int r) {
 }
 
 cairo_surface_t* blurred_wallpaper(int w, int h) {
-    std::ifstream f(state_home() + "/" + cfg.wallpaper);
-    std::string path;
-    std::getline(f, path);
+    std::string path = lock_wallpaper_path();
     cairo_surface_t* small = path.empty() ? nullptr : to_cover(load_image(path, w / cfg.blur_div), w / cfg.blur_div, h / cfg.blur_div);
     cairo_surface_t* out = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
     cairo_t* cr = cairo_create(out);

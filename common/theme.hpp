@@ -49,6 +49,7 @@ struct Theme {
     int idle_lock_min = 5;                 // lock after this many idle minutes, 0 = never
     int idle_screen_off_min = 10;          // turn the displays off after this many idle minutes, 0 = never
     bool lock_on_sleep = true;
+    std::string lock_wallpaper;            // still image for nlock and the login screen; empty = the desktop's
     bool accent_auto = false;              // nwall sets the accent from each wallpaper
     std::vector<std::string> wall_fx;      // wallpaper transitions picked from at random; empty = all
     bool wall_fx_none = false;             // the user switched every transition off: change instantly
@@ -213,6 +214,7 @@ inline void load_theme() {
         else if (k.rfind("bar.show.", 0) == 0) theme.bar_show[k.substr(9)] = yes(v);
         else if (k == "idle.lock_minutes") theme.idle_lock_min = std::max(0, atoi(v.c_str()));
         else if (k == "idle.lock_on_sleep") theme.lock_on_sleep = yes(v);
+        else if (k == "lock.wallpaper") theme.lock_wallpaper = v;
         else if (k == "idle.screen_off_minutes") theme.idle_screen_off_min = std::max(0, atoi(v.c_str()));
         else if (k.rfind("output.", 0) == 0 && k.rfind('.') > 7) {  // output.<name>.<field>; names may contain dots
             std::string name = k.substr(7, k.rfind('.') - 7), field = k.substr(k.rfind('.') + 1);
@@ -227,6 +229,15 @@ inline void load_theme() {
         else if (k.rfind("scale.", 0) == 0) theme.scales[k.substr(6)] = std::clamp(atof(v.c_str()), scale_min, scale_max);
         else for (auto& [field, name] : palette_keys) if (k == name) parse_colour(v, *field);
     }
+}
+
+// The lock screen's image: lock.wallpaper while that file exists, else the still nwall shows on the desktop.
+inline std::string lock_wallpaper_path() {
+    if (!theme.lock_wallpaper.empty() && std::filesystem::is_regular_file(theme.lock_wallpaper)) return theme.lock_wallpaper;
+    std::string p;
+    std::ifstream f(state_home() + "/nwall/current");
+    std::getline(f, p);
+    return p;
 }
 
 inline double ui_scale(const std::string& program) {
@@ -255,7 +266,8 @@ inline bool save_theme() {
     for (auto m : bar_modules) o << "bar.show." << m << " = " << (bar_shows(m) ? "true" : "false") << "\n";
     o << "\nidle.lock_minutes = " << theme.idle_lock_min << "   # 0 = never\n"
       << "idle.lock_on_sleep = " << (theme.lock_on_sleep ? "true" : "false") << "\n"
-      << "idle.screen_off_minutes = " << theme.idle_screen_off_min << "   # 0 = never\n\n";
+      << "idle.screen_off_minutes = " << theme.idle_screen_off_min << "   # 0 = never\n"
+      << "lock.wallpaper = " << theme.lock_wallpaper << "\n\n";
     o << "wallpaper.transitions = ";
     if (theme.wall_fx_none) o << "none";
     else if (theme.wall_fx.empty()) o << "all";

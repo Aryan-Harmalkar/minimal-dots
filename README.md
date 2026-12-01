@@ -127,7 +127,8 @@ Build: `cd clipboard && make && make test && make install`. Started by niri.
 
 Build: `cd lock && make && make test && make install`. Needs pam.
 
-- `Mod+Alt+L` locks (ext-session-lock-v1). Blurred current wallpaper, clock, date, password field; shows wrong
+- `Mod+Alt+L` locks (ext-session-lock-v1). Blurred wallpaper (the desktop's, or a still image set in Settings >
+  Wallpaper > Lock screen wallpaper, `lock.wallpaper`), clock, date, password field; shows wrong
   password and Caps Lock. Enter checks via PAM (service `swaylock`), Esc clears.
 - While music plays (or is paused) a card shows art, title, artist, progress and prev/play/next buttons; media keys
   work while locked. Art comes from the bar's cache; the locker never goes online.
@@ -140,7 +141,7 @@ Build: `cd sddm && make && make test`, then `sudo make install`. `make preview` 
 - Looks like nlock: blurred wallpaper, clock, date, password dots, wrong password / Caps Lock, power buttons
   bottom right (restart and shut down need a second click), session bottom left (click to cycle).
 - QML (`sddm/theme/Main.qml`), since SDDM themes can only be QML. SDDM can't read your home, so `nsddm` stages a
-  copy with the colours, font, size (`scale.lock`) and current wallpaper from theme.conf; run `make` and
+  copy with the colours, font, size (`scale.lock`) and lock screen wallpaper from theme.conf; run `make` and
   `sudo make install` again after changing them.
 - Install selects it in `/etc/sddm.conf.d/99-niri-dots.conf`; delete that file to go back to the previous theme.
 - Logs in as the last user (SDDM remembers it); no user picker.
@@ -160,6 +161,7 @@ Build: `cd idle && make && make install`. Started by niri.
 
 Build: `cd wallpaper && make && make test && make install`.
 
+- `nwall pick lock`: the same picker with still images only; the choice becomes the lock / login screen wallpaper.
 - Every wallpaper change animates with a random transition from the pool chosen in Settings > Wallpaper (19: fade,
   slides, covers, circle, diamond, clock, doors, wipes, blinds, checker, dissolve, zoom in / out), never the same twice;
   length there too. Frames follow the display's refresh. Screen-size JPEGs in `$XDG_CACHE_HOME/nwall/screen` make the
