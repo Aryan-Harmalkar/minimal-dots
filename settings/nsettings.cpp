@@ -55,7 +55,7 @@ constexpr int MODULE_COUNT = sizeof(bar_modules) / sizeof(*bar_modules);
 
 struct Strings {
     std::string title = "Settings";
-    std::string pages[PAGE_COUNT] = {"Appearance", "Fonts", "Display", "Bar", "Side panel", "Wallpaper", "Notifications", "Lock & idle", "Digital wellbeing", "Game mode", "Battery", "Keyboard", "About"};
+    std::string pages[PAGE_COUNT] = {"Appearance", "Fonts", "Display", "Bar", "Side panels", "Wallpaper", "Notifications", "Lock & idle", "Digital wellbeing", "Game mode", "Battery", "Keyboard", "About"};
     std::string icons[PAGE_COUNT] = {"󰏘", "󰛖", "󰍹", "󰕮", "󰍜", "󰸉", "󰂚", "󰌾", "󱎫", "󰊴", "󰁹", "󰌌", "󰋽"};
     // appearance
     std::string theme_card = "Theme", mode = "Mode", mode_desc = "Also switches GTK apps";
@@ -63,6 +63,11 @@ struct Strings {
     std::string accent = "Accent colour", accent_desc = "Highlights and active items";
     std::string panel_card = "Side panel", panel_corner = "Open from the top-right corner", panel_corner_desc = "Or Mod+Shift+C";
     std::string tools_card = "Tools panel", tools_edge = "Open from the left edge", tools_edge_desc = "Push the mouse into the left edge twice within 3 s";
+    std::string panel_which = "Panel", panel_sides[2] = {"Right · side panel", "Left · tools"}, tools_rows_card = "Tools shown";
+    std::string tools_names[TOOLS_ITEMS] = {"Screenshot region", "Screenshot screen", "Screenshot window", "Record full screen",
+                                           "Record an area", "Transfer files", "Compress"};
+    std::string compress_card = "Compress", compress_q = "Starts on", compress_q_desc = "Quality picked when Compress opens";
+    std::string compress_qs[3] = {"Lossless", "Visually lossless", "Small"};
     std::string panel_width = "Width", panel_open = "Open now", panel_show = "Show", width_fmt = "%d %%";
     std::string panel_notifs = "Notifications shown", tiles_card = "Tiles", sections_card = "Sections";
     std::string panel_names[PANEL_ITEMS] = {"Wi-Fi", "Bluetooth", "Do Not Disturb", "Stay awake", "Game mode", "Power profile",
@@ -754,21 +759,39 @@ void page_display() {
     segmented(r, y, ps, pos_ok ? external_position() : -1, [](int i) { place_external(i); apply_display(); }, std::vector<bool>(4, !pos_ok));
 }
 
-// Two switches per row: items [first, first + n) of panel_items
-void switch_grid(double t, int first, int n) {
+// Two switches per row: n items with their theme keys, names and show map (missing key = shown)
+void switch_grid(double t, const char* const* keys, const std::string* names, int n, std::map<std::string, bool>& show) {
     double mid = (cx0 + cx1) / 2;
     for (int i = 0; i < n; i++) {
         double ry = t + (i / 2) * cfg.row_h, left = i % 2 ? mid : cx0;
         set_font(L, cfg.label_pt);
-        text(left + cfg.row_pad, ry, cfg.row_h, txt.panel_names[first + i], pal.text);
-        std::string key = panel_items[first + i];
-        toggle((i % 2 ? cx1 : mid) - cfg.row_pad, ry, panel_shows(key), [key](bool on) { theme.panel_show[key] = on; commit(); });
+        text(left + cfg.row_pad, ry, cfg.row_h, names[i], pal.text);
+        std::string key = keys[i];
+        auto it = show.find(key);
+        toggle((i % 2 ? cx1 : mid) - cfg.row_pad, ry, it == show.end() || it->second, [key, &show](bool on) { show[key] = on; commit(); });
     }
 }
 
+int panel_side;  // 0: right side panel, 1: left tools panel
+
+void page_tools() {
+    double t = card(txt.tools_card, 1);
+    double r = label(t, txt.tools_edge, txt.tools_edge_desc);
+    toggle(r, t, theme.tools_edge, [](bool on) { theme.tools_edge = on; commit(); });
+    switch_grid(card(txt.tools_rows_card, (TOOLS_ITEMS + 1) / 2), tools_items, txt.tools_names, TOOLS_ITEMS, theme.tools_show);
+    t = card(txt.compress_card, 1);
+    r = label(t, txt.compress_q, txt.compress_q_desc);
+    segmented(r, t, {txt.compress_qs[0], txt.compress_qs[1], txt.compress_qs[2]}, theme.compress_quality,
+              [](int i) { theme.compress_quality = i; commit(); });
+}
+
 void page_panel() {
-    double t = card(txt.panel_card, 4);
-    double r = label(t, txt.panel_corner, txt.panel_corner_desc);
+    double t = card(txt.panel_which, 1);  // right and left panels each get their own settings
+    double r = label(t, txt.panel_which);
+    segmented(r, t, {txt.panel_sides[0], txt.panel_sides[1]}, panel_side, [](int i) { panel_side = i; dirty = true; });
+    if (panel_side == 1) { page_tools(); return; }
+    t = card(txt.panel_card, 4);
+    r = label(t, txt.panel_corner, txt.panel_corner_desc);
     toggle(r, t, theme.panel_corner, [](bool on) { theme.panel_corner = on; commit(); });
     double y = t + cfg.row_h;
     r = label(y, txt.panel_width);
@@ -781,11 +804,9 @@ void page_panel() {
     y += cfg.row_h;
     r = label(y, txt.panel_open);
     button(r, y, txt.panel_show, [] { niri_spawn({"pkill", "--signal", "SIGRTMIN+3", "-x", "nbar"}); running = false; }, true);
-    switch_grid(card(txt.tiles_card, (PANEL_TILES + 1) / 2), 0, PANEL_TILES);
-    switch_grid(card(txt.sections_card, (PANEL_ITEMS - PANEL_TILES + 1) / 2), PANEL_TILES, PANEL_ITEMS - PANEL_TILES);
-    t = card(txt.tools_card, 1);
-    r = label(t, txt.tools_edge, txt.tools_edge_desc);
-    toggle(r, t, theme.tools_edge, [](bool on) { theme.tools_edge = on; commit(); });
+    switch_grid(card(txt.tiles_card, (PANEL_TILES + 1) / 2), panel_items, txt.panel_names, PANEL_TILES, theme.panel_show);
+    switch_grid(card(txt.sections_card, (PANEL_ITEMS - PANEL_TILES + 1) / 2), panel_items + PANEL_TILES, txt.panel_names + PANEL_TILES,
+                PANEL_ITEMS - PANEL_TILES, theme.panel_show);
 }
 
 void page_bar() {

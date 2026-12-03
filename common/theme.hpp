@@ -80,6 +80,8 @@ struct Theme {
     bool panel_corner = true;              // side panel opens from the top-right hot corner (nbar)
     int panel_width = 25;                  // side panel width, % of the screen
     bool tools_edge = true;                // pushing the mouse into the left edge twice opens the tools panel (nbar)
+    std::map<std::string, bool> tools_show;  // tools panel rows; missing = shown
+    int compress_quality = 1;              // ncopy compress starts on: 0 lossless, 1 visually lossless, 2 small
     int panel_notifs = 3;                  // notifications shown in the side panel
     std::map<std::string, bool> panel_show;  // side panel tiles and sections; missing = shown
     std::map<std::string, OutputPref> outputs;  // by connector name
@@ -102,6 +104,10 @@ inline const char* panel_items[] = {"wifi", "bluetooth", "dnd", "awake", "game",
                                     "disk", "network", "sliders", "media", "notifications", "stats"};
 inline constexpr int PANEL_ITEMS = sizeof(panel_items) / sizeof(*panel_items), PANEL_TILES = 11;
 inline bool panel_shows(const std::string& m) { auto it = theme.panel_show.find(m); return it == theme.panel_show.end() || it->second; }
+// tools panel (left edge), in its order: screenshot region / screen / window, record full / area, transfer, compress
+inline const char* tools_items[] = {"region", "screen", "window", "record_full", "record_area", "transfer", "compress"};
+inline constexpr int TOOLS_ITEMS = sizeof(tools_items) / sizeof(*tools_items);
+inline bool tools_shows(const std::string& m) { auto it = theme.tools_show.find(m); return it == theme.tools_show.end() || it->second; }
 
 inline const char* overlay_items[] = {"cpu", "gpu", "dgpu", "fans", "ram", "battery", "clock", "net", "fps"};
 inline constexpr int OVERLAY_ITEMS = sizeof(overlay_items) / sizeof(*overlay_items);
@@ -194,6 +200,8 @@ inline void load_theme() {
         else if (k == "battery.warnings") theme.bat_warnings = yes(v);
         else if (k == "panel.hot_corner") theme.panel_corner = yes(v);
         else if (k == "tools.left_edge") theme.tools_edge = yes(v);
+        else if (k.rfind("tools.show.", 0) == 0) theme.tools_show[k.substr(11)] = yes(v);
+        else if (k == "compress.quality") theme.compress_quality = std::clamp(atoi(v.c_str()), 0, 2);
         else if (k == "wellbeing.weekly_report") theme.wb_report = yes(v);
         else if (k == "overlay.position") theme.ov_pos = v;
         else if (k == "overlay.x") theme.ov_x = std::clamp(atoi(v.c_str()), 0, 100);
@@ -298,7 +306,9 @@ inline bool save_theme() {
       << "keyboard.follow_accent = " << (theme.kbd_accent ? "true" : "false") << "\n"
       << "panel.hot_corner = " << (theme.panel_corner ? "true" : "false") << "   # top-right corner opens the side panel\n"
       << "panel.width_percent = " << theme.panel_width << "\n"
-      << "tools.left_edge = " << (theme.tools_edge ? "true" : "false") << "   # left edge twice opens the tools panel\n"
+      << "tools.left_edge = " << (theme.tools_edge ? "true" : "false") << "   # left edge twice opens the tools panel\n";
+    for (auto m : tools_items) o << "tools.show." << m << " = " << (tools_shows(m) ? "true" : "false") << "\n";
+    o << "compress.quality = " << theme.compress_quality << "   # 0 lossless, 1 visually lossless, 2 small\n"
       << "panel.notifications = " << theme.panel_notifs << "\n";
     for (auto m : panel_items) o << "panel.show." << m << " = " << (panel_shows(m) ? "true" : "false") << "\n";
     o << "\n";

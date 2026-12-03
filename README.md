@@ -257,7 +257,8 @@ Album art is cached in `~/.cache/nbar/art`. New secured networks ask for the pas
   and a switch for every tile and section (`panel.*` in theme.conf).
 - Tools panel: push the pointer into the left edge twice within 3 s. Screenshot (region / screen / window) and
   recording (full screen / select area; while recording shows the time, click to stop); it closes before the tool starts so it isn't in the shot.
-  Settings > Side panel > Tools panel (`tools.left_edge`).
+  Settings > Side panels > Left · tools: the edge switch (`tools.left_edge`), which tools are shown (`tools.show.*`)
+  and the quality Compress starts on (`compress.quality`).
 - Game mode (Mod+Shift+G or the 󰊴 item): what it does is set in Settings > Game mode (power profile, Do Not
   Disturb, hide the bar, pause nidle's idle lock / screen-off); off undoes exactly what it changed, also after a bar crash.
 - Game overlay (Mod+O): a small click-through box over games with CPU / iGPU / NVIDIA (use + temperature), RAM,

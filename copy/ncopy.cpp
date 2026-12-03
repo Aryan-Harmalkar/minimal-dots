@@ -1516,6 +1516,7 @@ int main(int argc, char** argv) {
     if (lock >= 0 && (ftruncate(lock, 0) != 0 || pwrite(lock, pid.data(), pid.size(), 0) < 0)) perror("ncopy: lock");
     load_theme();
     S = ui_scale("settings");
+    quality = theme.compress_quality;
     if (read_status(status) && !finished(status.phase) && status.pid > 0 && kill(status.pid, 0) == 0) view = PROGRESS;  // reopened while running
 
     dpy = wl_display_connect(nullptr);

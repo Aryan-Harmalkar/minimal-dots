@@ -3656,25 +3656,29 @@ void draw_tools(cairo_t* cr, double W, double H) {
     text(txt.tools_title, cfg.panel_time_pt, true, p, y + 16, pal.text);
     y += cfg.panel_header_h - p;
     thits.clear();
-    auto section = [&](const std::string& title, int first, int count) {
+    auto section = [&](const std::string& title, std::vector<int> rows) {  // rows switched off in Settings are left out
+        std::erase_if(rows, [](int i) { return !tools_shows(tools_items[i]); });
+        if (rows.empty()) return;
         text(title, cfg.small_pt, true, p, y + cfg.tools_section_h / 2.0, pal.muted);
         y += cfg.tools_section_h;
-        round_rect(cr, p, y, w, count * cfg.tools_row_h, cfg.card_radius);
+        round_rect(cr, p, y, w, rows.size() * cfg.tools_row_h, cfg.card_radius);
         fill(pal.background, cfg.panel_card_alpha);
         cairo_fill(cr);
-        for (int i = first; i < first + count; i++, y += cfg.tools_row_h) {
+        for (int i : rows) {
             double cy = y + cfg.tools_row_h / 2.0;
             bool rec = (i == 3 || i == 4) && !rec_text.empty();  // recording: one row with the time and Stop
             text(rec ? txt.tools_rec_dot : txt.tools_icons[i], cfg.title_pt, false, p + 16, cy, rec ? pal.warn : pal.accent);
             text(rec ? rec_text : txt.tools_names[i], cfg.popup_pt, true, p + 48, cy, rec ? pal.warn : pal.text);
             if (rec) text(txt.tools_stop, cfg.popup_pt, true, p + w - 16, cy, pal.warn, 2);
             thits.push_back({y, y + cfg.tools_row_h, i});
+            y += cfg.tools_row_h;
         }
         y += cfg.tile_gap;
     };
-    section(txt.tools_shot, 0, 3);
-    section(txt.tools_rec, 3, rec_text.empty() ? 2 : 1);
-    section(txt.tools_files, 5, 2);
+    section(txt.tools_shot, {0, 1, 2});
+    if (rec_text.empty()) section(txt.tools_rec, {3, 4});
+    else section(txt.tools_rec, {tools_shows(tools_items[3]) ? 3 : 4});  // the stop row, while either is shown
+    section(txt.tools_files, {5, 6});
     g_object_unref(L);
 }
 
