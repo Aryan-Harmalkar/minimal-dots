@@ -79,6 +79,7 @@ struct Theme {
     bool kbd_accent = false;               // keyboard light follows the accent colour (nbar applies it)
     bool panel_corner = true;              // side panel opens from the top-right hot corner (nbar)
     int panel_width = 25;                  // side panel width, % of the screen
+    bool tools_edge = true;                // pushing the mouse into the left edge twice opens the tools panel (nbar)
     int panel_notifs = 3;                  // notifications shown in the side panel
     std::map<std::string, bool> panel_show;  // side panel tiles and sections; missing = shown
     std::map<std::string, OutputPref> outputs;  // by connector name
@@ -192,6 +193,7 @@ inline void load_theme() {
         else if (k == "game.pause_idle") theme.game_pause_idle = yes(v);
         else if (k == "battery.warnings") theme.bat_warnings = yes(v);
         else if (k == "panel.hot_corner") theme.panel_corner = yes(v);
+        else if (k == "tools.left_edge") theme.tools_edge = yes(v);
         else if (k == "wellbeing.weekly_report") theme.wb_report = yes(v);
         else if (k == "overlay.position") theme.ov_pos = v;
         else if (k == "overlay.x") theme.ov_x = std::clamp(atoi(v.c_str()), 0, 100);
@@ -296,6 +298,7 @@ inline bool save_theme() {
       << "keyboard.follow_accent = " << (theme.kbd_accent ? "true" : "false") << "\n"
       << "panel.hot_corner = " << (theme.panel_corner ? "true" : "false") << "   # top-right corner opens the side panel\n"
       << "panel.width_percent = " << theme.panel_width << "\n"
+      << "tools.left_edge = " << (theme.tools_edge ? "true" : "false") << "   # left edge twice opens the tools panel\n"
       << "panel.notifications = " << theme.panel_notifs << "\n";
     for (auto m : panel_items) o << "panel.show." << m << " = " << (panel_shows(m) ? "true" : "false") << "\n";
     o << "\n";

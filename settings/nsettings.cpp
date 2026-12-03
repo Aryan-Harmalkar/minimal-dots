@@ -62,6 +62,7 @@ struct Strings {
     std::string modes[2] = {"Dark", "Light"};
     std::string accent = "Accent colour", accent_desc = "Highlights and active items";
     std::string panel_card = "Side panel", panel_corner = "Open from the top-right corner", panel_corner_desc = "Or Mod+Shift+C";
+    std::string tools_card = "Tools panel", tools_edge = "Open from the left edge", tools_edge_desc = "Push the mouse into the left edge twice within 3 s";
     std::string panel_width = "Width", panel_open = "Open now", panel_show = "Show", width_fmt = "%d %%";
     std::string panel_notifs = "Notifications shown", tiles_card = "Tiles", sections_card = "Sections";
     std::string panel_names[PANEL_ITEMS] = {"Wi-Fi", "Bluetooth", "Do Not Disturb", "Stay awake", "Game mode", "Power profile",
@@ -782,6 +783,9 @@ void page_panel() {
     button(r, y, txt.panel_show, [] { niri_spawn({"pkill", "--signal", "SIGRTMIN+3", "-x", "nbar"}); running = false; }, true);
     switch_grid(card(txt.tiles_card, (PANEL_TILES + 1) / 2), 0, PANEL_TILES);
     switch_grid(card(txt.sections_card, (PANEL_ITEMS - PANEL_TILES + 1) / 2), PANEL_TILES, PANEL_ITEMS - PANEL_TILES);
+    t = card(txt.tools_card, 1);
+    r = label(t, txt.tools_edge, txt.tools_edge_desc);
+    toggle(r, t, theme.tools_edge, [](bool on) { theme.tools_edge = on; commit(); });
 }
 
 void page_bar() {

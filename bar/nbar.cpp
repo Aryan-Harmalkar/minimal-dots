@@ -90,6 +90,10 @@ struct Strings {
     // side panel
     std::string panel_time_fmt = "%H:%M", panel_date_fmt = "%A, %d %B", panel_settings = "󰒓", panel_power = "󰐥", more = "󰅂";
     std::string kbd = "󰌌";
+    // tools panel (left edge, pushed into twice)
+    std::string tools_title = "Tools", tools_shot = "SCREENSHOT", tools_rec = "RECORDING";
+    std::string tools_names[4] = {"Region", "Screen", "Window", "Record"}, tools_icons[4] = {"󰹑", "󰍹", "󰖯", "󰑋"};
+    std::string tools_stop = "Stop", tools_rec_dot = "●";
     std::string ov_cpu = "CPU", ov_igpu = "iGPU", ov_dgpu = "GPU", ov_ram = "RAM", ov_bat = "BAT", ov_time = "TIME", ov_net = "NET", ov_fans = "FANS", ov_rpm_fmt = "%.1fk  %.1fk", ov_fps = "FPS", ov_fps_fmt = "%d";
     std::string ov_asleep = "asleep", ov_pct_temp = "%d%%  %d°C", ov_pct = "%d%%", ov_time_fmt = "%H:%M";
     std::string i_disk = "󰋊", t_disk = "Disk", s_disk = "Read & write", d_title = "Disk activity", d_read_now = "Reading",
@@ -165,6 +169,11 @@ struct Config {
     int slider_value_w = 62;  // room right of a panel slider for "100%"
     int slider_row_h = 44, slider_knob = 8, media_h = 76, panel_art = 52, notif_card_h = 62, notif_icon_r = 13, footer_h = 54;
     int panel_anim_ms = 180, panel_leave_ms = 350, corner_px = 2;
+    // tools panel: a 1 px strip on the left edge (clear of the bar and niri's top-left corner) counts pushes
+    int edge_px = 1, edge_margin = 48, edge_hits = 2, edge_window_ms = 3000;
+    int tools_w = 260, tools_row_h = 44, tools_section_h = 30, tools_spawn_ms = 200;  // spawn after the panel is gone
+    const char* tools_cmd = "nshot";
+    const char* tools_args[4] = {nullptr, "screen", "window", "record"};
     double panel_time_pt = 22, panel_card_alpha = 0.6, panel_bg_alpha = 0.97;
     std::string panel_settings_cmd = "nsettings", panel_power_cmd = "npower";
     int st_w = 320, st_rows = 6, st_name_w = 110, st_dur_w = 84, st_chart_h = 64;  // screen time popup
@@ -408,7 +417,7 @@ std::string col(uint32_t c, const std::string& s) {
     return std::string("<span foreground=\"") + b + "\">" + s + "</span>";
 }
 
-void spawn(const char* prog) {
+void spawn(const char* prog, const char* arg = nullptr) {
     posix_spawnattr_t a;
     posix_spawnattr_init(&a);
     sigset_t none, def;
@@ -418,7 +427,7 @@ void spawn(const char* prog) {
     posix_spawnattr_setsigmask(&a, &none);
     posix_spawnattr_setsigdefault(&a, &def);
     posix_spawnattr_setflags(&a, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSID);
-    char* argv[] = {const_cast<char*>(prog), nullptr};
+    char* argv[] = {const_cast<char*>(prog), const_cast<char*>(arg), nullptr};
     pid_t pid;
     if (posix_spawnp(&pid, prog, nullptr, &a, argv, environ) != 0) fprintf(stderr, "nbar: cannot run %s\n", prog);
     posix_spawnattr_destroy(&a);
@@ -3522,16 +3531,205 @@ void bar_click(uint32_t button, uint32_t serial) {
     }
 }
 
+// ── tools panel: left edge pushed into edge_hits times within edge_window_ms ──
+wl_surface *esurf, *tsurf;
+zwlr_layer_surface_v1 *elsurf, *tlsurf;
+Buf ebufs[2], tbufs[2];
+int TW, TH, TBW, TBH;
+bool tconfigured, tdirty, tools_open;
+int64_t tools_t0;
+pa_time_event* tools_timer;
+struct THit { double y0, y1; int tool; };
+std::vector<THit> thits;
+int tools_pending = -1;  // tool to start once the panel has left the screen
+
+bool edge_hit(int64_t now) {  // one push into the strip; true when it is the edge_hits-th in time
+    static int64_t first;
+    static int n;
+    if (n == 0 || now - first > cfg.edge_window_ms) { first = now; n = 0; }
+    if (++n < cfg.edge_hits) return false;
+    n = 0;
+    return true;
+}
+
+void tools_close() {
+    if (!tools_open) return;
+    if (tlsurf) zwlr_layer_surface_v1_destroy(tlsurf);
+    if (tsurf) wl_surface_destroy(tsurf);
+    tlsurf = nullptr; tsurf = nullptr;
+    for (auto& b : tbufs) buf_free(b);
+    tools_open = tconfigured = false;
+}
+
+void tools_later(int ms, pa_time_event_cb_t cb) {
+    timeval tv;
+    gettimeofday(&tv, nullptr);
+    tv.tv_usec += ms * 1000L;
+    tv.tv_sec += tv.tv_usec / 1000000;
+    tv.tv_usec %= 1000000;
+    if (tools_timer) api->time_free(tools_timer);
+    tools_timer = api->time_new(api, &tv, cb, nullptr);
+}
+
+void tools_run(int tool) {
+    if (tool == 3 && rec_pid > 0) { kill(rec_pid, SIGUSR1); tools_close(); return; }  // stop, like the bar's REC item
+    tools_pending = tool;
+    tools_close();
+    tools_later(cfg.tools_spawn_ms, [](pa_mainloop_api* a, pa_time_event* e, const timeval*, void*) {
+        a->time_free(e);
+        tools_timer = nullptr;
+        spawn(cfg.tools_cmd, cfg.tools_args[tools_pending]);
+        tools_pending = -1;
+    });
+}
+
+void tools_close_later() {
+    tools_later(cfg.panel_leave_ms, [](pa_mainloop_api* a, pa_time_event* e, const timeval*, void*) {
+        a->time_free(e);
+        tools_timer = nullptr;
+        if (ptr_surf != tsurf) tools_close();
+    });
+}
+
+const zwlr_layer_surface_v1_listener tlsurf_lis = {
+    .configure = [](void*, zwlr_layer_surface_v1* s, uint32_t serial, uint32_t w, uint32_t h) {
+        zwlr_layer_surface_v1_ack_configure(s, serial);
+        TBW = w; TBH = h; TW = int(w / S); TH = int(h / S); tconfigured = tdirty = true;
+    },
+    .closed = [](void*, zwlr_layer_surface_v1*) { tools_close(); },
+};
+
+void tools_open_now() {
+    if (tools_open || !lsh || !comp) return;
+    tools_open = true;
+    tools_t0 = mono_ms();
+    tsurf = wl_compositor_create_surface(comp);
+    tlsurf = zwlr_layer_shell_v1_get_layer_surface(lsh, tsurf, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "nbar-tools");
+    zwlr_layer_surface_v1_set_anchor(tlsurf, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM);
+    zwlr_layer_surface_v1_set_size(tlsurf, int(cfg.tools_w * S), 0);
+    int g = int(cfg.panel_gap * S);
+    zwlr_layer_surface_v1_set_margin(tlsurf, g, 0, g, g);
+    zwlr_layer_surface_v1_set_exclusive_zone(tlsurf, 0);  // 0: placed below the bar
+    if (zwlr_layer_surface_v1_get_version(tlsurf) >= ZWLR_LAYER_SURFACE_V1_SET_KEYBOARD_INTERACTIVITY_SINCE_VERSION)
+        zwlr_layer_surface_v1_set_keyboard_interactivity(tlsurf, 2);  // on demand: Esc after a click closes it
+    zwlr_layer_surface_v1_add_listener(tlsurf, &tlsurf_lis, nullptr);
+    wl_surface_commit(tsurf);
+}
+
+// The panel's content in logical units; also used by --preview-tools.
+void draw_tools(cairo_t* cr, double W, double H) {
+    PangoLayout* L = pango_cairo_create_layout(cr);
+    auto text = [&](const std::string& m, double pt, bool bold, double x, double cy, uint32_t c, int align = 0) {
+        set_font(L, pt, bold);
+        auto [w, h] = layout(L, m);
+        show(cr, L, align == 2 ? x - w : x, cy - h / 2.0, c);
+    };
+    auto fill = [&](uint32_t c, double a) { cairo_set_source_rgba(cr, (c >> 16 & 255) / 255.0, (c >> 8 & 255) / 255.0, (c & 255) / 255.0, a); };
+    round_rect(cr, cfg.line_w / 2.0, cfg.line_w / 2.0, W - cfg.line_w, H - cfg.line_w, cfg.panel_radius);
+    fill(pal.surface, cfg.panel_bg_alpha);
+    cairo_fill_preserve(cr);
+    rgb(cr, pal.border);
+    cairo_set_line_width(cr, cfg.line_w);
+    cairo_stroke(cr);
+
+    double p = cfg.panel_pad, w = W - 2 * p, y = p;
+    text(txt.tools_title, cfg.panel_time_pt, true, p, y + 16, pal.text);
+    y += cfg.panel_header_h - p;
+    thits.clear();
+    auto section = [&](const std::string& title, int first, int count) {
+        text(title, cfg.small_pt, true, p, y + cfg.tools_section_h / 2.0, pal.muted);
+        y += cfg.tools_section_h;
+        round_rect(cr, p, y, w, count * cfg.tools_row_h, cfg.card_radius);
+        fill(pal.background, cfg.panel_card_alpha);
+        cairo_fill(cr);
+        for (int i = first; i < first + count; i++, y += cfg.tools_row_h) {
+            double cy = y + cfg.tools_row_h / 2.0;
+            bool rec = i == 3 && !rec_text.empty();
+            text(rec ? txt.tools_rec_dot : txt.tools_icons[i], cfg.title_pt, false, p + 16, cy, rec ? pal.warn : pal.accent);
+            text(rec ? rec_text : txt.tools_names[i], cfg.popup_pt, true, p + 48, cy, rec ? pal.warn : pal.text);
+            if (rec) text(txt.tools_stop, cfg.popup_pt, true, p + w - 16, cy, pal.warn, 2);
+            thits.push_back({y, y + cfg.tools_row_h, i});
+        }
+        y += cfg.tile_gap;
+    };
+    section(txt.tools_shot, 0, 3);
+    section(txt.tools_rec, 3, 1);
+    g_object_unref(L);
+}
+
+void draw_tools_surface() {
+    tdirty = false;
+    if (!tconfigured || !tsurf) return;
+    Buf* b = get_buf(tbufs, TBW, TBH);
+    if (!b) { pending_draw = true; return; }
+    cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, TBW, TBH, TBW * 4);
+    cairo_t* cr = cairo_create(cs);
+    cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+    cairo_set_source_rgba(cr, 0, 0, 0, 0);
+    cairo_paint(cr);
+    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+    cairo_scale(cr, S, S);
+    double t = std::clamp((mono_ms() - tools_t0) / double(cfg.panel_anim_ms), 0.0, 1.0);
+    cairo_translate(cr, -(1 - ease_out(t)) * TW, 0);  // slides in from the left
+    draw_tools(cr, TW, TH);
+    cairo_destroy(cr);
+    cairo_surface_destroy(cs);
+    if (t < 1) {
+        static const wl_callback_listener frame_lis = {.done = [](void*, wl_callback* cb, uint32_t) { wl_callback_destroy(cb); tdirty = true; }};
+        wl_callback_add_listener(wl_surface_frame(tsurf), &frame_lis, nullptr);
+    }
+    wl_surface_attach(tsurf, b->b, 0, 0);
+    wl_surface_damage_buffer(tsurf, 0, 0, TBW, TBH);
+    wl_surface_commit(tsurf);
+    b->busy = true;
+}
+
+const zwlr_layer_surface_v1_listener elsurf_lis = {  // the strip: an empty, fully transparent buffer
+    .configure = [](void*, zwlr_layer_surface_v1* s, uint32_t serial, uint32_t w, uint32_t h) {
+        zwlr_layer_surface_v1_ack_configure(s, serial);
+        Buf* b = get_buf(ebufs, std::max(1u, w), std::max(1u, h));
+        if (!b) return;
+        memset(b->data, 0, b->size);
+        wl_surface_attach(esurf, b->b, 0, 0);
+        wl_surface_damage_buffer(esurf, 0, 0, b->w, b->h);
+        wl_surface_commit(esurf);
+        b->busy = true;
+    },
+    .closed = [](void*, zwlr_layer_surface_v1*) {},
+};
+
+void edge_update() {  // follow theme tools.left_edge
+    bool want = theme.tools_edge && lsh && comp;
+    if (want && !esurf) {
+        esurf = wl_compositor_create_surface(comp);
+        elsurf = zwlr_layer_shell_v1_get_layer_surface(lsh, esurf, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "nbar-edge");
+        zwlr_layer_surface_v1_set_anchor(elsurf, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM);
+        zwlr_layer_surface_v1_set_size(elsurf, cfg.edge_px, 0);
+        zwlr_layer_surface_v1_set_margin(elsurf, cfg.edge_margin, 0, cfg.edge_margin, 0);
+        zwlr_layer_surface_v1_set_exclusive_zone(elsurf, -1);
+        zwlr_layer_surface_v1_add_listener(elsurf, &elsurf_lis, nullptr);
+        wl_surface_commit(esurf);
+    } else if (!want && esurf) {
+        zwlr_layer_surface_v1_destroy(elsurf);
+        wl_surface_destroy(esurf);
+        elsurf = nullptr; esurf = nullptr;
+        for (auto& b : ebufs) buf_free(b);
+    }
+}
+
 const wl_pointer_listener ptr_lis = {
     .enter = [](void*, wl_pointer*, uint32_t, wl_surface* s, wl_fixed_t x, wl_fixed_t y) {
         ptr_surf = s; px = wl_fixed_to_double(x) / S; py = wl_fixed_to_double(y) / S;
         if (s && s == csurf && !game) panel_open_now();  // hot corner
         if (s && s == nsurf) panel_stay();
+        if (s && s == esurf && !game && edge_hit(mono_ms())) tools_open_now();
+        if (s && s == tsurf && tools_timer && tools_pending < 0) { api->time_free(tools_timer); tools_timer = nullptr; }
     },
     .leave = [](void*, wl_pointer*, uint32_t, wl_surface* s) {
         if (seeking) seek_commit();
         ptr_surf = nullptr;
         if (s && s == nsurf && !ndrag.on) panel_close_later();
+        if (s && s == tsurf && tools_pending < 0) tools_close_later();
     },
     .motion = [](void*, wl_pointer*, uint32_t, wl_fixed_t x, wl_fixed_t y) {
         px = wl_fixed_to_double(x) / S; py = wl_fixed_to_double(y) / S;
@@ -3548,6 +3746,7 @@ const wl_pointer_listener ptr_lis = {
         }
         if (!ptr_surf) return;
         if (ptr_surf == nsurf) panel_click(px, py + panel_scroll, serial);  // hits are in scrolled coordinates
+        else if (ptr_surf == tsurf) { for (auto& h : thits) if (py >= h.y0 && py < h.y1) { tools_run(h.tool); break; } }
         else if (ptr_surf == psurf) popup_click();
         else if (ptr_surf == surf) bar_click(button, serial);
     },
@@ -3587,7 +3786,7 @@ const wl_keyboard_listener kbd_lis = {
     .enter = [](void*, wl_keyboard*, uint32_t, wl_surface*, wl_array*) {},
     .leave = [](void*, wl_keyboard*, uint32_t, wl_surface*) {},
     .key = [](void*, wl_keyboard*, uint32_t, uint32_t, uint32_t key, uint32_t state) {
-        if (key == KEY_ESC && state == WL_KEYBOARD_KEY_STATE_PRESSED) panel_close();
+        if (key == KEY_ESC && state == WL_KEYBOARD_KEY_STATE_PRESSED) { panel_close(); tools_close(); }
     },
     .modifiers = [](void*, wl_keyboard*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {},
     .repeat_info = [](void*, wl_keyboard*, int32_t, int32_t) {},
@@ -3657,8 +3856,9 @@ void theme_cb(pa_mainloop_api*, pa_io_event*, int fd, pa_io_event_flags_t, void*
     write_niri_theme();  // niri can't read theme.conf: keep its include in step, hand edits included
     niri_reload();
     if ((S != old_s || style != old_style) && !hidden) { destroy_surface(); create_surface(); }
-    if (S != old_s) panel_close();
+    if (S != old_s) { panel_close(); tools_close(); }
     corner_update();
+    edge_update();
     kbd_follow_accent();
     if (ov_on) ov_show();  // position / opacity / items may have changed
     hide_osd();
@@ -3898,9 +4098,10 @@ void tick_cb(pa_mainloop_api* a, pa_time_event* e, const timeval*, void*) {
 // Runs before every poll: the single place that flushes D-Bus, redraws and sends to Wayland.
 int poll_func(pollfd* fds, unsigned long n, int timeout, void*) {
     bus_pump();
-    if (dirty) { draw(); if (pop != P_NONE) pdirty = true; if (panel_open) ndirty = true; }
+    if (dirty) { draw(); if (pop != P_NONE) pdirty = true; if (panel_open) ndirty = true; if (tools_open) tdirty = true; }
     if (pdirty) draw_popup();
     if (ndirty) draw_panel();
+    if (tdirty) draw_tools_surface();
     if (vdirty) draw_overlay();
     if (odirty) draw_osd();
     wl_display_dispatch_pending(dpy);
@@ -3934,6 +4135,9 @@ void selftest() {
     assert(first_cell(2026, 11, 1) == 6 && first_cell(2026, 11, 0) == 0);  // 1 Nov 2026 is a Sunday
     assert(first_cell(2026, 12, 1) == 1 && month_days(2026, 2) == 28 && month_days(2028, 2) == 29 && month_days(2026, 12) == 31);
     assert(fmt_time(0) == "0:00" && fmt_time(83'500'000) == "1:23" && fmt_time(-5) == "0:00");
+    int64_t t0 = 1'000'000;  // edge: two pushes within the window open, a slow second push starts over
+    assert(!edge_hit(t0) && edge_hit(t0 + 500));
+    assert(!edge_hit(t0 + 10'000) && !edge_hit(t0 + 10'000 + cfg.edge_window_ms + 1) && edge_hit(t0 + 10'000 + cfg.edge_window_ms + 2));
     puts("selftest ok");
 }
 
@@ -3942,8 +4146,25 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         if (a == "--selftest") { selftest(); return 0; }
+        if (a == "--preview-tools" && i + 1 < argc) {  // the tools panel as a PNG, to look at without the bar
+            load_theme();
+            S = ui_scale("bar");
+            for (int rec = 0; rec < 2; rec++) {
+                rec_text = rec ? "00:42" : "";
+                int w = int(cfg.tools_w * S), h = int(cfg.tools_w * 2.2 * S);
+                cairo_surface_t* cs = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
+                cairo_t* cr = cairo_create(cs);
+                cairo_scale(cr, S, S);
+                draw_tools(cr, w / S, h / S);
+                cairo_destroy(cr);
+                std::string out = std::string(argv[i + 1]) + (rec ? "-recording.png" : ".png");
+                cairo_surface_write_to_png(cs, out.c_str());
+                cairo_surface_destroy(cs);
+            }
+            return 0;
+        }
         if (a == "--style" && i + 1 < argc && parse_style(argv[++i])) { style_set = true; continue; }
-        fprintf(stderr, "usage: nbar [--style fixed|floating|minimal] [--selftest]\n");
+        fprintf(stderr, "usage: nbar [--style fixed|floating|minimal] [--selftest] [--preview-tools FILE]\n");
         return 2;
     }
     load_theme();
@@ -4017,6 +4238,7 @@ int main(int argc, char** argv) {
     kbd_follow_accent();
     if ((kbd_dir = find_kbd_led()) != "") { kbd_name = fs::path(kbd_dir).filename(); kbd_max = std::max(0, kbd_read(kbd_dir, "max_brightness")); }
     corner_update();
+    edge_update();
     int ret = 0;
     pa_mainloop_run(ml, &ret);
     save_usage();
