@@ -154,7 +154,8 @@ Build: `cd sddm && make && make test`, then `sudo make install`. `make preview` 
 
 Build: `cd copy && make && make test && make install`. Needs rsync.
 - Tools panel > Transfer files. Pick files and folders in its own browser (places, drives under /run/media, /media,
-  /mnt; tick boxes across folders, Ctrl+H hidden files), a destination folder, Copy or Move, then confirm: size, file
+  /mnt and unmounted USB drives through udisks, mounted on click; a click opens a folder, the tick box selects it;
+  Ctrl+H hidden files), a destination folder, Copy or Move, then confirm: size, file
   count, what to do with files already there (Replace / Skip / Keep newer). Stops early on missing space, a
   destination inside a source or two items with the same name.
 - The transfer runs detached (`ncopy run`), so the window can be hidden: rsync (temp file + rename per file), then

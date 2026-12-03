@@ -73,11 +73,12 @@ struct Strings {
     std::string verify_fail_fmt = "%llu files differ after copying; originals kept", cancelled_body = "Stopped; nothing was deleted";
     std::string browse_title[2] = {"Add files and folders", "Choose the destination"};
     std::string add_sel_fmt = "Add %zu", use_folder = "Use this folder", selected_fmt = "%zu selected", hidden = "Hidden";
-    std::string empty_dir = "Empty folder", unreadable = "Can't open this folder";
+    std::string empty_dir = "Empty folder", unreadable = "Can't open this folder", mount_failed = "Couldn't open the drive: %s";
+    std::string drive_fmt = "%s drive";
     std::string places[7] = {"Home", "Desktop", "Documents", "Downloads", "Pictures", "Videos", "Music"};
     std::string root = "Computer";
     std::string i_folder = "󰉋", i_file = "󰈔", i_up = "󰁝", i_drive = "󰋊", i_home = "󰋜", i_root = "󰋊",
-                i_on = "󰄵", i_off = "󰄱", i_remove = "󰅖", i_arrow = "󰁔", i_ok = "󰄬", i_fail = "󰅚";
+                i_on = "󰄵", i_off = "󰄱", i_usb = "󰕓", i_remove = "󰅖", i_arrow = "󰁔", i_ok = "󰄬", i_fail = "󰅚";
 } txt;
 
 struct Config {
@@ -88,7 +89,6 @@ struct Config {
     double title_pt = 15, label_pt = 10.5, small_pt = 8.5, value_pt = 9.5, icon_pt = 12, big_pt = 22;
     double card_alpha = 0.55, dim = 0.55;
     int scroll_step = 3;          // list rows per wheel notch
-    int dbl_click_ms = 400;
     int ui_tick_ms = 250;         // window refresh while a transfer runs
     int status_ms = 300;          // how often the worker writes the status file
     int confirm_s = 4;            // a Cancel click stays armed this long
@@ -193,21 +193,57 @@ std::string problem(const std::vector<std::string>& sources, const std::string& 
     return "";
 }
 
-struct Place { std::string name, icon, path; };
+struct Place { std::string name, icon, path, obj; };  // obj: udisks object of a drive not mounted yet
+
+// Plugged-in drives from udisks (mounted or not), without the internal ones it marks as system or hidden.
+void add_drives(std::vector<Place>& v) {
+    using Props = std::map<std::string, sdbus::Variant>;
+    std::map<sdbus::ObjectPath, std::map<std::string, Props>> objs;
+    try {
+        auto bus = sdbus::createSystemBusConnection();
+        auto p = sdbus::createProxy(*bus, sdbus::ServiceName{"org.freedesktop.UDisks2"}, sdbus::ObjectPath{"/org/freedesktop/UDisks2"});
+        p->callMethod("GetManagedObjects").onInterface("org.freedesktop.DBus.ObjectManager").storeResultsTo(objs);
+    } catch (const sdbus::Error& e) { fprintf(stderr, "ncopy: udisks: %s\n", e.what()); return; }
+    for (auto& [path, ifs] : objs) {
+        auto b = ifs.find("org.freedesktop.UDisks2.Block"), f = ifs.find("org.freedesktop.UDisks2.Filesystem");
+        if (b == ifs.end() || f == ifs.end()) continue;
+        try {
+            auto& bp = b->second;
+            if (bp.at("HintIgnore").get<bool>() || bp.at("HintSystem").get<bool>()) continue;
+            std::string label = bp.at("IdLabel").get<std::string>(), mp;
+            auto mps = f->second.at("MountPoints").get<std::vector<std::vector<uint8_t>>>();
+            if (!mps.empty()) mp = std::string(mps[0].begin(), std::find(mps[0].begin(), mps[0].end(), 0));
+            if (label.empty()) label = fmt(txt.drive_fmt.c_str(), fmt_bytes(bp.at("Size").get<uint64_t>()).c_str());
+            v.push_back({label, txt.i_usb, mp, mp.empty() ? std::string(path) : ""});
+        } catch (const std::exception&) {}  // a property missing: not a drive we can show
+    }
+}
+
+std::string mount_drive(const std::string& obj, std::string& err) {  // udisks mounts it for the session user
+    std::string mp;
+    try {
+        auto bus = sdbus::createSystemBusConnection();
+        auto p = sdbus::createProxy(*bus, sdbus::ServiceName{"org.freedesktop.UDisks2"}, sdbus::ObjectPath{obj});
+        p->callMethod("Mount").onInterface("org.freedesktop.UDisks2.Filesystem").withArguments(std::map<std::string, sdbus::Variant>{}).storeResultsTo(mp);
+    } catch (const sdbus::Error& e) { err = e.getMessage(); }
+    return mp;
+}
 
 std::vector<Place> places() {
-    std::vector<Place> v = {{txt.places[0], txt.i_home, home_dir()}};
+    std::vector<Place> v = {{txt.places[0], txt.i_home, home_dir(), ""}};
     const char* keys[] = {"DESKTOP", "DOCUMENTS", "DOWNLOAD", "PICTURES", "VIDEOS", "MUSIC"};
     const char* defs[] = {"Desktop", "Documents", "Downloads", "Pictures", "Videos", "Music"};
     for (int i = 0; i < 6; i++) {
         std::string d = user_dir(keys[i], defs[i]);
-        if (fs::is_directory(d) && d != home_dir()) v.push_back({txt.places[i + 1], txt.i_folder, d});
+        if (fs::is_directory(d) && d != home_dir()) v.push_back({txt.places[i + 1], txt.i_folder, d, ""});
     }
+    add_drives(v);
     std::ifstream m("/proc/self/mounts");
     for (std::string dev, mp, rest; m >> dev >> mp && std::getline(m, rest);)
         for (auto& r : cfg.mount_roots)
-            if (mp.rfind(r + "/", 0) == 0) v.push_back({fs::path(mp).filename(), txt.i_drive, mp});
-    v.push_back({txt.root, txt.i_root, "/"});
+            if (mp.rfind(r + "/", 0) == 0 && std::none_of(v.begin(), v.end(), [&](const Place& p) { return p.path == mp; }))
+                v.push_back({fs::path(mp).filename(), txt.i_drive, mp, ""});
+    v.push_back({txt.root, txt.i_root, "/", ""});
     return v;
 }
 
@@ -481,6 +517,7 @@ bool pick_dest;  // false: adding sources
 std::string cwd;
 std::vector<Entry> entries;
 bool dir_ok = true, show_hidden;
+std::string browse_msg;  // shown in an empty list: a drive that would not mount
 std::set<std::string> picked;
 int cursor, top_row;
 std::vector<Place> side;
@@ -490,6 +527,7 @@ double S = 1;
 int W, H;
 
 void open_dir(const std::string& d) {
+    browse_msg.clear();
     cwd = d;
     entries = list_dir(cwd, show_hidden, pick_dest, dir_ok);
     cursor = 0; top_row = 0;
@@ -752,14 +790,20 @@ void draw_browse() {
     // sidebar
     double sy = y + cfg.header_h + cfg.gap;
     for (auto& pl : side) {
-        bool here = cwd == pl.path;
+        bool here = !pl.path.empty() && cwd == pl.path;
         if (here) { round_rect(cr, p - 8, sy, cfg.side_w - 8, cfg.list_row_h, 8); fill(pal.accent, 0.18); }
         set_font(L, cfg.icon_pt);
         text(p, sy, cfg.list_row_h, pl.icon, here ? pal.accent : pal.muted);
         set_font(L, cfg.label_pt, here);
         text(p + cfg.icon_w, sy, cfg.list_row_h, pl.name, here ? pal.accent : pal.text, 0, cfg.side_w - cfg.icon_w - 20);
-        std::string path = pl.path;
-        hits.push_back({p - 8, sy, p + cfg.side_w - 16, sy + cfg.list_row_h, [path] { open_dir(path); }});
+        Place pc = pl;
+        hits.push_back({p - 8, sy, p + cfg.side_w - 16, sy + cfg.list_row_h, [pc]() mutable {
+            std::string err;
+            if (!pc.obj.empty()) pc.path = mount_drive(pc.obj, err);
+            if (pc.path.empty()) { entries.clear(); dir_ok = false; browse_msg = fmt(txt.mount_failed.c_str(), err.c_str()); return; }
+            side = places();  // it is mounted now
+            open_dir(pc.path);
+        }});
         sy += cfg.list_row_h;
     }
     // path bar, under the title beside the sidebar
@@ -786,7 +830,7 @@ void draw_browse() {
     cursor = std::clamp(cursor, 0, std::max(0, int(entries.size()) - 1));
     top_row = std::clamp(top_row, std::max(0, cursor - list_rows + 1), cursor);
     list_hits.clear();
-    if (entries.empty()) { set_font(L, cfg.label_pt); text(lx + lw / 2, ly, lh, dir_ok ? txt.empty_dir : txt.unreadable, pal.muted, 1); }
+    if (entries.empty()) { set_font(L, cfg.label_pt); text(lx + lw / 2, ly, lh, !browse_msg.empty() ? browse_msg : dir_ok ? txt.empty_dir : txt.unreadable, browse_msg.empty() ? pal.muted : pal.warn, 1, int(lw - 40)); }
     for (int i = top_row; i < int(entries.size()) && i < top_row + list_rows; i++) {
         auto& e = entries[i];
         double ry = ly + 4 + (i - top_row) * cfg.list_row_h, x = lx + 12;
@@ -843,21 +887,16 @@ void activate_row(int i) {  // Enter / double click
     else if (!pick_dest) toggle_pick(i);
 }
 
-int64_t last_click;
-int last_row = -1;
 
 void click(double x, double y) {
     for (auto& h : hits) if (x >= h.x0 && x < h.x1 && y >= h.y0 && y < h.y1) { h.click(); dirty = true; return; }
     if (view != BROWSE || x < list_x0 || x > list_x1) return;
     for (auto& lh : list_hits) {
         if (y < lh.y0 || y >= lh.y1) continue;
-        int64_t now = mono_ms();
-        bool dbl = lh.row == last_row && now - last_click < cfg.dbl_click_ms;
-        last_click = now; last_row = lh.row;
         cursor = lh.row;
-        if (dbl) { if (!pick_dest && !entries[lh.row].dir) return; activate_row(lh.row); last_row = -1; }  // a double click toggled once already
-        else if (pick_dest) activate_row(lh.row);
-        else toggle_pick(lh.row);
+        bool on_box = !pick_dest && x < list_x0 + 12 + cfg.check_w;
+        if (on_box || !entries[lh.row].dir) { if (!pick_dest) toggle_pick(lh.row); }
+        else activate_row(lh.row);  // a folder name opens it
         dirty = true;
         return;
     }
