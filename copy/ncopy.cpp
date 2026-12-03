@@ -39,6 +39,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/sysmacros.h>
 #include <sys/timerfd.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -93,6 +94,7 @@ struct Config {
     int status_ms = 300;          // how often the worker writes the status file
     int confirm_s = 4;            // a Cancel click stays armed this long
     size_t verify_chunk = 1 << 20;
+    int rate_window_ms = 3000;    // speed and time left: average over this much of the recent past
     int notify_ms = 8000;
     std::string status_file = "ncopy-status", job_file = "ncopy-job.json", log_file = "ncopy-rsync.log", lock_file = "ncopy.lock";
     std::string rsync = "rsync";
@@ -294,6 +296,33 @@ bool parse_progress(const std::string& line, Status& s) {
     return true;
 }
 
+// Bytes per second over the last rate_window_ms, from (time, bytes so far) samples.
+struct Rate {
+    std::vector<std::pair<int64_t, uint64_t>> s;
+    double add(int64_t t, uint64_t bytes) {
+        s.push_back({t, bytes});
+        while (s.size() > 2 && t - s[1].first >= cfg.rate_window_ms) s.erase(s.begin());
+        int64_t dt = s.back().first - s.front().first;
+        return dt > 0 && s.back().second >= s.front().second ? (s.back().second - s.front().second) * 1000.0 / dt : 0;
+    }
+};
+
+void set_rate(Status& st, double rate) {
+    st.speed = rate > 0 ? fmt_bytes(rate) + "/s" : "";
+    st.eta = rate > 0 ? fmt_eta((st.total - std::min(st.done, st.total)) / rate) : "";
+}
+
+// Bytes the kernel has written to the drive holding `dir` (its block device's counter), or -1 when it has none
+// (network, btrfs subvolumes...). This is what really reached the drive, not what sits in the page cache.
+int64_t disk_written(const std::string& dir) {
+    struct stat st;
+    if (stat(dir.c_str(), &st) != 0) return -1;
+    std::ifstream f("/sys/dev/block/" + std::to_string(major(st.st_dev)) + ":" + std::to_string(minor(st.st_dev)) + "/stat");
+    uint64_t v[7];
+    for (auto& x : v) if (!(f >> x)) return -1;
+    return int64_t(v[6]) * 512;  // field 7: sectors written
+}
+
 // ── worker ───────────────────────────────────────────────────────────────────
 volatile sig_atomic_t stop_requested;
 pid_t child;
@@ -312,7 +341,7 @@ void notify(const std::string& summary, const std::string& body) {
     } catch (const sdbus::Error& e) { fprintf(stderr, "ncopy: notify: %s\n", e.what()); }
 }
 
-bool same_file(const std::string& a, const std::string& b, Status& st, int64_t t0) {  // byte compare, dest read from disk
+bool same_file(const std::string& a, const std::string& b, Status& st, Rate& rate) {  // byte compare, dest read from disk
     int fa = open(a.c_str(), O_RDONLY | O_CLOEXEC), fb = open(b.c_str(), O_RDONLY | O_CLOEXEC);
     bool same = fa >= 0 && fb >= 0;
     if (fb >= 0) posix_fadvise(fb, 0, 0, POSIX_FADV_DONTNEED);  // clean after syncfs: drop it so the read hits the disk
@@ -325,9 +354,7 @@ bool same_file(const std::string& a, const std::string& b, Status& st, int64_t t
         st.done += na;
         if (int64_t now = mono_ms(); now - last >= cfg.status_ms) {
             last = now;
-            double rate = st.done * 1000.0 / std::max<int64_t>(1, now - t0);
-            st.speed = fmt_bytes(rate) + "/s";
-            st.eta = fmt_eta((st.total - st.done) / std::max(rate, 1.0));
+            set_rate(st, rate.add(now, st.done));
             write_status(st);
         }
     }
@@ -389,7 +416,7 @@ int run_job(const std::string& job_path) {
     // copy with rsync: temp files renamed into place, so an interrupted file never looks complete
     st.phase = COPY;
     write_status(st);
-    std::vector<std::string> args = {cfg.rsync, "-a", "-8", "--no-inc-recursive", "--info=progress2,name1", "--outbuf=L"};
+    std::vector<std::string> args = {cfg.rsync, "-a", "-8", "--no-inc-recursive", "--info=progress2,name1", "--outbuf=N"};  // unbuffered: progress lines end in \r
     if (conflict == SKIP) args.push_back("--ignore-existing");
     if (conflict == NEWER) args.push_back("--update");
     for (auto& s : sources) args.push_back(fs::path(s).lexically_normal().string());
@@ -414,15 +441,31 @@ int run_job(const std::string& job_path) {
     std::string buf;
     int64_t last = 0;
     char b2[4096];
-    for (ssize_t n; (n = read(out[0], b2, sizeof b2)) > 0 || (n < 0 && errno == EINTR);) {
-        if (n < 0) continue;
-        buf.append(b2, n);
-        for (size_t e; (e = buf.find_first_of("\r\n")) != std::string::npos; buf.erase(0, e + 1)) {
-            std::string line = buf.substr(0, e);
-            if (line.empty() || parse_progress(line, st)) continue;
-            if (line.back() != '/') { copied.push_back(line); st.current = line; }
+    // progress shown = what reached the drive (rsync's count runs ahead into the page cache), capped by rsync's
+    Rate rate;
+    int64_t disk0 = disk_written(dest);
+    uint64_t sent = 0;
+    for (bool open_ = true; open_;) {
+        pollfd pf{out[0], POLLIN, 0};
+        if (poll(&pf, 1, cfg.status_ms) > 0) {
+            ssize_t n = read(out[0], b2, sizeof b2);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) open_ = false;
+            else buf.append(b2, n);
+            for (size_t e; (e = buf.find_first_of("\r\n")) != std::string::npos; buf.erase(0, e + 1)) {
+                std::string line = buf.substr(0, e);
+                if (line.empty()) continue;
+                if (parse_progress(line, st)) { sent = st.done; continue; }
+                if (line.back() != '/') { copied.push_back(line); st.current = line; }
+            }
         }
-        if (int64_t now = mono_ms(); now - last >= cfg.status_ms) { last = now; write_status(st); }
+        if (int64_t now = mono_ms(); now - last >= cfg.status_ms) {
+            last = now;
+            int64_t disk = disk_written(dest);
+            st.done = disk0 >= 0 && disk >= disk0 ? std::min<uint64_t>(sent, disk - disk0) : sent;
+            set_rate(st, rate.add(now, st.done));
+            write_status(st);
+        }
     }
     close(out[0]);
     int ws = 0;
@@ -442,7 +485,11 @@ int run_job(const std::string& job_path) {
     std::atomic<bool> flushed = false;
     std::thread th([&] { int d = open(dest.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC); if (d >= 0) { syncfs(d); close(d); } flushed = true; });
     while (!flushed) {
-        st.eta = fmt(txt.flush_fmt.c_str(), fmt_bytes(dirty_bytes()).c_str());
+        int64_t disk = disk_written(dest);
+        if (disk0 >= 0 && disk >= disk0) {  // the drive is still catching up: keep counting what reaches it
+            st.done = std::min<uint64_t>(st.total, disk - disk0);
+            set_rate(st, rate.add(mono_ms(), st.done));
+        } else st.eta = fmt(txt.flush_fmt.c_str(), fmt_bytes(dirty_bytes()).c_str());
         write_status(st);
         usleep(cfg.status_ms * 1000);
     }
@@ -461,14 +508,14 @@ int run_job(const std::string& job_path) {
     for (auto& rel : copied) { struct stat s2; if (lstat(src_of(rel).c_str(), &s2) == 0 && S_ISREG(s2.st_mode)) st.total += s2.st_size; }
     uint64_t bad = 0;
     std::set<std::string> verified;
-    int64_t t0 = mono_ms();
+    Rate vrate;
     for (auto& rel : copied) {
         if (stop_requested) return finish(CANCELLED, "", txt.cancelled_body);
         std::string s = src_of(rel), d = dest + "/" + rel;
         st.current = rel;
         struct stat s2;
         bool ok = !s.empty() && lstat(s.c_str(), &s2) == 0 &&
-                  (S_ISLNK(s2.st_mode) ? fs::read_symlink(s) == fs::read_symlink(d) : same_file(s, d, st, t0));
+                  (S_ISLNK(s2.st_mode) ? fs::read_symlink(s) == fs::read_symlink(d) : same_file(s, d, st, vrate));
         if (ok) verified.insert(s); else bad++;
         st.files_done++;
     }
