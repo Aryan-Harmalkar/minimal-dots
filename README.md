@@ -17,6 +17,7 @@ Minimal niri setup. Long-running programs in C++ (raw Wayland + cairo/pango).
 | power menu (`npower`) | `power/` | done |
 | settings panel + theme (`nsettings`) | `settings/`, `common/theme.hpp` | done |
 | game FPS counter (`nfps`, `libnfps.so`) | `fps/` | done |
+| file transfer (`ncopy`) | `copy/` | done |
 | login screen (SDDM theme, `nsddm`) | `sddm/` | done |
 
 Licence: MIT (`LICENSE`).
@@ -30,7 +31,7 @@ Arch packages (other distros: the same libraries under their names):
     sudo pacman -S --needed base-devel wayland wayland-protocols cairo pango librsvg libjpeg-turbo libxkbcommon \
         libpulse sdbus-cpp nlohmann-json curl pam glib2 tesseract leptonica
     # runtime
-    sudo pacman -S --needed niri ttf-jetbrains-mono-nerd tesseract-data-eng wf-recorder pipewire-pulse wireplumber \
+    sudo pacman -S --needed niri ttf-jetbrains-mono-nerd tesseract-data-eng wf-recorder rsync pipewire-pulse wireplumber \
         playerctl brightnessctl networkmanager bluez power-profiles-daemon kitty
     # optional: the "Wi-Fi settings" / "Bluetooth settings" buttons in the bar popups
     sudo pacman -S --needed nm-connection-editor blueman
@@ -148,6 +149,19 @@ Build: `cd sddm && make && make test`, then `sudo make install`. `make preview` 
   `sudo make install` again after changing them.
 - Install selects it in `/etc/sddm.conf.d/99-niri-dots.conf`; delete that file to go back to the previous theme.
 - Logs in as the last user (SDDM remembers it); no user picker.
+
+## ncopy
+
+Build: `cd copy && make && make test && make install`. Needs rsync.
+- Tools panel > Transfer files. Pick files and folders in its own browser (places, drives under /run/media, /media,
+  /mnt; tick boxes across folders, Ctrl+H hidden files), a destination folder, Copy or Move, then confirm: size, file
+  count, what to do with files already there (Replace / Skip / Keep newer). Stops early on missing space, a
+  destination inside a source or two items with the same name.
+- The transfer runs detached (`ncopy run`), so the window can be hidden: rsync (temp file + rename per file), then
+  syncfs on the destination drive, then every copied file is read back from the disk and compared with the source.
+  A move deletes only verified originals; a move on the same drive is a rename.
+- Progress: speed, time left, bytes, files and the current file in the window; `󰆏 45%` in the bar while it runs
+  (click to reopen); a notification at the end. Status in `$XDG_RUNTIME_DIR/ncopy-status`.
 
 ## nidle
 

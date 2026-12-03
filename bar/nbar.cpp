@@ -91,8 +91,10 @@ struct Strings {
     std::string panel_time_fmt = "%H:%M", panel_date_fmt = "%A, %d %B", panel_settings = "󰒓", panel_power = "󰐥", more = "󰅂";
     std::string kbd = "󰌌";
     // tools panel (left edge, pushed into twice)
-    std::string tools_title = "Tools", tools_shot = "SCREENSHOT", tools_rec = "RECORDING";
-    std::string tools_names[5] = {"Region", "Screen", "Window", "Full screen", "Select area"}, tools_icons[5] = {"󰹑", "󰍹", "󰖯", "󰑋", "󰑋"};
+    std::string tools_title = "Tools", tools_shot = "SCREENSHOT", tools_rec = "RECORDING", tools_files = "FILES";
+    std::string tools_names[6] = {"Region", "Screen", "Window", "Full screen", "Select area", "Transfer files"},
+                tools_icons[6] = {"󰹑", "󰍹", "󰖯", "󰑋", "󰑋", "󰆏"};
+    std::string copy = "󰆏", copy_fmt = "%d%%";  // bar item while ncopy transfers
     std::string tools_stop = "Stop", tools_rec_dot = "●";
     std::string ov_cpu = "CPU", ov_igpu = "iGPU", ov_dgpu = "GPU", ov_ram = "RAM", ov_bat = "BAT", ov_time = "TIME", ov_net = "NET", ov_fans = "FANS", ov_rpm_fmt = "%.1fk  %.1fk", ov_fps = "FPS", ov_fps_fmt = "%d";
     std::string ov_asleep = "asleep", ov_pct_temp = "%d%%  %d°C", ov_pct = "%d%%", ov_time_fmt = "%H:%M";
@@ -172,8 +174,10 @@ struct Config {
     // tools panel: a 1 px strip on the left edge (clear of the bar and niri's top-left corner) counts pushes
     int edge_px = 1, edge_margin = 48, edge_hits = 2, edge_window_ms = 3000;
     int tools_w = 260, tools_row_h = 44, tools_section_h = 30, tools_spawn_ms = 200;  // spawn after the panel is gone
-    const char* tools_cmd = "nshot";
-    const char* tools_args[5][2] = {{}, {"screen"}, {"window"}, {"record", "screen"}, {"record"}};
+    const char* tools_cmd[6] = {"nshot", "nshot", "nshot", "nshot", "nshot", "ncopy"};
+    const char* tools_args[6][2] = {{}, {"screen"}, {"window"}, {"record", "screen"}, {"record"}, {}};
+    std::string copy_status = "ncopy-status";  // in $XDG_RUNTIME_DIR, written by ncopy while it transfers
+    int copy_done_phase = 6;                    // ncopy's first finished phase (done / failed / cancelled)
     double panel_time_pt = 22, panel_card_alpha = 0.6, panel_bg_alpha = 0.97;
     std::string panel_settings_cmd = "nsettings", panel_power_cmd = "npower";
     int st_w = 320, st_rows = 6, st_name_w = 110, st_dur_w = 84, st_chart_h = 64;  // screen time popup
@@ -583,6 +587,7 @@ std::string kbd_dir, kbd_name;  // keyboard backlight, empty = none
 int kbd_max, kbd_level;
 pid_t rec_pid;
 std::string rec_text;  // "mm:ss" while nshot records, empty otherwise
+std::string copy_text;  // "45%" while ncopy transfers, empty otherwise
 int bl_max;
 
 // Highest warning reached at `pct`: index into cfg.bat_warn, -1 = none yet.
@@ -906,6 +911,18 @@ void tick_misc() {
         r = b;
     } else rec_pid = 0;
     set(rec_text, r);
+    std::string c;
+    if (std::ifstream cf(runtime_dir() + "/" + cfg.copy_status); cf) {
+        json j = json::parse(cf, nullptr, false);
+        pid_t cp = j.is_object() ? j.value("pid", 0) : 0;
+        if (cp > 0 && j.value("phase", cfg.copy_done_phase) < cfg.copy_done_phase && kill(cp, 0) == 0) {
+            double total = j.value("total", 0.0);
+            char b[16];
+            snprintf(b, sizeof b, txt.copy_fmt.c_str(), total > 0 ? int(j.value("done", 0.0) * 100 / total) : 0);
+            c = b;
+        }
+    }
+    set(copy_text, c);
 }
 
 // ── niri IPC ─────────────────────────────────────────────────────────────────
@@ -1783,7 +1800,7 @@ void dbus_init() {
 }
 
 // ── drawing ──────────────────────────────────────────────────────────────────
-enum Act { NONE, WS, MUSIC, VOL, BRI, NET, NOTIF, POWER, REC, BT, CLOCK, SYS, GAME, TIME };
+enum Act { NONE, WS, MUSIC, VOL, BRI, NET, NOTIF, POWER, REC, BT, CLOCK, SYS, GAME, TIME, COPY };
 struct Seg { std::string text; Act act = NONE; uint64_t arg = 0; bool dot = false, on = false; uint32_t c = 0; int maxw = 0, w = 0;
             int drop = 0;          // > 0: may be hidden when the bar is too narrow, highest first
             std::string compact;   // shorter text used before anything is hidden
@@ -1828,6 +1845,7 @@ void build(std::vector<Group>& left, std::vector<Group>& center, std::vector<Gro
     }
 
     if (!rec_text.empty()) center.push_back({{.text = txt.rec + " " + rec_text, .act = REC, .c = pal.warn}});  // click stops
+    if (!copy_text.empty()) center.push_back({{.text = txt.copy + " " + copy_text, .act = COPY, .c = pal.accent}});  // click shows it
     if (bar_shows("clock")) center.push_back({{.text = "<b>" + clock_text + "</b>", .act = CLOCK}});
 
     Group net;
@@ -3527,6 +3545,7 @@ void bar_click(uint32_t button, uint32_t serial) {
     case VOL: if (button == BTN_RIGHT) volume_mute(); else open_popup(P_AUDIO, *h, serial); break;
     case POWER: power_cycle(); break;
     case REC: if (rec_pid > 0) kill(rec_pid, SIGUSR1); break;  // nshot stops the recorder (and kills it if it hangs)
+    case COPY: spawn(cfg.tools_cmd[5]); break;
     default: break;
     }
 }
@@ -3572,13 +3591,13 @@ void tools_later(int ms, pa_time_event_cb_t cb) {
 }
 
 void tools_run(int tool) {
-    if (tool >= 3 && rec_pid > 0) { kill(rec_pid, SIGUSR1); tools_close(); return; }  // stop, like the bar's REC item
+    if ((tool == 3 || tool == 4) && rec_pid > 0) { kill(rec_pid, SIGUSR1); tools_close(); return; }  // stop, like the bar's REC item
     tools_pending = tool;
     tools_close();
     tools_later(cfg.tools_spawn_ms, [](pa_mainloop_api* a, pa_time_event* e, const timeval*, void*) {
         a->time_free(e);
         tools_timer = nullptr;
-        spawn(cfg.tools_cmd, cfg.tools_args[tools_pending][0], cfg.tools_args[tools_pending][1]);
+        spawn(cfg.tools_cmd[tools_pending], cfg.tools_args[tools_pending][0], cfg.tools_args[tools_pending][1]);
         tools_pending = -1;
     });
 }
@@ -3644,7 +3663,7 @@ void draw_tools(cairo_t* cr, double W, double H) {
         cairo_fill(cr);
         for (int i = first; i < first + count; i++, y += cfg.tools_row_h) {
             double cy = y + cfg.tools_row_h / 2.0;
-            bool rec = i >= 3 && !rec_text.empty();  // recording: one row with the time and Stop
+            bool rec = (i == 3 || i == 4) && !rec_text.empty();  // recording: one row with the time and Stop
             text(rec ? txt.tools_rec_dot : txt.tools_icons[i], cfg.title_pt, false, p + 16, cy, rec ? pal.warn : pal.accent);
             text(rec ? rec_text : txt.tools_names[i], cfg.popup_pt, true, p + 48, cy, rec ? pal.warn : pal.text);
             if (rec) text(txt.tools_stop, cfg.popup_pt, true, p + w - 16, cy, pal.warn, 2);
@@ -3654,6 +3673,7 @@ void draw_tools(cairo_t* cr, double W, double H) {
     };
     section(txt.tools_shot, 0, 3);
     section(txt.tools_rec, 3, rec_text.empty() ? 2 : 1);
+    section(txt.tools_files, 5, 1);
     g_object_unref(L);
 }
 

@@ -27,3 +27,5 @@ fps/libnfps.so
 wallpaper/nlive
 sddm/build/
 sddm/nsddm
+copy/build/
+copy/ncopy
