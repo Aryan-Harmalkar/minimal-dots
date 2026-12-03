@@ -1,7 +1,9 @@
 // ncopy: copy or move files and folders between drives for niri-dots (Tools panel > Transfer files).
 //   ncopy               the window: pick files and folders, a destination, copy or move, confirm, watch progress
-//   ncopy run JOBFILE   the transfer itself, started detached by the window so it keeps going when the window closes:
-//                       rsync, flush to disk, verify against the source, and on a move delete the verified originals
+//   ncopy compress      the same window for compressing: photos to JPEG / PNG, videos to H.265, the rest to .zip
+//   ncopy run JOBFILE   the job itself, started detached by the window so it keeps going when the window closes.
+//                       Transfer: rsync, flush to disk, verify against the source, on a move delete verified originals.
+//                       Compress: originals are never touched; outputs go next to them or into a chosen folder
 //   ncopy --preview DIR the window's screens as PNGs with sample data
 // Progress is written to $XDG_RUNTIME_DIR/ncopy-status (JSON), read by the window and the bar.
 #include <cairo.h>
@@ -37,6 +39,7 @@
 #include <signal.h>
 #include <sys/file.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/sysmacros.h>
@@ -49,8 +52,9 @@ namespace fs = std::filesystem;
 extern char** environ;
 
 // ── config: every text, text size and pixel size lives here (colours: common/theme.hpp) ──
-enum Phase { SCAN, MOVE_FAST, COPY, FLUSH, VERIFY, CLEANUP, DONE, FAILED, CANCELLED, PHASE_COUNT };
+enum Phase { SCAN, MOVE_FAST, COPY, FLUSH, VERIFY, CLEANUP, DONE, FAILED, CANCELLED, COMPRESS, PACK, PHASE_COUNT };
 enum Conflict { REPLACE, SKIP, NEWER };
+enum Quality { LOSSLESS, VISUAL, SMALL, QUALITY_COUNT };
 
 struct Strings {
     std::string app = "Transfer files", title = "Transfer files";
@@ -66,7 +70,20 @@ struct Strings {
     std::string no_space_fmt = "Not enough space: needs %s, %s free", inside = "The destination is inside one of the items",
                 same_name = "Two items have the same name", same_place = "The items are already in that folder";
     std::string phases[PHASE_COUNT] = {"Scanning…", "Moving…", "Copying…", "Writing to disk…", "Verifying…",
-                                       "Deleting originals…", "Done", "Failed", "Cancelled"};
+                                       "Deleting originals…", "Done", "Failed", "Cancelled", "Compressing…", "Packing into .zip…"};
+    // compress
+    std::string c_title = "Compress files", save_to = "SAVE TO", same_folder = "Same folder as each item", quality = "Quality";
+    std::string qualities[QUALITY_COUNT] = {"Lossless", "Visually lossless", "Small"};
+    std::string quality_desc[QUALITY_COUNT] = {"Nothing changes, smaller only where it can be",
+                                               "Looks the same, photos about 5–10× smaller", "Smallest, photos resized, slight loss"};
+    std::string c_ready = "Ready to compress", c_totals_fmt = "%s in %llu files";
+    std::string c_photos_fmt = "%llu photos → JPEG / PNG", c_videos_fmt = "%llu videos → H.265 MP4",
+                c_videos_kept_fmt = "%llu videos kept as they are (no lossless saving)", c_other_fmt = "%llu folders and other files → .zip";
+    std::string c_next_to = "Saved next to the originals", c_into_fmt = "Saved in %s", c_note = "Originals are never changed.";
+    std::string not_writable = "Can't write to that folder";
+    std::string size = "Size", processed = "Processed", size_fmt = "%s → %s", saved_fmt = "%s → %s (−%d%%)";
+    std::string c_done_fmt = "%llu items: %s → %s", c_kept_fmt = "; %d kept as they were (already small or unreadable)";
+    std::string suffix = "-compressed";
     std::string speed = "Speed", left = "Time left", done_bytes = "Transferred", files = "Files", current = "Now";
     std::string of_fmt = "%s of %s", files_fmt = "%llu of %llu", flush_fmt = "%s left to write";
     std::string confirm_cancel = "Click again to cancel";
@@ -78,6 +95,7 @@ struct Strings {
     std::string drive_fmt = "%s drive";
     std::string places[7] = {"Home", "Desktop", "Documents", "Downloads", "Pictures", "Videos", "Music"};
     std::string root = "Computer";
+    std::string i_zip = "󰗄", i_photo = "󰋩", i_video = "󰕧";
     std::string i_folder = "󰉋", i_file = "󰈔", i_up = "󰁝", i_drive = "󰋊", i_home = "󰋜", i_root = "󰋊",
                 i_on = "󰄵", i_off = "󰄱", i_usb = "󰕓", i_remove = "󰅖", i_arrow = "󰁔", i_ok = "󰄬", i_fail = "󰅚";
 } txt;
@@ -96,8 +114,21 @@ struct Config {
     size_t verify_chunk = 1 << 20;
     int rate_window_ms = 3000;    // speed and time left: average over this much of the recent past
     int notify_ms = 8000;
-    std::string status_file = "ncopy-status", job_file = "ncopy-job.json", log_file = "ncopy-rsync.log", lock_file = "ncopy.lock";
+    std::string status_file = "ncopy-status", job_file = "ncopy-job.json", log_file = "ncopy-tool.log", lock_file = "ncopy.lock";
     std::string rsync = "rsync";
+    // compress: tools found on $PATH, settings per quality (lossless, visually lossless, small)
+    std::string magick = "magick", jpegtran = "jpegtran", optipng = "optipng", pngquant = "pngquant", ffmpeg = "ffmpeg",
+                ffprobe = "ffprobe", zip = "zip";
+    std::vector<std::string> photo_exts = {".jpg", ".jpeg", ".heic", ".heif", ".webp", ".tif", ".tiff", ".bmp"};
+    std::vector<std::string> lossless_photo_exts = {".jpg", ".jpeg", ".tif", ".tiff", ".bmp"};  // the rest have no lossless saving
+    std::vector<std::string> video_exts = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v", ".3gp", ".wmv"};
+    int jpeg_q[QUALITY_COUNT] = {0, 82, 72};
+    std::string png_q[QUALITY_COUNT] = {"", "80-95", "60-80"};
+    std::string small_px = "2560x2560>";       // "Small" photos fit in this box
+    int video_crf[QUALITY_COUNT] = {0, 23, 28};
+    std::string video_preset = "medium", audio_rate = "160k", small_video = "scale=-2:'min(1080,ih)'";
+    std::string zip_store = ".jpg:.jpeg:.png:.gif:.heic:.webp:.avif:.mp4:.mkv:.mov:.webm:.mp3:.m4a:.ogg:.opus:.zip:.gz:.xz:.zst:.7z";
+    int compress_nice = 10;    // encoders run below the desktop's priority
     std::vector<std::string> mount_roots = {"/run/media", "/media", "/mnt"};  // drives shown in the sidebar
 } cfg;
 
@@ -253,15 +284,15 @@ std::vector<Place> places() {
 struct Status {
     pid_t pid = 0;
     int phase = SCAN;
-    bool move = false;
-    uint64_t done = 0, total = 0, files_done = 0, files_total = 0;
+    bool move = false, compress = false;
+    uint64_t done = 0, total = 0, files_done = 0, files_total = 0, out = 0;  // out: compressed bytes written
     std::string speed, eta, current, error, dest;
 };
 
 void write_status(const Status& s) {
     json j = {{"pid", s.pid}, {"phase", s.phase}, {"move", s.move}, {"done", s.done}, {"total", s.total},
               {"files_done", s.files_done}, {"files_total", s.files_total}, {"speed", s.speed}, {"eta", s.eta},
-              {"current", s.current}, {"error", s.error}, {"dest", s.dest}};
+              {"current", s.current}, {"error", s.error}, {"dest", s.dest}, {"compress", s.compress}, {"out", s.out}};
     std::string p = runtime(cfg.status_file), tmp = p + ".tmp";
     { std::ofstream o(tmp); o << j.dump(-1, ' ', false, json::error_handler_t::replace); }
     std::rename(tmp.c_str(), p.c_str());
@@ -276,6 +307,7 @@ bool read_status(Status& s) {
     s.files_done = j.value("files_done", 0ULL); s.files_total = j.value("files_total", 0ULL);
     s.speed = j.value("speed", ""); s.eta = j.value("eta", ""); s.current = j.value("current", "");
     s.error = j.value("error", ""); s.dest = j.value("dest", "");
+    s.compress = j.value("compress", false); s.out = j.value("out", 0ULL);
     return true;
 }
 
@@ -375,10 +407,62 @@ uint64_t dirty_bytes() {  // data still waiting to reach a disk, system-wide
     return sum;
 }
 
+// Runs a tool with stdout read line by line (split on \r or \n) and stderr in the log; on_tick runs every status_ms.
+// Returns its exit status (128 + signal when killed, -1 when it could not start). A cancel request stops it.
+int run_tool(const std::vector<std::string>& args, const std::string& cwd, const std::function<void(const std::string&)>& on_line,
+             const std::function<void()>& on_tick) {
+    std::vector<char*> argv;
+    for (auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+    argv.push_back(nullptr);
+    int out[2];
+    if (pipe2(out, O_CLOEXEC) != 0) return -1;
+    std::string log = runtime(cfg.log_file);
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, out[1], STDOUT_FILENO);
+    posix_spawn_file_actions_addopen(&fa, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, log.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (!cwd.empty()) posix_spawn_file_actions_addchdir_np(&fa, cwd.c_str());
+    int rc = posix_spawnp(&child, args[0].c_str(), &fa, nullptr, argv.data(), environ);
+    posix_spawn_file_actions_destroy(&fa);
+    close(out[1]);
+    if (rc != 0) { close(out[0]); child = 0; std::ofstream(log) << args[0] << ": " << strerror(rc) << "\n"; return -1; }
+    std::string buf;
+    char b[4096];
+    int64_t last = 0;
+    for (bool open_ = true; open_;) {
+        pollfd pf{out[0], POLLIN, 0};
+        if (poll(&pf, 1, cfg.status_ms) > 0) {
+            ssize_t n = read(out[0], b, sizeof b);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) open_ = false;
+            else buf.append(b, n);
+            for (size_t e; (e = buf.find_first_of("\r\n")) != std::string::npos; buf.erase(0, e + 1))
+                if (e > 0) on_line(buf.substr(0, e));
+        }
+        if (int64_t now = mono_ms(); now - last >= cfg.status_ms) { last = now; on_tick(); }
+    }
+    close(out[0]);
+    int ws = 0;
+    waitpid(child, &ws, 0);
+    child = 0;
+    return WIFEXITED(ws) ? WEXITSTATUS(ws) : 128 + WTERMSIG(ws);
+}
+
+std::string last_log_line() {
+    std::ifstream lf(runtime(cfg.log_file));
+    std::string l, last;
+    while (std::getline(lf, l)) if (!l.empty()) last = l;
+    return last;
+}
+
+int run_compress(const json& job);
+
 int run_job(const std::string& job_path) {
     std::ifstream jf(job_path);
     json job = json::parse(jf, nullptr, false);
     if (!job.is_object()) return 2;
+    if (job.value("compress", false)) return run_compress(job);
     std::vector<std::string> sources = job.value("sources", std::vector<std::string>{});
     std::string dest = job.value("dest", "");
     int conflict = job.value("conflict", 0);
@@ -421,63 +505,24 @@ int run_job(const std::string& job_path) {
     if (conflict == NEWER) args.push_back("--update");
     for (auto& s : sources) args.push_back(fs::path(s).lexically_normal().string());
     args.push_back(dest + "/");
-    std::vector<char*> argv;
-    for (auto& s : args) argv.push_back(s.data());
-    argv.push_back(nullptr);
-    int out[2];
-    if (pipe2(out, O_CLOEXEC) != 0) return finish(FAILED, strerror(errno), "");
-    std::string log = runtime(cfg.log_file);
-    posix_spawn_file_actions_t fa;
-    posix_spawn_file_actions_init(&fa);
-    posix_spawn_file_actions_adddup2(&fa, out[1], STDOUT_FILENO);
-    posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, log.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    int rc = posix_spawnp(&child, cfg.rsync.c_str(), &fa, nullptr, argv.data(), environ);
-    posix_spawn_file_actions_destroy(&fa);
-    close(out[1]);
-    if (rc != 0) { close(out[0]); return finish(FAILED, cfg.rsync + ": " + strerror(rc), ""); }
     std::map<std::string, std::string> top;  // first path component -> the source it came from
     for (auto& s : sources) top[fs::path(s).filename()] = fs::path(s).lexically_normal().string();
     std::vector<std::string> copied;  // files rsync wrote, relative to dest
-    std::string buf;
-    int64_t last = 0;
-    char b2[4096];
     // progress shown = what reached the drive (rsync's count runs ahead into the page cache), capped by rsync's
     Rate rate;
     int64_t disk0 = disk_written(dest);
     uint64_t sent = 0;
-    for (bool open_ = true; open_;) {
-        pollfd pf{out[0], POLLIN, 0};
-        if (poll(&pf, 1, cfg.status_ms) > 0) {
-            ssize_t n = read(out[0], b2, sizeof b2);
-            if (n < 0 && errno == EINTR) continue;
-            if (n <= 0) open_ = false;
-            else buf.append(b2, n);
-            for (size_t e; (e = buf.find_first_of("\r\n")) != std::string::npos; buf.erase(0, e + 1)) {
-                std::string line = buf.substr(0, e);
-                if (line.empty()) continue;
-                if (parse_progress(line, st)) { sent = st.done; continue; }
-                if (line.back() != '/') { copied.push_back(line); st.current = line; }
-            }
-        }
-        if (int64_t now = mono_ms(); now - last >= cfg.status_ms) {
-            last = now;
-            int64_t disk = disk_written(dest);
-            st.done = disk0 >= 0 && disk >= disk0 ? std::min<uint64_t>(sent, disk - disk0) : sent;
-            set_rate(st, rate.add(now, st.done));
-            write_status(st);
-        }
-    }
-    close(out[0]);
-    int ws = 0;
-    waitpid(child, &ws, 0);
-    child = 0;
+    int rc = run_tool(args, "", [&](const std::string& line) {
+        if (parse_progress(line, st)) { sent = st.done; return; }
+        if (line.back() != '/') { copied.push_back(line); st.current = line; }
+    }, [&] {
+        int64_t disk = disk_written(dest);
+        st.done = disk0 >= 0 && disk >= disk0 ? std::min<uint64_t>(sent, disk - disk0) : sent;
+        set_rate(st, rate.add(mono_ms(), st.done));
+        write_status(st);
+    });
     if (stop_requested) return finish(CANCELLED, "", txt.cancelled_body);
-    if (!WIFEXITED(ws) || WEXITSTATUS(ws) != 0) {
-        std::ifstream lf(log);
-        std::string l, lastl;
-        while (std::getline(lf, l)) if (!l.empty()) lastl = l;
-        return finish(FAILED, lastl.empty() ? cfg.rsync + " failed" : lastl, "");
-    }
+    if (rc != 0) { std::string l = last_log_line(); return finish(FAILED, l.empty() ? cfg.rsync + " failed" : l, ""); }
 
     // flush: syncfs on the destination drive; show how much is still waiting to be written
     st.phase = FLUSH;
@@ -547,9 +592,176 @@ int run_job(const std::string& job_path) {
     return finish(DONE, "", fmt(txt.done_body[st.move].c_str(), fmt_bytes(st.total).c_str()));
 }
 
+// ── compress worker ──────────────────────────────────────────────────────────
+std::string lower_ext(const fs::path& p) { std::string e = p.extension(); for (auto& c : e) c = char(tolower(c)); return e; }
+bool has(const std::vector<std::string>& v, const std::string& x) { return std::find(v.begin(), v.end(), x) != v.end(); }
+
+// What a file becomes at quality q: ".jpg" / ".png" / ".mp4", or "" when it only goes into a .zip.
+std::string media_ext(const fs::path& p, int q) {
+    std::string e = lower_ext(p);
+    if (e == ".png") return ".png";
+    if (has(cfg.photo_exts, e)) return q != LOSSLESS ? ".jpg" : e == ".jpg" || e == ".jpeg" ? ".jpg" : has(cfg.lossless_photo_exts, e) ? ".png" : "";
+    if (has(cfg.video_exts, e)) return q != LOSSLESS ? ".mp4" : "";
+    return "";
+}
+
+std::string unique_path(const fs::path& p) {  // p, or p with -2, -3... before the extension
+    std::error_code ec;
+    if (!fs::exists(fs::symlink_status(p, ec))) return p;
+    for (int i = 2;; i++) {
+        fs::path c = p.parent_path() / (p.stem().string() + "-" + std::to_string(i) + p.extension().string());
+        if (!fs::exists(fs::symlink_status(c, ec))) return c;
+    }
+}
+
+uint64_t size_of(const fs::path& p) { std::error_code ec; uintmax_t n = fs::file_size(p, ec); return ec ? 0 : n; }
+
+// One photo or video into `out`. False when it failed or came out no smaller; `out` is gone then.
+// Videos report progress through `frac` (0..1 of this file).
+bool compress_media(const fs::path& in, const std::string& out, int q, const std::function<void(double)>& frac,
+                    const std::function<void()>& tick) {
+    std::string e = lower_ext(in), oe = fs::path(out).extension();
+    std::vector<std::string> a;
+    double seconds = 0;
+    if (oe == ".mp4") {
+        run_tool({cfg.ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", in}, "",
+                 [&](const std::string& l) { seconds = atof(l.c_str()); }, [] {});
+        a = {cfg.ffmpeg, "-nostdin", "-y", "-i", in, "-map", "0:v:0", "-map", "0:a?", "-c:v", "libx265",
+             "-crf", std::to_string(cfg.video_crf[q]), "-preset", cfg.video_preset, "-tag:v", "hvc1",
+             "-c:a", "aac", "-b:a", cfg.audio_rate, "-map_metadata", "0"};
+        if (q == SMALL) a.insert(a.end(), {"-vf", cfg.small_video});
+        a.insert(a.end(), {"-progress", "pipe:1", "-nostats", "-loglevel", "error", out});
+    } else if (oe == ".png" && e == ".png") {
+        if (q == LOSSLESS) a = {cfg.optipng, "-quiet", "-o2", "-out", out, in};
+        else a = {cfg.pngquant, "--quality=" + cfg.png_q[q], "--speed", "3", "--skip-if-larger", "--output", out, in};
+    } else if (oe == ".png") a = {cfg.magick, in, "-define", "png:compression-level=9", out};  // bmp / tiff, lossless
+    else if (q == LOSSLESS) a = {cfg.jpegtran, "-copy", "all", "-optimize", "-progressive", "-outfile", out, in};  // same pixels
+    else {
+        a = {cfg.magick, in, "-background", "white", "-flatten", "-quality", std::to_string(cfg.jpeg_q[q]),
+             "-sampling-factor", "4:2:0", "-interlace", "JPEG"};  // EXIF (date, orientation, place) is kept
+        if (q == SMALL) a.insert(a.end(), {"-resize", cfg.small_px});
+        a.push_back(out);
+    }
+    int rc = run_tool(a, "", [&](const std::string& l) {
+        if (seconds > 0 && l.rfind("out_time_us=", 0) == 0) frac(std::clamp(atof(l.c_str() + 12) / 1e6 / seconds, 0.0, 1.0));
+    }, tick);
+    std::error_code ec;
+    if (rc != 0 || stop_requested || !fs::exists(out, ec) || size_of(out) >= size_of(in)) { fs::remove(out, ec); return false; }
+    return true;
+}
+
+int run_compress(const json& job) {
+    std::vector<std::string> sources = job.value("sources", std::vector<std::string>{});
+    std::string dest = job.value("dest", "");
+    int q = std::clamp(job.value("quality", int(VISUAL)), 0, QUALITY_COUNT - 1);
+    Status st;
+    st.pid = getpid();
+    st.compress = true;
+    st.dest = dest;
+    st.phase = COMPRESS;
+    signal(SIGTERM, [](int) { stop_requested = 1; if (child > 0) kill(child, SIGTERM); });
+    signal(SIGCHLD, SIG_DFL);
+    setpriority(PRIO_PROCESS, 0, cfg.compress_nice);  // the encoders inherit it
+    walk(sources, [&](const fs::path& p, const std::string&) { st.total += size_of(p); st.files_total++; });
+    write_status(st);
+    Rate rate;
+    uint64_t base = 0;  // bytes of finished files
+    auto tick = [&] { set_rate(st, rate.add(mono_ms(), st.done)); write_status(st); };
+    int kept = 0;
+    unsigned long long items = 0;
+    std::vector<std::string> partial;  // outputs to remove if cancelled
+    auto finish = [&](int phase, const std::string& err, const std::string& body) {
+        std::error_code ec;
+        if (phase != DONE) for (auto& f : partial) fs::remove_all(f, ec);
+        st.phase = phase; st.error = err; st.speed.clear(); st.eta.clear(); st.current.clear();
+        write_status(st);
+        notify(txt.phases[phase], body.empty() ? err : body);
+        return phase == DONE ? 0 : 1;
+    };
+    auto one = [&](const fs::path& in, const std::string& out) {  // a media file; true when it got smaller
+        uint64_t n = size_of(in);
+        st.current = in.filename();
+        bool ok = compress_media(in, out, q, [&](double f) { st.done = base + uint64_t(f * n); }, tick);
+        base += n; st.done = base; st.files_done++;
+        return ok;
+    };
+    // a .zip of `name` inside `cwd`; files in `count` (relative paths) add their size to the progress as they go in
+    auto pack = [&](const std::string& cwd, const std::string& name, const std::string& out, const std::map<std::string, uint64_t>& count) {
+        st.phase = PACK;
+        int rc = run_tool({cfg.zip, "-r", "-9", "-n", cfg.zip_store, out, name}, cwd, [&](const std::string& l) {
+            size_t a = l.find("adding: "), b = l.rfind(" (");
+            if (a == std::string::npos || b == std::string::npos || b < a + 8) return;
+            std::string rel = l.substr(a + 8, b - a - 8);
+            st.current = rel;
+            if (auto it = count.find(rel); it != count.end()) { base += it->second; st.done = base; st.files_done++; }
+        }, tick);
+        st.phase = COMPRESS;
+        return rc == 0;
+    };
+    for (auto& src : sources) {
+        if (stop_requested) break;
+        fs::path in(src);
+        std::string dir = dest.empty() ? in.parent_path().string() : dest;
+        std::error_code ec;
+        items++;
+        if (fs::is_directory(fs::symlink_status(in, ec))) {
+            std::string out = unique_path(fs::path(dir) / (in.filename().string() + ".zip"));
+            partial.push_back(out);
+            std::map<std::string, uint64_t> count;  // files the zip pass accounts for
+            std::string cwd = in.parent_path(), stage;
+            if (q == LOSSLESS) walk({src}, [&](const fs::path& p, const std::string& rel) { count[rel] = size_of(p); });
+            else {  // a staging tree: compressed media, links to everything else (zip follows them)
+                stage = unique_path(fs::path(dir) / ("." + in.filename().string() + ".ncopy-tmp"));
+                partial.push_back(stage);
+                cwd = stage;
+                walk({src}, [&](const fs::path& p, const std::string& rel) {
+                    if (stop_requested) return;
+                    fs::path t = fs::path(stage) / rel;
+                    fs::create_directories(t.parent_path(), ec);
+                    std::string me = media_ext(p, q);
+                    if (!me.empty() && one(p, fs::path(t).replace_extension(me))) return;
+                    if (!me.empty()) kept++;
+                    fs::create_symlink(fs::absolute(p), t, ec);
+                    if (me.empty()) count[rel] = size_of(p);
+                });
+            }
+            if (stop_requested) break;
+            bool ok = pack(cwd, in.filename(), out, count);
+            if (!stage.empty()) { fs::remove_all(stage, ec); partial.pop_back(); }
+            if (!ok) return finish(FAILED, last_log_line(), "");
+            st.out += size_of(out);
+            partial.clear();
+            continue;
+        }
+        std::string me = media_ext(in, q);
+        if (!me.empty()) {
+            std::string out = unique_path(fs::path(dir) / (in.stem().string() + txt.suffix + me));
+            partial = {out};
+            if (one(in, out)) st.out += size_of(out); else { kept++; st.out += size_of(in); }
+        } else if (has(cfg.video_exts, lower_ext(in))) {  // lossless video: nothing to gain, left alone
+            kept++;
+            base += size_of(in); st.done = base; st.files_done++; st.out += size_of(in);
+        } else {  // any other single file: a .zip of it
+            std::string out = unique_path(fs::path(dir) / (in.stem().string() + ".zip"));
+            partial = {out};
+            if (!pack(in.parent_path(), in.filename(), out, {{in.filename().string(), size_of(in)}})) return finish(FAILED, last_log_line(), "");
+            st.out += size_of(out);
+        }
+        partial.clear();
+    }
+    if (stop_requested) return finish(CANCELLED, "", txt.cancelled_body);
+    st.done = st.total;
+    std::string body = fmt(txt.c_done_fmt.c_str(), items, fmt_bytes(st.total).c_str(), fmt_bytes(st.out).c_str());
+    if (kept) body += fmt(txt.c_kept_fmt.c_str(), kept);
+    return finish(DONE, "", body);
+}
+
 // ── window state ─────────────────────────────────────────────────────────────
 enum View { MAIN, BROWSE, CONFIRM, PROGRESS };
 View view = MAIN;
+bool compress_mode;  // `ncopy compress`
+int quality = VISUAL;
+struct Kinds { unsigned long long photos = 0, videos = 0, other = 0, files = 0; uint64_t bytes = 0; } kinds;
 std::vector<std::string> sources;
 std::string dest;
 bool move_mode = false;
@@ -598,7 +810,28 @@ void browse_done() {
     dirty = true;
 }
 
+Kinds count_kinds(const std::vector<std::string>& srcs, int q) {
+    Kinds k;
+    walk(srcs, [&](const fs::path& p, const std::string&) { k.files++; k.bytes += size_of(p); });
+    for (auto& s : srcs) {
+        std::string me = fs::is_directory(s) ? "" : media_ext(s, q), e = lower_ext(s);
+        if (me.empty() && has(cfg.video_exts, e) && !fs::is_directory(s)) k.videos++;  // lossless: a video stays as it is
+        else if (me.empty()) k.other++;
+        else if (me == ".mp4") k.videos++;
+        else k.photos++;
+    }
+    return k;
+}
+
 void to_confirm() {
+    if (compress_mode) {
+        if (sources.empty()) return;
+        kinds = count_kinds(sources, quality);
+        blocker = !dest.empty() && access(dest.c_str(), W_OK) != 0 ? txt.not_writable : "";
+        view = CONFIRM;
+        dirty = true;
+        return;
+    }
     if (sources.empty() || dest.empty()) return;
     sc = scan(sources, dest);
     blocker = problem(sources, dest, sc, move_mode);
@@ -608,11 +841,13 @@ void to_confirm() {
 
 void start_transfer() {
     if (!blocker.empty()) return;
-    json job = {{"sources", sources}, {"dest", dest}, {"move", move_mode}, {"conflict", sc.existing ? conflict : REPLACE}};
+    json job = {{"sources", sources}, {"dest", dest}, {"move", move_mode}, {"conflict", sc.existing ? conflict : REPLACE},
+                {"compress", compress_mode}, {"quality", quality}};
     std::string jp = runtime(cfg.job_file);
     { std::ofstream o(jp); o << job.dump(); }
     Status s;
-    s.move = move_mode; s.dest = dest; s.total = sc.bytes; s.files_total = sc.files;
+    s.move = move_mode; s.dest = dest; s.total = compress_mode ? kinds.bytes : sc.bytes; s.files_total = compress_mode ? kinds.files : sc.files;
+    s.compress = compress_mode; s.phase = compress_mode ? COMPRESS : SCAN;
     std::string self = fs::read_symlink("/proc/self/exe");
     char* argv[] = {self.data(), const_cast<char*>("run"), jp.data(), nullptr};
     posix_spawnattr_t at;
@@ -708,7 +943,7 @@ std::string entry_size(const std::string& p) {
 void draw_main() {
     double p = cfg.pad, w = W - 2 * p, y = p;
     set_font(L, cfg.title_pt, true);
-    text(p, y, cfg.header_h, txt.title, pal.text);
+    text(p, y, cfg.header_h, compress_mode ? txt.c_title : txt.title, pal.text);
     y += cfg.header_h + cfg.gap;
     header(p, y, txt.from);
     button(W - p, y - 1, txt.add, [] { browse(false); }, pal.border, pal.text);
@@ -735,29 +970,71 @@ void draw_main() {
         text(p + w / 2, y + ch - 14, 14, fmt("+%zu", sources.size() - cfg.from_rows), pal.muted, 1);
     }
     y += ch + cfg.gap;
-    header(p, y, txt.to);
+    header(p, y, compress_mode ? txt.save_to : txt.to);
     button(W - p, y - 1, txt.choose, [] { browse(true); }, pal.border, pal.text);
     y += cfg.header_h + 4;
     card(p, y, w, cfg.row_h);
     set_font(L, cfg.icon_pt);
     text(p + 16, y, cfg.row_h, txt.i_drive, pal.accent);
     set_font(L, cfg.label_pt);
-    text(p + 16 + cfg.icon_w, y, cfg.row_h, dest.empty() ? txt.no_dest : dest, dest.empty() ? pal.muted : pal.text, 0,
+    std::string none = compress_mode ? txt.same_folder : txt.no_dest;
+    text(p + 16 + cfg.icon_w, y, cfg.row_h, dest.empty() ? none : dest, dest.empty() ? pal.muted : pal.text, 0,
          int(w - cfg.icon_w - 160), PANGO_ELLIPSIZE_START);
-    if (!dest.empty()) { set_font(L, cfg.small_pt); text(p + w - 16, y, cfg.row_h, fmt(txt.free_fmt.c_str(), fmt_bytes(free_bytes(dest)).c_str()), pal.muted, 2); }
+    if (!dest.empty() && compress_mode) {  // optional: × goes back to "next to each item"
+        set_font(L, cfg.icon_pt);
+        text(p + w - 18, y, cfg.row_h, txt.i_remove, pal.muted, 2);
+        hits.push_back({p + w - 40, y, p + w, y + cfg.row_h, [] { dest.clear(); dirty = true; }});
+    } else if (!dest.empty()) { set_font(L, cfg.small_pt); text(p + w - 16, y, cfg.row_h, fmt(txt.free_fmt.c_str(), fmt_bytes(free_bytes(dest)).c_str()), pal.muted, 2); }
     y += cfg.row_h + cfg.gap;
     set_font(L, cfg.label_pt);
-    text(p, y, cfg.seg_h, txt.mode, pal.text);
-    segmented(p + 80, y, {txt.modes[0], txt.modes[1]}, move_mode, [](int i) { move_mode = i; dirty = true; });
+    if (compress_mode) {
+        text(p, y, cfg.seg_h, txt.quality, pal.text);
+        segmented(p + 80, y, {txt.qualities[0], txt.qualities[1], txt.qualities[2]}, quality, [](int i) { quality = i; dirty = true; });
+        set_font(L, cfg.small_pt);
+        text(p + 80, y + cfg.seg_h + 4, cfg.header_h, txt.quality_desc[quality], pal.muted);
+    } else {
+        text(p, y, cfg.seg_h, txt.mode, pal.text);
+        segmented(p + 80, y, {txt.modes[0], txt.modes[1]}, move_mode, [](int i) { move_mode = i; dirty = true; });
+    }
 
     double by = H - p - cfg.btn_h;
     set_font(L, cfg.small_pt);
     if (!sources.empty()) text(p, by, cfg.btn_h, fmt(txt.summary_fmt.c_str(), int(sources.size())), pal.muted);
-    double x = button(W - p, by, txt.next, to_confirm, pal.accent, pal.surface, sources.empty() || dest.empty());
+    double x = button(W - p, by, txt.next, to_confirm, pal.accent, pal.surface, sources.empty() || (dest.empty() && !compress_mode));
     button(x - 10, by, txt.cancel, [] { running = false; }, pal.border, pal.text);
 }
 
+void draw_confirm_compress() {
+    double p = cfg.pad, w = W - 2 * p, y = p;
+    set_font(L, cfg.title_pt, true);
+    text(p, y, cfg.header_h, txt.c_ready, pal.text);
+    y += cfg.header_h + cfg.gap;
+    struct Line { std::string icon, text; };
+    std::vector<Line> lines = {{txt.i_file, fmt(txt.c_totals_fmt.c_str(), fmt_bytes(kinds.bytes).c_str(), kinds.files)}};
+    if (kinds.photos) lines.push_back({txt.i_photo, fmt(txt.c_photos_fmt.c_str(), kinds.photos)});
+    if (kinds.videos) lines.push_back({txt.i_video, fmt((quality == LOSSLESS ? txt.c_videos_kept_fmt : txt.c_videos_fmt).c_str(), kinds.videos)});
+    if (kinds.other) lines.push_back({txt.i_zip, fmt(txt.c_other_fmt.c_str(), kinds.other)});
+    lines.push_back({txt.i_arrow, dest.empty() ? txt.c_next_to : fmt(txt.c_into_fmt.c_str(), dest.c_str())});
+    card(p, y, w, lines.size() * cfg.row_h);
+    for (auto& l : lines) {
+        set_font(L, cfg.icon_pt);
+        text(p + 16, y, cfg.row_h, l.icon, pal.accent);
+        set_font(L, cfg.label_pt);
+        text(p + 16 + cfg.icon_w, y, cfg.row_h, l.text, pal.text, 0, int(w - cfg.icon_w - 32), PANGO_ELLIPSIZE_START);
+        y += cfg.row_h;
+    }
+    y += cfg.gap;
+    set_font(L, cfg.small_pt);
+    text(p, y, cfg.header_h, txt.qualities[quality] + " · " + txt.quality_desc[quality] + ". " + txt.c_note, pal.muted);
+    y += cfg.header_h;
+    if (!blocker.empty()) { set_font(L, cfg.label_pt, true); text(p, y, cfg.header_h, blocker, pal.warn); }
+    double by = H - p - cfg.btn_h;
+    double x = button(W - p, by, txt.start, start_transfer, pal.accent, pal.surface, !blocker.empty());
+    button(x - 10, by, txt.back, [] { view = MAIN; dirty = true; }, pal.border, pal.text);
+}
+
 void draw_confirm() {
+    if (compress_mode) { draw_confirm_compress(); return; }
     double p = cfg.pad, w = W - 2 * p, y = p;
     set_font(L, cfg.title_pt, true);
     text(p, y, cfg.header_h, txt.ready[move_mode], pal.text);
@@ -796,15 +1073,18 @@ void draw_progress() {
     set_font(L, cfg.big_pt, true);
     text(p, y, 40, fmt("%d%%", int(frac * 100)), pal.text);
     set_font(L, cfg.small_pt);
-    text(W - p, y, 40, status.dest, pal.muted, 2, int(w / 2), PANGO_ELLIPSIZE_START);
+    text(W - p, y, 40, status.dest.empty() ? txt.same_folder : status.dest, pal.muted, 2, int(w / 2), PANGO_ELLIPSIZE_START);
     y += 40 + 8;
     round_rect(cr, p, y, w, cfg.bar_h, cfg.bar_h / 2.0);
     fill(pal.border);
     if (frac > 0) { round_rect(cr, p, y, std::max(double(cfg.bar_h), w * frac), cfg.bar_h, cfg.bar_h / 2.0); fill(status.phase == FAILED ? pal.warn : pal.accent); }
     y += cfg.bar_h + cfg.gap;
-    std::string labels[4] = {txt.speed, txt.left, txt.done_bytes, txt.files};
+    bool sized = status.compress && status.phase == DONE;  // finished compressing: before → after
+    int pct = status.total ? int(100 - status.out * 100.0 / status.total) : 0;
+    std::string labels[4] = {txt.speed, txt.left, sized ? txt.size : status.compress ? txt.processed : txt.done_bytes, txt.files};
     std::string vals[4] = {status.speed.empty() ? "–" : status.speed, status.eta.empty() ? "–" : status.eta,
-                           fmt(txt.of_fmt.c_str(), fmt_bytes(status.done).c_str(), fmt_bytes(status.total).c_str()),
+                           sized ? fmt(txt.saved_fmt.c_str(), fmt_bytes(status.total).c_str(), fmt_bytes(status.out).c_str(), std::max(pct, 0))
+                                 : fmt(txt.of_fmt.c_str(), fmt_bytes(status.done).c_str(), fmt_bytes(status.total).c_str()),
                            fmt(txt.files_fmt.c_str(), (unsigned long long)status.files_done, (unsigned long long)status.files_total)};
     double cw = (w - cfg.gap) / 2;
     for (int i = 0; i < 4; i++) {
@@ -1157,6 +1437,22 @@ void selftest() {
         assert(a == "hello" && fs::file_size(t + "/dst/dir/sub/b.bin") == (3u << 20));
         assert(!fs::exists(t + "/src/a.txt") && !fs::exists(t + "/src/dir"));  // moved: originals gone after verify
     }
+    // compress: a JPEG photo shrinks (EXIF kept by the encoder), a folder becomes a .zip, originals stay
+    assert(media_ext("a.JPG", VISUAL) == ".jpg" && media_ext("a.heic", LOSSLESS) == "" && media_ext("a.png", SMALL) == ".png");
+    assert(media_ext("a.mov", VISUAL) == ".mp4" && media_ext("a.mov", LOSSLESS) == "" && media_ext("a.pdf", VISUAL) == "");
+    fs::create_directories(t + "/c/docs");
+    std::ofstream(t + "/c/docs/notes.txt") << std::string(100000, 'n');
+    std::ofstream(t + "/c/x.txt") << "x";
+    assert(unique_path(t + "/c/x.txt") == t + "/c/x-2.txt" && unique_path(t + "/c/y.txt") == t + "/c/y.txt");
+    bool tools = system((cfg.magick + " -version >/dev/null 2>&1 && " + cfg.zip + " -v >/dev/null 2>&1").c_str()) == 0;
+    if (tools && system((cfg.magick + " -size 1200x900 plasma:fractal -quality 98 " + t + "/c/photo.jpg 2>/dev/null").c_str()) == 0) {
+        std::ofstream(t + "/job2.json") << json({{"compress", true}, {"sources", {t + "/c/photo.jpg", t + "/c/docs"}}, {"dest", ""}, {"quality", VISUAL}}).dump();
+        assert(run_job(t + "/job2.json") == 0);
+        assert(fs::exists(t + "/c/photo.jpg") && size_of(t + "/c/photo-compressed.jpg") < size_of(t + "/c/photo.jpg"));
+        assert(fs::exists(t + "/c/docs.zip") && size_of(t + "/c/docs.zip") < 100000 && fs::exists(t + "/c/docs/notes.txt"));
+        Status st;
+        assert(read_status(st) && st.phase == DONE && st.compress && st.out > 0 && st.out < st.total);
+    }
     std::error_code ec;
     fs::remove_all(t, ec);
     puts("selftest ok");
@@ -1185,11 +1481,21 @@ void preview(const std::string& dir) {  // each screen as a PNG, sample data
     blocker.clear();
     view = CONFIRM;
     shot("3-confirm");
-    status = {1, COPY, false, 1520000000ULL, 3870000000ULL, 431, 1284, "98.4MB/s", "0:00:24", "Videos/Wallpapers/midnight-meadow.mp4", "", "/run/media/drive/Backup"};
+    status = {1, COPY, false, false, 1520000000ULL, 3870000000ULL, 431, 1284, 0, "98.4MB/s", "0:00:24", "Videos/Wallpapers/midnight-meadow.mp4", "", "/run/media/drive/Backup"};
     view = PROGRESS;
     shot("4-progress");
     status.phase = DONE; status.done = status.total; status.files_done = status.files_total; status.speed.clear(); status.eta.clear(); status.current.clear();
     shot("5-done");
+    compress_mode = true;
+    view = MAIN;
+    dest.clear();
+    shot("6-compress");
+    kinds = {24, 2, 3, 29, 145000000ULL};
+    view = CONFIRM;
+    shot("7-compress-confirm");
+    status = {1, DONE, false, true, 145000000ULL, 145000000ULL, 29, 29, 21300000ULL, "", "", "", "", ""};
+    view = PROGRESS;
+    shot("8-compress-done");
 }
 
 int main(int argc, char** argv) {
@@ -1197,7 +1503,8 @@ int main(int argc, char** argv) {
     if (cmd == "--selftest") { selftest(); return 0; }
     if (cmd == "--preview" && argc > 2) { preview(argv[2]); return 0; }
     if (cmd == "run" && argc > 2) { load_theme(); return run_job(argv[2]); }
-    if (!cmd.empty()) { fprintf(stderr, "usage: ncopy [run JOBFILE | --preview DIR | --selftest]\n"); return 2; }
+    compress_mode = cmd == "compress";
+    if (!cmd.empty() && !compress_mode) { fprintf(stderr, "usage: ncopy [compress | run JOBFILE | --preview DIR | --selftest]\n"); return 2; }
 
     int lock = open(runtime(cfg.lock_file).c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     if (lock >= 0 && flock(lock, LOCK_EX | LOCK_NB) != 0) {  // already open: a second launch closes it

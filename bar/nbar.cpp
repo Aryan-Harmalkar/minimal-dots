@@ -92,8 +92,8 @@ struct Strings {
     std::string kbd = "󰌌";
     // tools panel (left edge, pushed into twice)
     std::string tools_title = "Tools", tools_shot = "SCREENSHOT", tools_rec = "RECORDING", tools_files = "FILES";
-    std::string tools_names[6] = {"Region", "Screen", "Window", "Full screen", "Select area", "Transfer files"},
-                tools_icons[6] = {"󰹑", "󰍹", "󰖯", "󰑋", "󰑋", "󰆏"};
+    std::string tools_names[7] = {"Region", "Screen", "Window", "Full screen", "Select area", "Transfer files", "Compress"},
+                tools_icons[7] = {"󰹑", "󰍹", "󰖯", "󰑋", "󰑋", "󰆏", "󰗄"};
     std::string copy = "󰆏", copy_fmt = "%d%%";  // bar item while ncopy transfers
     std::string tools_stop = "Stop", tools_rec_dot = "●";
     std::string ov_cpu = "CPU", ov_igpu = "iGPU", ov_dgpu = "GPU", ov_ram = "RAM", ov_bat = "BAT", ov_time = "TIME", ov_net = "NET", ov_fans = "FANS", ov_rpm_fmt = "%.1fk  %.1fk", ov_fps = "FPS", ov_fps_fmt = "%d";
@@ -174,10 +174,10 @@ struct Config {
     // tools panel: a 1 px strip on the left edge (clear of the bar and niri's top-left corner) counts pushes
     int edge_px = 1, edge_margin = 48, edge_hits = 2, edge_window_ms = 3000;
     int tools_w = 260, tools_row_h = 44, tools_section_h = 30, tools_spawn_ms = 200;  // spawn after the panel is gone
-    const char* tools_cmd[6] = {"nshot", "nshot", "nshot", "nshot", "nshot", "ncopy"};
-    const char* tools_args[6][2] = {{}, {"screen"}, {"window"}, {"record", "screen"}, {"record"}, {}};
+    const char* tools_cmd[7] = {"nshot", "nshot", "nshot", "nshot", "nshot", "ncopy", "ncopy"};
+    const char* tools_args[7][2] = {{}, {"screen"}, {"window"}, {"record", "screen"}, {"record"}, {}, {"compress"}};
     std::string copy_status = "ncopy-status";  // in $XDG_RUNTIME_DIR, written by ncopy while it transfers
-    int copy_done_phase = 6;                    // ncopy's first finished phase (done / failed / cancelled)
+    int copy_done_phases[3] = {6, 7, 8};        // ncopy's finished phases: done, failed, cancelled
     double panel_time_pt = 22, panel_card_alpha = 0.6, panel_bg_alpha = 0.97;
     std::string panel_settings_cmd = "nsettings", panel_power_cmd = "npower";
     int st_w = 320, st_rows = 6, st_name_w = 110, st_dur_w = 84, st_chart_h = 64;  // screen time popup
@@ -915,7 +915,8 @@ void tick_misc() {
     if (std::ifstream cf(runtime_dir() + "/" + cfg.copy_status); cf) {
         json j = json::parse(cf, nullptr, false);
         pid_t cp = j.is_object() ? j.value("pid", 0) : 0;
-        if (cp > 0 && j.value("phase", cfg.copy_done_phase) < cfg.copy_done_phase && kill(cp, 0) == 0) {
+        int ph = j.is_object() ? j.value("phase", cfg.copy_done_phases[0]) : cfg.copy_done_phases[0];
+        if (cp > 0 && std::find(std::begin(cfg.copy_done_phases), std::end(cfg.copy_done_phases), ph) == std::end(cfg.copy_done_phases) && kill(cp, 0) == 0) {
             double total = j.value("total", 0.0);
             char b[16];
             snprintf(b, sizeof b, txt.copy_fmt.c_str(), total > 0 ? int(j.value("done", 0.0) * 100 / total) : 0);
@@ -3673,7 +3674,7 @@ void draw_tools(cairo_t* cr, double W, double H) {
     };
     section(txt.tools_shot, 0, 3);
     section(txt.tools_rec, 3, rec_text.empty() ? 2 : 1);
-    section(txt.tools_files, 5, 1);
+    section(txt.tools_files, 5, 2);
     g_object_unref(L);
 }
 

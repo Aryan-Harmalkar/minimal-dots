@@ -31,7 +31,7 @@ Arch packages (other distros: the same libraries under their names):
     sudo pacman -S --needed base-devel wayland wayland-protocols cairo pango librsvg libjpeg-turbo libxkbcommon \
         libpulse sdbus-cpp nlohmann-json curl pam glib2 tesseract leptonica
     # runtime
-    sudo pacman -S --needed niri ttf-jetbrains-mono-nerd tesseract-data-eng wf-recorder rsync pipewire-pulse wireplumber \
+    sudo pacman -S --needed niri ttf-jetbrains-mono-nerd tesseract-data-eng wf-recorder rsync zip imagemagick optipng pngquant ffmpeg pipewire-pulse wireplumber \
         playerctl brightnessctl networkmanager bluez power-profiles-daemon kitty
     # optional: the "Wi-Fi settings" / "Bluetooth settings" buttons in the bar popups
     sudo pacman -S --needed nm-connection-editor blueman
@@ -152,7 +152,7 @@ Build: `cd sddm && make && make test`, then `sudo make install`. `make preview` 
 
 ## ncopy
 
-Build: `cd copy && make && make test && make install`. Needs rsync.
+Build: `cd copy && make && make test && make install`. Needs rsync (transfer) and the compress tools below.
 - Tools panel > Transfer files. Pick files and folders in its own browser (places, drives under /run/media, /media,
   /mnt and unmounted USB drives through udisks, mounted on click; a click opens a folder, the tick box selects it;
   Ctrl+H hidden files), a destination folder, Copy or Move, then confirm: size, file
@@ -163,6 +163,12 @@ Build: `cd copy && make && make test && make install`. Needs rsync.
   A move deletes only verified originals; a move on the same drive is a rename.
 - Progress: speed, time left, bytes, files and the current file in the window; `󰆏 45%` in the bar while it runs
   (click to reopen); a notification at the end. Status in `$XDG_RUNTIME_DIR/ncopy-status`.
+- Compress (`ncopy compress`, Tools panel > Compress): same browser and progress. Quality Lossless / Visually
+  lossless / Small. Photos to JPEG (ImageMagick, EXIF kept; lossless: jpegtran / optipng, same pixels), PNGs stay PNG
+  (pngquant when lossy), videos to H.265 MP4 (ffmpeg libx265; lossless leaves them alone), folders and other files
+  to .zip (photos and videos inside a folder are compressed first). Saved as NAME-compressed.* next to each item or in
+  an optional folder; originals are never changed, and a result that isn't smaller is dropped. Needs imagemagick,
+  libjpeg-turbo, optipng, pngquant, ffmpeg, zip.
 
 ## nidle
 
