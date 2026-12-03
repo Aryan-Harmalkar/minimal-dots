@@ -92,7 +92,7 @@ struct Strings {
     std::string kbd = "󰌌";
     // tools panel (left edge, pushed into twice)
     std::string tools_title = "Tools", tools_shot = "SCREENSHOT", tools_rec = "RECORDING";
-    std::string tools_names[4] = {"Region", "Screen", "Window", "Record"}, tools_icons[4] = {"󰹑", "󰍹", "󰖯", "󰑋"};
+    std::string tools_names[5] = {"Region", "Screen", "Window", "Full screen", "Select area"}, tools_icons[5] = {"󰹑", "󰍹", "󰖯", "󰑋", "󰑋"};
     std::string tools_stop = "Stop", tools_rec_dot = "●";
     std::string ov_cpu = "CPU", ov_igpu = "iGPU", ov_dgpu = "GPU", ov_ram = "RAM", ov_bat = "BAT", ov_time = "TIME", ov_net = "NET", ov_fans = "FANS", ov_rpm_fmt = "%.1fk  %.1fk", ov_fps = "FPS", ov_fps_fmt = "%d";
     std::string ov_asleep = "asleep", ov_pct_temp = "%d%%  %d°C", ov_pct = "%d%%", ov_time_fmt = "%H:%M";
@@ -173,7 +173,7 @@ struct Config {
     int edge_px = 1, edge_margin = 48, edge_hits = 2, edge_window_ms = 3000;
     int tools_w = 260, tools_row_h = 44, tools_section_h = 30, tools_spawn_ms = 200;  // spawn after the panel is gone
     const char* tools_cmd = "nshot";
-    const char* tools_args[4] = {nullptr, "screen", "window", "record"};
+    const char* tools_args[5][2] = {{}, {"screen"}, {"window"}, {"record", "screen"}, {"record"}};
     double panel_time_pt = 22, panel_card_alpha = 0.6, panel_bg_alpha = 0.97;
     std::string panel_settings_cmd = "nsettings", panel_power_cmd = "npower";
     int st_w = 320, st_rows = 6, st_name_w = 110, st_dur_w = 84, st_chart_h = 64;  // screen time popup
@@ -417,7 +417,7 @@ std::string col(uint32_t c, const std::string& s) {
     return std::string("<span foreground=\"") + b + "\">" + s + "</span>";
 }
 
-void spawn(const char* prog, const char* arg = nullptr) {
+void spawn(const char* prog, const char* arg = nullptr, const char* arg2 = nullptr) {
     posix_spawnattr_t a;
     posix_spawnattr_init(&a);
     sigset_t none, def;
@@ -427,7 +427,7 @@ void spawn(const char* prog, const char* arg = nullptr) {
     posix_spawnattr_setsigmask(&a, &none);
     posix_spawnattr_setsigdefault(&a, &def);
     posix_spawnattr_setflags(&a, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSID);
-    char* argv[] = {const_cast<char*>(prog), const_cast<char*>(arg), nullptr};
+    char* argv[] = {const_cast<char*>(prog), const_cast<char*>(arg), const_cast<char*>(arg2), nullptr};
     pid_t pid;
     if (posix_spawnp(&pid, prog, nullptr, &a, argv, environ) != 0) fprintf(stderr, "nbar: cannot run %s\n", prog);
     posix_spawnattr_destroy(&a);
@@ -3572,13 +3572,13 @@ void tools_later(int ms, pa_time_event_cb_t cb) {
 }
 
 void tools_run(int tool) {
-    if (tool == 3 && rec_pid > 0) { kill(rec_pid, SIGUSR1); tools_close(); return; }  // stop, like the bar's REC item
+    if (tool >= 3 && rec_pid > 0) { kill(rec_pid, SIGUSR1); tools_close(); return; }  // stop, like the bar's REC item
     tools_pending = tool;
     tools_close();
     tools_later(cfg.tools_spawn_ms, [](pa_mainloop_api* a, pa_time_event* e, const timeval*, void*) {
         a->time_free(e);
         tools_timer = nullptr;
-        spawn(cfg.tools_cmd, cfg.tools_args[tools_pending]);
+        spawn(cfg.tools_cmd, cfg.tools_args[tools_pending][0], cfg.tools_args[tools_pending][1]);
         tools_pending = -1;
     });
 }
@@ -3644,7 +3644,7 @@ void draw_tools(cairo_t* cr, double W, double H) {
         cairo_fill(cr);
         for (int i = first; i < first + count; i++, y += cfg.tools_row_h) {
             double cy = y + cfg.tools_row_h / 2.0;
-            bool rec = i == 3 && !rec_text.empty();
+            bool rec = i >= 3 && !rec_text.empty();  // recording: one row with the time and Stop
             text(rec ? txt.tools_rec_dot : txt.tools_icons[i], cfg.title_pt, false, p + 16, cy, rec ? pal.warn : pal.accent);
             text(rec ? rec_text : txt.tools_names[i], cfg.popup_pt, true, p + 48, cy, rec ? pal.warn : pal.text);
             if (rec) text(txt.tools_stop, cfg.popup_pt, true, p + w - 16, cy, pal.warn, 2);
@@ -3653,7 +3653,7 @@ void draw_tools(cairo_t* cr, double W, double H) {
         y += cfg.tile_gap;
     };
     section(txt.tools_shot, 0, 3);
-    section(txt.tools_rec, 3, 1);
+    section(txt.tools_rec, 3, rec_text.empty() ? 2 : 1);
     g_object_unref(L);
 }
 

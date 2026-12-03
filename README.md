@@ -108,7 +108,7 @@ Build: `cd screenshot && make && make test && make install`. Needs tesseract (+ 
 - Saved to `~/Pictures/Screenshots/%Y-%m-%d_%H-%M-%S.png`, put on the clipboard via nclip (`add i PATH`),
   notification with thumbnail.
 - `Mod+Shift+X` OCR: drag over text, tesseract (`cfg.ocr_lang`) reads it at 2×, text goes to the clipboard.
-- `Mod+Shift+R` record: drag a region (or full screen); wf-recorder with VAAPI H.264 on the AMD iGPU + desktop
+- `Mod+Shift+R` record: drag a region (or full screen; `nshot record screen` skips the selector); wf-recorder with VAAPI H.264 on the AMD iGPU + desktop
   audio to `~/Videos/Recordings/*.mp4`. The bar shows `● mm:ss`; click it or press `Mod+Shift+R` again to stop.
   Selections under 128 px per side grow to 128 (the GPU encoder fails or hangs below that); a recorder that does
   not finish within 5 s of a stop is killed. wf-recorder output: `$XDG_RUNTIME_DIR/nshot-rec.log`.
@@ -232,7 +232,7 @@ Album art is cached in `~/.cache/nbar/art`. New secured networks ask for the pas
   Esc or the key again. Settings > Side panel: hot corner, width, notifications shown,
   and a switch for every tile and section (`panel.*` in theme.conf).
 - Tools panel: push the pointer into the left edge twice within 3 s. Screenshot (region / screen / window) and
-  screen recording (shows the time, click to stop); it closes before the tool starts so it isn't in the shot.
+  recording (full screen / select area; while recording shows the time, click to stop); it closes before the tool starts so it isn't in the shot.
   Settings > Side panel > Tools panel (`tools.left_edge`).
 - Game mode (Mod+Shift+G or the 󰊴 item): what it does is set in Settings > Game mode (power profile, Do Not
   Disturb, hide the bar, pause nidle's idle lock / screen-off); off undoes exactly what it changed, also after a bar crash.

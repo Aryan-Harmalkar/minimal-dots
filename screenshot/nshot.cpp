@@ -3,6 +3,7 @@
 //   nshot screen     full screen right away         nshot window   focused window (niri captures it)
 //   nshot ocr        drag over text, recognised text goes to the clipboard
 //   nshot record     drag a region to record it; run again (or click the bar) to stop
+//   nshot record screen   record the whole screen right away
 // Shots are saved to cfg.shots_dir and put on the clipboard through nclip.
 #include <cairo.h>
 #include <pango/pangocairo.h>
@@ -627,15 +628,17 @@ int main(int argc, char** argv) {
     std::string cmd = argc > 1 ? argv[1] : "";
     if (cmd == "--selftest") { selftest(); return 0; }
     if (cmd == "window") { shoot_window(nullptr); return 0; }
+    bool now = cmd == "screen";  // no selector: the whole screen
     if (cmd == "record") {
         if (pid_t pid = recording_pid()) { kill(pid, SIGUSR1); return 0; }  // second press asks the supervising nshot to stop
         mode = RECORD;
+        now = argc > 2 && std::string(argv[2]) == "screen";
     } else if (cmd == "ocr") mode = OCR;
-    else if (!cmd.empty() && cmd != "screen") { fprintf(stderr, "usage: nshot [screen | window | ocr | record]\n"); return 2; }
+    else if (!cmd.empty() && cmd != "screen") { fprintf(stderr, "usage: nshot [screen | window | ocr | record [screen]]\n"); return 2; }
 
     int lock = open(runtime("nshot.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     if (lock >= 0 && flock(lock, LOCK_EX | LOCK_NB) != 0) return 0;  // a selector is already open
-    want_input = cmd != "screen";
+    want_input = !now;
     load_theme();
     S = ui_scale("screenshot");
     dpy = wl_display_connect(nullptr);
@@ -645,7 +648,10 @@ int main(int argc, char** argv) {
     if (!comp || !shm || !lsh || !scm || !output) { fprintf(stderr, "nshot: compositor lacks layer-shell or wlr-screencopy\n"); return 1; }
     if (!capture()) return 1;
     Rect full{0, 0, cap.w, cap.h};
-    if (cmd == "screen") { finish_shot(full); return 0; }
+    if (now) {
+        if (mode == RECORD) record(full, lock); else finish_shot(full);
+        return 0;
+    }
 
     wl_display_roundtrip(dpy);  // seat capabilities → keyboard and pointer
     select_area();
