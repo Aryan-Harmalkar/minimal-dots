@@ -77,6 +77,9 @@ also effect, any colour (hue + saturation; Breathe has two), speed, "use the acc
   `hotkey-overlay-title` (null hides a bind), else from the action. Same action on several keys shows once
   (`Super ← / H`), numbered binds as a range (`1–9`). Type to filter, wheel / arrows scroll, Esc / click outside /
   Mod+Slash closes. Runs only while open.
+- A last System (kernel) section lists keys niri doesn't own: Alt+PrtSc+F (kill the biggest app when memory runs
+  out), +S (sync), +R E I S U B (safe reboot), Ctrl+Alt+F1–F6 (consoles). SysRq needs `kernel.sysrq` to allow it,
+  e.g. `kernel.sysrq = 244` in `/etc/sysctl.d/90-sysrq.conf`.
 
 ## nlaunch
 

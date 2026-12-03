@@ -33,6 +33,14 @@ struct Strings {
     std::string title = "Keyboard shortcuts", placeholder = "Type to filter…", search = "󰍉", none = "No matching shortcuts";
     std::string hint = "Esc to close", alt_sep = "/", range_sep = "–", other = "Other", tools = "Tools";
     std::string run = "Run %s";
+    // keys the kernel and the console handle, not niri: listed after config.kdl's binds.
+    // SysRq (Alt+PrtSc) needs kernel.sysrq to allow it, e.g. 244 in /etc/sysctl.d.
+    std::string system = "System (kernel)";
+    std::vector<std::pair<std::string, std::vector<std::string>>> system_keys = {
+        {"Frozen, out of memory: kill the biggest app", {"Alt+Print+F"}},
+        {"Write pending data to disk", {"Alt+Print+S"}},
+        {"Frozen for good: safe reboot (hold Alt+PrtSc, press slowly)", {"Alt+Print+REISUB"}},
+        {"Switch console: F3–F6 text login, the desktop is on F1 or F2", {"Ctrl+Alt+F1–F6"}}};
     // key names as written in config.kdl -> what the keycap shows
     std::map<std::string, std::string> keys = {
         {"Mod", "Super"}, {"Super", "Super"}, {"Ctrl", "Ctrl"}, {"Alt", "Alt"}, {"Shift", "Shift"}, {"Return", "Enter"},
@@ -203,6 +211,12 @@ std::vector<std::string> keycaps(const std::string& key) {  // "Mod+Shift+S" -> 
 
 // ── state ────────────────────────────────────────────────────────────────────
 std::vector<Section> sections;
+
+Section system_section() {
+    Section s{txt.system, {}};
+    for (auto& [desc, keys] : txt.system_keys) s.rows.push_back({desc, keys});
+    return s;
+}
 std::string query;
 double scroll, content_h;
 bool running = true, dirty = true;
@@ -594,6 +608,7 @@ window-rule { }
     auto s3 = parse_binds(f3);
     assert(s3.size() == 1 && s3[0].name == "Media");  // hidden binds don't eat the heading
     std::istringstream f2("binds {\n// Lock\nMod+L { spawn \"nlock\"; }\n// Power\nMod+P { spawn \"npower\"; }\n}\n");
+    assert(system_section().rows.size() == txt.system_keys.size() && keycaps("Alt+Print+F")[1] == "PrtSc");
     auto s2 = parse_binds(f2);
     assert(s2.size() == 1 && s2[0].name == txt.tools && s2[0].rows.size() == 2);  // one-row sections merged
     puts("selftest ok");
@@ -606,6 +621,7 @@ int main(int argc, char** argv) {
     S = ui_scale("keys");
     std::ifstream cf(config_home() + "/niri/config.kdl");
     sections = parse_binds(cf);
+    sections.push_back(system_section());
 
     dpy = wl_display_connect(nullptr);
     if (!dpy) { fprintf(stderr, "nkeys: cannot connect to wayland\n"); return 1; }
