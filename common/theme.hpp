@@ -50,6 +50,7 @@ struct Theme {
     int idle_screen_off_min = 10;          // turn the displays off after this many idle minutes, 0 = never
     bool lock_on_sleep = true;
     std::string lock_wallpaper;            // still image for nlock and the login screen; empty = the desktop's
+    std::string scene_image;               // picture under the rain / petals scenes; empty = the last still wallpaper
     bool accent_auto = false;              // nwall sets the accent from each wallpaper
     std::vector<std::string> wall_fx;      // wallpaper transitions picked from at random; empty = all
     bool wall_fx_none = false;             // the user switched every transition off: change instantly
@@ -225,6 +226,7 @@ inline void load_theme() {
         else if (k == "idle.lock_minutes") theme.idle_lock_min = std::max(0, atoi(v.c_str()));
         else if (k == "idle.lock_on_sleep") theme.lock_on_sleep = yes(v);
         else if (k == "lock.wallpaper") theme.lock_wallpaper = v;
+        else if (k == "scene.image") theme.scene_image = v;
         else if (k == "idle.screen_off_minutes") theme.idle_screen_off_min = std::max(0, atoi(v.c_str()));
         else if (k.rfind("output.", 0) == 0 && k.rfind('.') > 7) {  // output.<name>.<field>; names may contain dots
             std::string name = k.substr(7, k.rfind('.') - 7), field = k.substr(k.rfind('.') + 1);
@@ -248,6 +250,16 @@ inline std::string lock_wallpaper_path() {
     std::ifstream f(state_home() + "/nwall/current");
     std::getline(f, p);
     return p;
+}
+
+// The picture interactive wallpapers draw over: scene.image while that file exists, else the last still wallpaper
+// nwall showed (its "static" state file), else none.
+inline std::string scene_image_path() {
+    if (!theme.scene_image.empty() && std::filesystem::is_regular_file(theme.scene_image)) return theme.scene_image;
+    std::string p;
+    std::ifstream f(state_home() + "/nwall/static");
+    std::getline(f, p);
+    return std::filesystem::is_regular_file(p) ? p : "";
 }
 
 inline double ui_scale(const std::string& program) {
@@ -277,7 +289,8 @@ inline bool save_theme() {
     o << "\nidle.lock_minutes = " << theme.idle_lock_min << "   # 0 = never\n"
       << "idle.lock_on_sleep = " << (theme.lock_on_sleep ? "true" : "false") << "\n"
       << "idle.screen_off_minutes = " << theme.idle_screen_off_min << "   # 0 = never\n"
-      << "lock.wallpaper = " << theme.lock_wallpaper << "\n\n";
+      << "lock.wallpaper = " << theme.lock_wallpaper << "\n"
+      << "scene.image = " << theme.scene_image << "   # under the rain / petals wallpapers; empty = last still wallpaper\n\n";
     o << "wallpaper.transitions = ";
     if (theme.wall_fx_none) o << "none";
     else if (theme.wall_fx.empty()) o << "all";

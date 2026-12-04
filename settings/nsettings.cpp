@@ -148,6 +148,8 @@ struct Strings {
                                          "Brightness", "Network", "Bluetooth", "Notifications", "Digital wellbeing", "Game mode", "Power mode", "Battery"};
     // wallpaper
     std::string wall_card = "Current wallpaper", change_wall = "Change…", no_wall = "No wallpaper set";
+    std::string scene_card = "Picture for rain / petals", scene_last = "Last still wallpaper",
+                scene_same = "Use the last still wallpaper", scene_same_desc = "Off: pick a picture for the rain and petals wallpapers";
     std::string lock_wall_card = "Lock screen wallpaper", lock_same = "Same as desktop", lock_same_desc = "Off: pick a still image for the lock and login screens";
     std::string live_card = "Live wallpaper", live_on = "Live wallpapers", live_on_desc = "Play videos picked in the Live tab (Mod+T)";
     std::string live_pause = "Pause when", live_pause_desc = "Stops decoding while covered";
@@ -870,6 +872,19 @@ void page_wallpaper() {
         commit();
         if (lock_preview) cairo_surface_destroy(lock_preview);
         lock_preview = nullptr;
+    });
+
+    // the picture the rain / petals interactive wallpapers draw over
+    t = card(txt.scene_card, 2);
+    bool last = theme.scene_image.empty();
+    r = label(t, last ? txt.scene_last : fs::path(theme.scene_image).filename().string());
+    button(r, t, txt.change_wall, [] { niri_spawn({"nwall", "pick", "scene"}); running = false; }, true);
+    r = label(t + cfg.row_h, txt.scene_same, txt.scene_same_desc);
+    toggle(r, t + cfg.row_h, last, [](bool on) {
+        if (!on) { niri_spawn({"nwall", "pick", "scene"}); running = false; return; }  // off = choose a picture
+        theme.scene_image.clear();
+        commit();
+        niri_spawn({"pkill", "-USR2", "-x", "nwall"});  // a running rain / petals scene picks the change up
     });
 
     // live wallpaper: everything below the switch greys out while it is off

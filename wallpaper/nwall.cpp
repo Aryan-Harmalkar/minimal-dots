@@ -3,6 +3,7 @@
 //   nwall set FILE   switch wallpaper (starts the daemon if needed)
 //   nwall pick       thumbnail picker (Mod+T), Static / Live / Interactive tabs; a second Mod+T closes it
 //   nwall pick lock  the same picker, still images only: sets the lock screen's wallpaper (lock.wallpaper in theme.conf)
+//   nwall pick scene the same, for the picture under the rain / petals wallpapers (scene.image)
 // A live wallpaper is a video, an interactive one a scene ("scene:NAME"): nwall shows a still frame of it (the
 // poster) and starts nlive to play it on top.
 #include <cairo.h>
@@ -47,8 +48,8 @@ namespace fs = std::filesystem;
 
 // ── config: every text, text size and pixel size lives here (colours: common/theme.hpp) ──
 struct Strings {
-    std::string title = "Wallpapers", lock_title = "Lock screen wallpaper", empty = "No images in the wallpaper folders", empty_live = "No videos in the live wallpaper folders";
-    std::string scene_titles[SCENE_COUNT] = {"Ripples", "Particles", "Aurora"};  // same order as scene_names
+    std::string title = "Wallpapers", lock_title = "Lock screen wallpaper", scene_title = "Picture for rain / petals", empty = "No images in the wallpaper folders", empty_live = "No videos in the live wallpaper folders";
+    std::string scene_titles[SCENE_COUNT] = {"Ripples", "Particles", "Aurora", "Fluid", "Rain on glass", "Petals"};  // same order as scene_names
     std::string tabs[3] = {"Static", "Live", "Interactive"}, live_off = "Live wallpapers are off in Settings > Wallpaper", sep = "  ·  ";
 } txt;
 
@@ -137,8 +138,16 @@ bool write_current(const std::string& p) { return write_line_to(state_file(), p)
 std::string poster_for(const std::string& video) {
     std::error_code ec;
     auto t = fs::last_write_time(video, ec).time_since_epoch().count();
-    if (is_scene(video)) { load_theme(); t = int64_t(pal.accent) << 32 | pal.background; }  // scenes are drawn in the theme's colours
-    std::string out = cache_home() + "/" + cfg.posters + "/" + std::to_string(std::hash<std::string>{}(video + "|" + std::to_string(t))) + ".jpg";
+    std::string key = video;
+    if (is_scene(video)) {  // scenes are drawn in the theme's colours, rain / petals over a picture
+        load_theme();
+        t = int64_t(pal.accent) << 32 | pal.background;
+        if (scene_uses_image(scene_kind(video))) {
+            std::string img = scene_image_path();
+            key += "|" + img + "|" + std::to_string(fs::last_write_time(img, ec).time_since_epoch().count());
+        }
+    }
+    std::string out = cache_home() + "/" + cfg.posters + "/" + std::to_string(std::hash<std::string>{}(key + "|" + std::to_string(t))) + ".jpg";
     if (fs::exists(out)) return out;
     fs::create_directories(fs::path(out).parent_path(), ec);
     char* argv[] = {cfg.player.data(), const_cast<char*>("poster"), const_cast<char*>(video.c_str()), out.data(), nullptr};
@@ -188,7 +197,10 @@ int set_wallpaper(const std::string& file, const char* self) {
         still = poster_for(p);
         if (still.empty()) { fprintf(stderr, "nwall: cannot read video: %s\n", p.c_str()); return 1; }
         write_line_to(live_file(), p);
-    } else fs::remove(live_file(), ec);
+    } else {
+        fs::remove(live_file(), ec);
+        write_line_to(state_home() + "/" + cfg.state + "/static", p);  // the picture rain / petals draw over by default
+    }
     if (!write_current(still)) { fprintf(stderr, "nwall: cannot write %s\n", state_file().c_str()); return 1; }
     pid_t holder = 0;
     int fd = take_lock("nwall.lock", &holder);
@@ -621,13 +633,14 @@ void load_choice() {
 
 // nlive plays the video above our still; it dies with us (PR_SET_PDEATHSIG).
 pid_t live_pid;
-std::string live_playing;
+std::string live_playing, live_image;  // the picture under a rain / petals scene when it started
 
 void sync_live() {
     load_theme();
     std::string want = theme.live_enabled ? read_live() : "";
     if (!want.empty() && !is_scene(want) && !fs::is_regular_file(want)) want.clear();
-    if (live_pid > 0 && (want != live_playing || kill(live_pid, 0) != 0)) { kill(live_pid, SIGTERM); live_pid = 0; }
+    std::string image = is_scene(want) && scene_uses_image(scene_kind(want)) ? scene_image_path() : "";
+    if (live_pid > 0 && (want != live_playing || image != live_image || kill(live_pid, 0) != 0)) { kill(live_pid, SIGTERM); live_pid = 0; }
     if (want.empty() || live_pid > 0) return;
     char* argv[] = {cfg.player.data(), want.data(), nullptr};
     posix_spawnattr_t a;
@@ -637,7 +650,7 @@ void sync_live() {
     posix_spawnattr_setsigmask(&a, &none);
     posix_spawnattr_setflags(&a, POSIX_SPAWN_SETSIGMASK);
     if (posix_spawnp(&live_pid, cfg.player.c_str(), nullptr, &a, argv, environ) != 0) { perror("nwall: nlive"); live_pid = 0; }
-    else live_playing = want;
+    else { live_playing = want; live_image = image; }
     posix_spawnattr_destroy(&a);
 }
 
@@ -680,7 +693,8 @@ std::vector<std::string> imgs, lists[3];  // imgs: the open tab's list (0 static
 std::map<int, cairo_surface_t*> thumbs;
 int sel, scroll, grid_y0, tab;
 double tab_x[4], tab_y0;  // tab edges in the header, for clicks
-bool lock_pick;           // `nwall pick lock`: still images only, the choice goes to lock.wallpaper
+bool lock_pick;           // `nwall pick lock` / `nwall pick scene`: still images only, the choice goes to theme.conf
+bool scene_pick;          // `nwall pick scene`: to scene.image instead of lock.wallpaper
 int ntabs = 3;
 std::string current, current_live;
 
@@ -742,7 +756,7 @@ void draw_picker() {
     pango_layout_set_ellipsize(L, PANGO_ELLIPSIZE_MIDDLE);
     int p = cfg.pad, tw, th;
     set_font(L, cfg.title_pt, true);
-    pango_layout_set_text(L, (lock_pick ? txt.lock_title : txt.title).c_str(), -1);
+    pango_layout_set_text(L, (scene_pick ? txt.scene_title : lock_pick ? txt.lock_title : txt.title).c_str(), -1);
     pango_layout_get_pixel_size(L, &tw, &th);
     rgb(cr, pal.text);
     cairo_move_to(cr, p, p + (cfg.header_h - th) / 2.0);
@@ -841,7 +855,12 @@ void open_tab(int t) {
 
 void choose(int i) {
     if (i < 0 || i >= int(imgs.size())) return;
-    if (lock_pick) { theme.lock_wallpaper = imgs[i]; save_theme(); }
+    if (lock_pick) {
+        (scene_pick ? theme.scene_image : theme.lock_wallpaper) = imgs[i];
+        save_theme();
+        std::string live = read_live();  // rain / petals showing: redraw its still and restart it over the new picture
+        if (scene_pick && is_scene(live) && scene_uses_image(scene_kind(live))) set_wallpaper(live, self_path);
+    }
     else set_wallpaper(imgs[i], self_path);
     running = false;
 }
@@ -952,7 +971,7 @@ void seat_caps(wl_seat* s, uint32_t caps) {
     if ((caps & WL_SEAT_CAPABILITY_POINTER) && !ptr) { ptr = wl_seat_get_pointer(s); wl_pointer_add_listener(ptr, &ptr_lis, nullptr); }
 }
 
-int picker_main(bool lock) {
+int picker_main(bool lock, bool scene) {
     pid_t holder = 0;
     if (take_lock("nwall-pick.lock", &holder) == -1) {  // second Mod+T closes the open picker
         if (holder > 0) kill(holder, SIGTERM);
@@ -963,9 +982,10 @@ int picker_main(bool lock) {
     S = ui_scale("wallpaper");
     if (!connect_wayland()) return 1;
     lists[0] = list_images();
-    if ((lock_pick = lock)) {
+    scene_pick = scene;
+    if ((lock_pick = lock || scene)) {
         ntabs = 1;
-        current = theme.lock_wallpaper;
+        current = scene ? theme.scene_image : theme.lock_wallpaper;
         open_tab(0);
     } else {
         lists[1] = list_videos();
@@ -1067,7 +1087,8 @@ int main(int argc, char** argv) {
     std::string cmd = argc > 1 ? argv[1] : "";
     if (cmd.empty()) return daemon_main();
     if (cmd == "set" && argc > 2) return set_wallpaper(argv[2], self_path);
-    if (cmd == "pick") return picker_main(argc > 2 && std::string(argv[2]) == "lock");
+    std::string sub = argc > 2 ? argv[2] : "";
+    if (cmd == "pick") return picker_main(sub == "lock", sub == "scene");
     if (cmd == "cache" && argc > 3) return cache_main(atoi(argv[2]), atoi(argv[3]));
     if (cmd == "--selftest") { selftest(); return 0; }
     fprintf(stderr, "usage: nwall [set FILE | pick]\n");

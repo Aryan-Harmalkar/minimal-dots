@@ -220,6 +220,11 @@ Build: `cd wallpaper && make && make test && make install`.
 Accent from wallpaper (Settings > Appearance, `accent.auto`): on every wallpaper change nwall picks the image's most
 present vivid colour (hue histogram weighted by saturation x brightness), brightens it for dark mode or darkens it for
 light mode, and writes it as the accent; all programs follow live. Picking a swatch by hand turns it off.
+- Interactive tab also has Fluid (a GPU fluid simulation the cursor stirs, clicks burst, drifts on its own when
+  idle; needs OpenGL ES 3 float targets), Rain on glass (drops and trails over a frosted picture, the cursor wipes
+  the fog) and Petals (the picture leans toward the cursor, petals fall in three depths, clicks gust). Rain and
+  Petals draw over Settings > Wallpaper > Picture for rain / petals (`scene.image`, `nwall pick scene`), else the
+  last still wallpaper. All shaders are this repo's own code.
 
 ## nnotify
 

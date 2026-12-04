@@ -14,7 +14,7 @@ nwall: nwall.cpp $(wildcard ../common/*.hpp) build/wlr-layer-shell-unstable-v1-c
 
 # the live wallpaper player: libmpv into EGL, its own process so nwall stays small
 # libmpv: headers only, nlive dlopens it when a video plays
-LIVE_PKGS := wayland-client wayland-egl egl glesv2 libturbojpeg nlohmann_json
+LIVE_PKGS := wayland-client wayland-egl egl glesv2 cairo libturbojpeg nlohmann_json
 nlive: nlive.cpp scenes.hpp $(wildcard ../common/*.hpp) build/wlr-layer-shell-unstable-v1-client-protocol.h build/proto.o
 	$(CXX) $(CXXFLAGS) $(shell pkg-config --cflags $(LIVE_PKGS) mpv) -o $@ nlive.cpp build/proto.o $(shell pkg-config --libs $(LIVE_PKGS))
 

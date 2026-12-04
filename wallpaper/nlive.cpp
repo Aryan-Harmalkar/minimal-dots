@@ -77,6 +77,13 @@ bool load_mpv() {
     return true;
 }
 
+// ES 3 when the driver has it (the fluid scene renders into float textures), else ES 2.
+EGLContext gles_context(EGLDisplay d, EGLConfig conf) {
+    const EGLint es3[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE}, es2[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
+    EGLContext c = eglCreateContext(d, conf, EGL_NO_CONTEXT, es3);
+    return c != EGL_NO_CONTEXT ? c : eglCreateContext(d, conf, EGL_NO_CONTEXT, es2);
+}
+
 // ── poster ───────────────────────────────────────────────────────────────────
 // mpv's image output writes the frame as 00000001.jpg into a folder; it is moved to OUT.
 int scene_poster(const std::string& name, const std::string& out);
@@ -227,8 +234,7 @@ bool egl_init() {
     EGLConfig conf;
     EGLint n = 0;
     if (!eglChooseConfig(edpy, attr, &conf, 1, &n) || n < 1) return false;
-    const EGLint ctx_attr[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
-    ectx = eglCreateContext(edpy, conf, EGL_NO_CONTEXT, ctx_attr);
+    ectx = gles_context(edpy, conf);
     ewin = wl_egl_window_create(surf, W, H);
     esurf = eglCreateWindowSurface(edpy, conf, (EGLNativeWindowType)ewin, nullptr);
     if (ectx == EGL_NO_CONTEXT || esurf == EGL_NO_SURFACE || !eglMakeCurrent(edpy, esurf, esurf, ectx)) return false;
@@ -412,7 +418,7 @@ bool player_start() {
     want_start = false;
     if (!egl_init()) { fprintf(stderr, "nlive: EGL setup failed\n"); return false; }
     if (is_scene(video)) {
-        if (!scene.init(video, W, H)) { fprintf(stderr, "nlive: no such scene: %s\n", video.c_str()); return false; }
+        if (!scene.init(video, W, H, scene_image_path())) { fprintf(stderr, "nlive: no such scene: %s\n", video.c_str()); return false; }
         scene_on = true;
         scene_t0 = scene_last = mono_ms();
         if (seat) wl_pointer_add_listener(wl_seat_get_pointer(seat), &ptr_lis, nullptr);
@@ -604,9 +610,8 @@ int scene_poster(const std::string& name, const std::string& out) {
     const EGLint attr[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT, EGL_NONE};
     EGLConfig conf;
     EGLint n = 0;
-    const EGLint ctx_attr[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
     if (!eglChooseConfig(d, attr, &conf, 1, &n) || n < 1) return 1;
-    EGLContext c = eglCreateContext(d, conf, EGL_NO_CONTEXT, ctx_attr);
+    EGLContext c = gles_context(d, conf);
     if (c == EGL_NO_CONTEXT || !eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, c)) return 1;
     int w = cfg.poster_w, h = cfg.poster_h;
     GLuint tex, fbo;
@@ -617,7 +622,7 @@ int scene_poster(const std::string& name, const std::string& out) {
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
     Scene sc;
-    if (!sc.init(name, w, h)) return 1;
+    if (!sc.init(name, w, h, scene_image_path())) return 1;
     SceneInput in;
     in.t = cfg.poster_t;
     in.mx = w / 2.0; in.my = h / 2.0;
