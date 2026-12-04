@@ -7,6 +7,7 @@
 #include <wayland-client.h>
 #include <xkbcommon/xkbcommon.h>
 #include "icons.hpp"
+#include "shm.hpp"
 #include "font.hpp"
 #include "theme.hpp"
 #define namespace namespace_  // the generated header uses a C++ keyword as a parameter name
@@ -81,13 +82,6 @@ std::vector<std::string> split(const std::string& s, char sep) {
     std::stringstream ss(s);
     for (std::string x; std::getline(ss, x, sep);) if (!x.empty()) v.push_back(x);
     return v;
-}
-
-std::string esc(const std::string& s) {
-    char* e = g_markup_escape_text(s.c_str(), -1);
-    std::string r(e);
-    g_free(e);
-    return r;
 }
 
 // Desktop Exec field codes (%f %U …) are dropped; %% becomes %.
@@ -306,22 +300,8 @@ void refilter() {
 
 // ── niri IPC ─────────────────────────────────────────────────────────────────
 void niri_spawn(const std::vector<std::string>& argv) {
-    const char* p = getenv("NIRI_SOCKET");
-    int fd = p ? socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0) : -1;
-    sockaddr_un a{};
-    a.sun_family = AF_UNIX;
-    if (p) strncpy(a.sun_path, p, sizeof a.sun_path - 1);
-    if (fd < 0 || connect(fd, (sockaddr*)&a, sizeof a) < 0) {
-        fprintf(stderr, "nlaunch: no niri socket\n");
-        if (fd >= 0) close(fd);
-        return;
-    }
     // niri spawns it, so the app gets niri's environment and outlives us
-    std::string req = json{{"Action", {{"Spawn", {{"command", argv}}}}}}.dump() + "\n";
-    if (write(fd, req.data(), req.size()) < 0) perror("nlaunch: niri write");
-    char b[256];
-    (void)!read(fd, b, sizeof b);
-    close(fd);
+    if (niri_call(json{{"Action", {{"Spawn", {{"command", argv}}}}}}.dump()).empty()) fprintf(stderr, "nlaunch: no niri socket\n");
 }
 
 // ── wayland ──────────────────────────────────────────────────────────────────
@@ -341,34 +321,7 @@ uint32_t last_serial;
 int lock_fd = -1;
 std::string clip;
 
-struct Buf { wl_buffer* b = nullptr; void* data = nullptr; size_t size = 0; int w = 0, h = 0; bool busy = false; };
 Buf bufs[2];
-
-const wl_buffer_listener buf_lis = {
-    .release = [](void* d, wl_buffer*) { static_cast<Buf*>(d)->busy = false; dirty = true; },
-};
-
-Buf* get_buf(int w, int h) {
-    for (auto& b : bufs) {
-        if (b.busy) continue;
-        if (b.b && (b.w != w || b.h != h)) { wl_buffer_destroy(b.b); munmap(b.data, b.size); b = Buf{}; }
-        if (!b.b) {
-            b.size = size_t(w) * 4 * h;
-            int fd = memfd_create("nlaunch", MFD_CLOEXEC);
-            if (fd < 0 || ftruncate(fd, b.size) < 0) { if (fd >= 0) close(fd); return nullptr; }
-            b.data = mmap(nullptr, b.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-            if (b.data == MAP_FAILED) { close(fd); b = Buf{}; return nullptr; }
-            wl_shm_pool* pool = wl_shm_create_pool(shm, fd, b.size);
-            b.b = wl_shm_pool_create_buffer(pool, 0, w, h, w * 4, WL_SHM_FORMAT_ARGB8888);
-            wl_shm_pool_destroy(pool);
-            close(fd);
-            wl_buffer_add_listener(b.b, &buf_lis, &b);
-            b.w = w; b.h = h;
-        }
-        return &b;
-    }
-    return nullptr;
-}
 
 void hide() {
     if (lsurf) zwlr_layer_surface_v1_destroy(lsurf);
@@ -437,7 +390,7 @@ int surface_h() { return 2 * cfg.pad + cfg.input_h + cfg.line_w + cfg.rows * cfg
 void draw() {
     dirty = false;
     if (!configured) return;
-    Buf* b = get_buf(BW, BH);
+    Buf* b = get_buf(shm, bufs, BW, BH);
     if (!b) return;  // both busy: redrawn on release
     cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, BW, BH, BW * 4);
     cairo_t* cr = cairo_create(cs);
@@ -713,6 +666,7 @@ void selftest() {
 }
 
 int main(int argc, char** argv) {
+    buf_released = [] { dirty = true; };
     if (argc > 1 && std::string(argv[1]) == "--selftest") { selftest(); return 0; }
     if (!take_lock()) return 0;
     load_theme();

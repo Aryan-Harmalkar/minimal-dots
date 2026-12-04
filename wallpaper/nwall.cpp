@@ -12,6 +12,7 @@
 #include <xkbcommon/xkbcommon.h>
 #include "image.hpp"
 #include "xdg.hpp"
+#include "shm.hpp"
 #include "font.hpp"
 #include "theme.hpp"
 #include "scenes.hpp"
@@ -223,33 +224,6 @@ double S = 1;    // ui scale from the theme; W/H are logical, BW/BH the buffer i
 int BW, BH;
 
 bool anim_waiting;  // a transition frame waits for a free buffer
-struct Buf { wl_buffer* b = nullptr; void* data = nullptr; size_t size = 0; int w = 0, h = 0; bool busy = false; };
-
-void buf_free(Buf& b) {
-    if (!b.b) return;
-    wl_buffer_destroy(b.b);
-    munmap(b.data, b.size);
-    b = Buf{};
-}
-
-const wl_buffer_listener buf_lis = {
-    .release = [](void* d, wl_buffer*) { static_cast<Buf*>(d)->busy = false; dirty = dirty || anim_waiting; },
-};
-
-bool buf_alloc(Buf& b, int w, int h) {
-    b.size = size_t(w) * 4 * h;
-    int fd = memfd_create("nwall", MFD_CLOEXEC);
-    if (fd < 0 || ftruncate(fd, b.size) < 0) { if (fd >= 0) close(fd); return false; }
-    b.data = mmap(nullptr, b.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (b.data == MAP_FAILED) { close(fd); b = Buf{}; return false; }
-    wl_shm_pool* pool = wl_shm_create_pool(shm, fd, b.size);
-    b.b = wl_shm_pool_create_buffer(pool, 0, w, h, w * 4, WL_SHM_FORMAT_ARGB8888);
-    wl_shm_pool_destroy(pool);
-    close(fd);
-    wl_buffer_add_listener(b.b, &buf_lis, &b);
-    b.w = w; b.h = h;
-    return true;
-}
 
 const zwlr_layer_surface_v1_listener lsurf_lis = {
     .configure = [](void*, zwlr_layer_surface_v1* s, uint32_t serial, uint32_t w, uint32_t h) {
@@ -491,7 +465,7 @@ void anim_step() {
     double t = std::clamp((now_ms() - anim_t0) / double(theme.wall_fx_ms), 0.0, 1.0);
     Buf* b = nullptr;
     for (auto& ab : anim_buf) {
-        if (!ab.b && !buf_alloc(ab, W, H)) continue;
+        if (!ab.b && !buf_alloc(shm, ab, W, H)) continue;
         if (!ab.busy) { b = &ab; break; }
     }
     anim_waiting = !b;
@@ -607,7 +581,7 @@ void draw_wallpaper() {
         return;
     }
     Buf next;  // first picture (or new screen size): no transition
-    if (!buf_alloc(next, W, H)) { if (img) cairo_surface_destroy(img); return; }
+    if (!buf_alloc(shm, next, W, H)) { if (img) cairo_surface_destroy(img); return; }
     cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)next.data, CAIRO_FORMAT_ARGB32, W, H, W * 4);
     cairo_t* cr = cairo_create(cs);
     if (img) cairo_set_source_surface(cr, img, 0, 0);
@@ -736,7 +710,7 @@ void draw_picker() {
     for (auto& x : pbufs) if (!x.busy) { b = &x; break; }
     if (!b) { dirty = true; return; }
     if (b->b && (b->w != BW || b->h != BH)) buf_free(*b);
-    if (!b->b && !buf_alloc(*b, BW, BH)) return;
+    if (!b->b && !buf_alloc(shm, *b, BW, BH)) return;
     cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, BW, BH, BW * 4);
     cairo_t* cr = cairo_create(cs);
     cairo_scale(cr, S, S);
@@ -1082,6 +1056,7 @@ void selftest() {
 }
 
 int main(int argc, char** argv) {
+    buf_released = [] { dirty = dirty || anim_waiting; };
     static std::string exe = fs::read_symlink("/proc/self/exe").string();  // absolute, for respawning the daemon
     self_path = exe.c_str();
     std::string cmd = argc > 1 ? argv[1] : "";

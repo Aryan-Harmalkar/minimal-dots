@@ -3,6 +3,14 @@
 #include <pango/pangocairo.h>
 #include "theme.hpp"
 
+// Text made safe for pango markup.
+inline std::string esc(const std::string& s) {
+    char* e = g_markup_escape_text(s.c_str(), -1);
+    std::string r(e);
+    g_free(e);
+    return r;
+}
+
 inline PangoWeight theme_weight(bool bold) {
     if (bold) return PANGO_WEIGHT_BOLD;
     const std::string& w = theme.font_weight;

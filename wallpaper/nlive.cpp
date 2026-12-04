@@ -40,6 +40,7 @@
 #include <sys/socket.h>
 #include <sys/timerfd.h>
 #include <sys/un.h>
+#include <fcntl.h>
 #include <unistd.h>
 
 namespace fs = std::filesystem;
@@ -313,14 +314,9 @@ void niri_event(const std::string& line) {
 }
 
 int niri_events() {  // the event stream socket, -1 outside niri
-    const char* p = getenv("NIRI_SOCKET");
-    int fd = p ? socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0) : -1;
-    if (fd < 0) return -1;
-    sockaddr_un a{};
-    a.sun_family = AF_UNIX;
-    strncpy(a.sun_path, p, sizeof a.sun_path - 1);
+    int fd = niri_connect();
     const char req[] = "\"EventStream\"\n";
-    if (connect(fd, (sockaddr*)&a, sizeof a) != 0 || write(fd, req, sizeof req - 1) < 0) { close(fd); return -1; }
+    if (fd >= 0 && write(fd, req, sizeof req - 1) < 0) { close(fd); return -1; }
     return fd;
 }
 
@@ -486,6 +482,10 @@ std::string convert_if_big(const std::string& file, int sfd) {
             close(pfd);
             if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) return file;
             if (out != src) {  // another container (webm, gif...): the old file goes, nwall learns the new name
+                int fd = open(outs.c_str(), O_RDONLY | O_CLOEXEC);  // new file on disk before the old one goes
+                bool synced = fd >= 0 && fsync(fd) == 0;
+                if (fd >= 0) close(fd);
+                if (!synced) return outs;
                 std::error_code ec;
                 fs::remove(src, ec);
                 std::ofstream(state_home() + "/nwall/live") << outs << "\n";

@@ -9,6 +9,7 @@
 #include "ext-session-lock-v1-client-protocol.h"
 #include "image.hpp"
 #include "xdg.hpp"
+#include "shm.hpp"
 #include "font.hpp"
 #include "theme.hpp"
 
@@ -279,7 +280,6 @@ void bus_pump() {
     catch (const sdbus::Error& e) { fprintf(stderr, "nlock: dbus: %s\n", e.what()); }
 }
 
-struct Buf { wl_buffer* b = nullptr; void* data = nullptr; size_t size = 0; int w = 0, h = 0; bool busy = false; };
 
 struct Output {
     wl_output* out;
@@ -294,32 +294,6 @@ struct Output {
     std::vector<Hit> hits;  // music buttons, set while drawing
 };
 std::vector<std::unique_ptr<Output>> outputs;
-
-const wl_buffer_listener buf_lis = {
-    .release = [](void* d, wl_buffer*) { static_cast<Buf*>(d)->busy = false; },
-};
-
-Buf* get_buf(Buf* set, int w, int h) {
-    for (Buf* b = set; b != set + 2; b++) {
-        if (b->busy) continue;
-        if (b->b && (b->w != w || b->h != h)) { wl_buffer_destroy(b->b); munmap(b->data, b->size); *b = Buf{}; }
-        if (!b->b) {
-            b->size = size_t(w) * 4 * h;
-            int fd = memfd_create("nlock", MFD_CLOEXEC);
-            if (fd < 0 || ftruncate(fd, b->size) < 0) { if (fd >= 0) close(fd); return nullptr; }
-            b->data = mmap(nullptr, b->size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-            if (b->data == MAP_FAILED) { close(fd); *b = Buf{}; return nullptr; }
-            wl_shm_pool* pool = wl_shm_create_pool(shm, fd, b->size);
-            b->b = wl_shm_pool_create_buffer(pool, 0, w, h, w * 4, WL_SHM_FORMAT_ARGB8888);
-            wl_shm_pool_destroy(pool);
-            close(fd);
-            wl_buffer_add_listener(b->b, &buf_lis, b);
-            b->w = w; b->h = h;
-        }
-        return b;
-    }
-    return nullptr;
-}
 
 // In-place box blur of an ARGB32 surface, horizontal then vertical.
 void box_blur(cairo_surface_t* s, int r) {
@@ -382,7 +356,7 @@ int centred(cairo_t* cr, PangoLayout* L, int w, double y, const std::string& s, 
 
 void draw(Output& o) {
     if (!o.configured) return;
-    Buf* b = get_buf(o.bufs, o.bw, o.bh);
+    Buf* b = get_buf(shm, o.bufs, o.bw, o.bh);
     if (!b) { dirty = true; return; }
     if (!o.bg) o.bg = blurred_wallpaper(o.bw, o.bh);  // full pixel size, painted before the UI scale
     cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, o.bw, o.bh, o.bw * 4);
@@ -629,7 +603,9 @@ void handle_key(uint32_t code) {
     default: {
         char buf[64];
         int n = xkb_state_key_get_utf8(kstate, code, buf, sizeof buf);
-        if (n > 0 && (unsigned char)buf[0] >= 0x20 && buf[0] != 0x7f) password.append(buf, n);
+        // never past the mlock'ed capacity: a reallocation would leave an unwiped copy behind
+        if (n > 0 && (unsigned char)buf[0] >= 0x20 && buf[0] != 0x7f && password.size() + n <= password.capacity())
+            password.append(buf, n);
         explicit_bzero(buf, sizeof buf);
     }
     }

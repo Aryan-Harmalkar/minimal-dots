@@ -3,23 +3,31 @@
 #include <cairo.h>
 #include <turbojpeg.h>
 #include <algorithm>
+#include <filesystem>
 #include <fstream>
-#include <iterator>
 #include <string>
+
+constexpr uintmax_t image_max_bytes = 64u << 20;  // refuse bigger files: an icon path can point anywhere, even /dev/zero
 
 // shortcut: PNG/JPEG only, add webp if a source ever needs it
 // min_w > 0: JPEGs decode at the smallest libjpeg scale (1/2, 1/4, 1/8 …) that is still at least min_w wide,
 // which is much faster and lighter for wallpapers and thumbnails.
 inline cairo_surface_t* load_image(const std::string& path, int min_w = 0) {
+    std::error_code ec;
+    uintmax_t size = std::filesystem::file_size(path, ec);  // fails for anything but a regular file
+    if (ec || size < 8 || size > image_max_bytes) return nullptr;
     std::ifstream f(path, std::ios::binary);
-    std::string d((std::istreambuf_iterator<char>(f)), {});
-    if (d.size() > 8 && d.compare(1, 3, "PNG") == 0) {
+    std::string d(8, '\0');
+    if (!f.read(d.data(), 8)) return nullptr;
+    if (d.compare(1, 3, "PNG") == 0) {
         cairo_surface_t* s = cairo_image_surface_create_from_png(path.c_str());
         if (cairo_surface_status(s) == CAIRO_STATUS_SUCCESS) return s;
         cairo_surface_destroy(s);
         return nullptr;
     }
-    if (d.size() < 4 || uint8_t(d[0]) != 0xFF || uint8_t(d[1]) != 0xD8) return nullptr;
+    if (uint8_t(d[0]) != 0xFF || uint8_t(d[1]) != 0xD8) return nullptr;
+    d.resize(size);
+    if (!f.read(d.data() + 8, size - 8)) return nullptr;
     tjhandle tj = tj3Init(TJINIT_DECOMPRESS);
     cairo_surface_t* s = nullptr;
     auto* buf = reinterpret_cast<const unsigned char*>(d.data());

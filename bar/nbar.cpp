@@ -14,6 +14,7 @@
 #include <wayland-client.h>
 #include "image.hpp"
 #include "xdg.hpp"
+#include "shm.hpp"
 #include "font.hpp"
 #include "theme.hpp"
 #include "battery.hpp"
@@ -303,47 +304,10 @@ void panel_close_later();
 pa_mainloop* ml;
 pa_mainloop_api* api;
 
-struct Buf { wl_buffer* b = nullptr; void* data = nullptr; size_t size = 0; int w = 0, h = 0; bool busy = false; };
 Buf bufs[2], pbufs[2], obufs[2], nbufs[2], cbufs[2], vbufs[2];
 
 enum Osd { OSD_VOL, OSD_BRI, OSD_BAT, OSD_GAME };
 void show_osd(Osd kind);
-
-void buf_free(Buf& b) {
-    if (!b.b) return;
-    wl_buffer_destroy(b.b);
-    munmap(b.data, b.size);
-    b = Buf{};
-}
-
-const wl_buffer_listener buf_lis = {
-    .release = [](void* d, wl_buffer*) {
-        static_cast<Buf*>(d)->busy = false;
-        if (pending_draw) { pending_draw = false; dirty = pdirty = true; }
-    },
-};
-
-Buf* get_buf(Buf* set, int w, int h) {
-    for (Buf* b = set; b != set + 2; b++) {
-        if (b->busy) continue;
-        if (b->b && (b->w != w || b->h != h)) buf_free(*b);
-        if (!b->b) {
-            b->size = size_t(w) * 4 * h;
-            int fd = memfd_create("nbar", MFD_CLOEXEC);
-            if (fd < 0 || ftruncate(fd, b->size) < 0) { if (fd >= 0) close(fd); return nullptr; }
-            b->data = mmap(nullptr, b->size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-            if (b->data == MAP_FAILED) { close(fd); *b = Buf{}; return nullptr; }
-            wl_shm_pool* pool = wl_shm_create_pool(shm, fd, b->size);
-            b->b = wl_shm_pool_create_buffer(pool, 0, w, h, w * 4, WL_SHM_FORMAT_ARGB8888);
-            wl_shm_pool_destroy(pool);
-            close(fd);
-            wl_buffer_add_listener(b->b, &buf_lis, b);
-            b->w = w; b->h = h;
-        }
-        return b;
-    }
-    return nullptr;
-}
 
 void bt_scan(bool on);
 void close_popup() {
@@ -407,13 +371,6 @@ std::string read_line(const std::string& path) {
     return s;
 }
 
-
-std::string esc(const std::string& s) {
-    char* e = g_markup_escape_text(s.c_str(), -1);
-    std::string r(e);
-    g_free(e);
-    return r;
-}
 
 std::string col(uint32_t c, const std::string& s) {
     char b[8];
@@ -927,17 +884,6 @@ void tick_misc() {
 }
 
 // ── niri IPC ─────────────────────────────────────────────────────────────────
-int niri_connect() {
-    const char* p = getenv("NIRI_SOCKET");
-    if (!p) return -1;
-    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    sockaddr_un a{};
-    a.sun_family = AF_UNIX;
-    strncpy(a.sun_path, p, sizeof a.sun_path - 1);
-    if (fd < 0 || connect(fd, (sockaddr*)&a, sizeof a) < 0) { if (fd >= 0) close(fd); return -1; }
-    return fd;
-}
-
 void niri_send(int fd, const std::string& req) {
     std::string s = req + "\n";
     if (write(fd, s.data(), s.size()) < 0) perror("nbar: niri write");
@@ -1906,7 +1852,7 @@ void build(std::vector<Group>& left, std::vector<Group>& center, std::vector<Gro
 void draw() {
     dirty = false;
     if (!configured || hidden || W <= 0) return;
-    Buf* b = get_buf(bufs, BW, BH);
+    Buf* b = get_buf(shm, bufs, BW, BH);
     if (!b) { pending_draw = true; return; }
     bool pills = style == MINIMAL;
     int inner = pills ? cfg.pill_pad : 0, ggap = pills ? cfg.pill_gap : cfg.group_gap;
@@ -2575,7 +2521,7 @@ void draw_wifi(cairo_t* cr, PangoLayout* L) {
 void draw_popup() {
     pdirty = false;
     if (!pconfigured || !psurf) return;
-    Buf* b = get_buf(pbufs, PBW, PBH);
+    Buf* b = get_buf(shm, pbufs, PBW, PBH);
     if (!b) { pending_draw = true; return; }
     cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, PBW, PBH, PBW * 4);
     cairo_t* cr = cairo_create(cs);
@@ -2803,7 +2749,7 @@ void panel_stay() { if (panel_timer) { api->time_free(panel_timer); panel_timer 
 const zwlr_layer_surface_v1_listener clsurf_lis = {
     .configure = [](void*, zwlr_layer_surface_v1* s, uint32_t serial, uint32_t w, uint32_t h) {
         zwlr_layer_surface_v1_ack_configure(s, serial);
-        Buf* b = get_buf(cbufs, std::max(1u, w), std::max(1u, h));
+        Buf* b = get_buf(shm, cbufs, std::max(1u, w), std::max(1u, h));
         if (!b) return;
         memset(b->data, 0, b->size);
         wl_surface_attach(csurf, b->b, 0, 0);
@@ -2837,7 +2783,7 @@ double ease_out(double t) { return 1 - std::pow(1 - t, 3); }
 void draw_panel() {
     ndirty = false;
     if (!nconfigured || !nsurf) return;
-    Buf* b = get_buf(nbufs, NBW, NBH);
+    Buf* b = get_buf(shm, nbufs, NBW, NBH);
     if (!b) { pending_draw = true; return; }
     cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, NBW, NBH, NBW * 4);
     cairo_t* cr = cairo_create(cs);
@@ -3405,7 +3351,7 @@ void draw_overlay() {
     if (!vconfigured || !vsurf) return;
     OvGeo g = ov_geo();
     if (int(std::ceil(g.w) * S) != VBW || int(std::ceil(g.h) * S) != VBH) { ov_show(); return; }  // items / size changed
-    Buf* b = get_buf(vbufs, VBW, VBH);
+    Buf* b = get_buf(shm, vbufs, VBW, VBH);
     if (!b) { pending_draw = true; return; }
     cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, VBW, VBH, VBW * 4);
     cairo_t* cr = cairo_create(cs);
@@ -3685,7 +3631,7 @@ void draw_tools(cairo_t* cr, double W, double H) {
 void draw_tools_surface() {
     tdirty = false;
     if (!tconfigured || !tsurf) return;
-    Buf* b = get_buf(tbufs, TBW, TBH);
+    Buf* b = get_buf(shm, tbufs, TBW, TBH);
     if (!b) { pending_draw = true; return; }
     cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, TBW, TBH, TBW * 4);
     cairo_t* cr = cairo_create(cs);
@@ -3712,7 +3658,7 @@ void draw_tools_surface() {
 const zwlr_layer_surface_v1_listener elsurf_lis = {  // the strip: an empty, fully transparent buffer
     .configure = [](void*, zwlr_layer_surface_v1* s, uint32_t serial, uint32_t w, uint32_t h) {
         zwlr_layer_surface_v1_ack_configure(s, serial);
-        Buf* b = get_buf(ebufs, std::max(1u, w), std::max(1u, h));
+        Buf* b = get_buf(shm, ebufs, std::max(1u, w), std::max(1u, h));
         if (!b) return;
         memset(b->data, 0, b->size);
         wl_surface_attach(esurf, b->b, 0, 0);
@@ -3953,7 +3899,7 @@ void show_osd(Osd kind) {
 void draw_osd() {
     odirty = false;
     if (!oconfigured) return;
-    Buf* b = get_buf(obufs, OBW, OBH);
+    Buf* b = get_buf(shm, obufs, OBW, OBH);
     if (!b) { pending_draw = true; return; }
     cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, OBW, OBH, OBW * 4);
     cairo_t* cr = cairo_create(cs);
@@ -4167,6 +4113,7 @@ void selftest() {
 }
 
 int main(int argc, char** argv) {
+    buf_released = [] { if (pending_draw) { pending_draw = false; dirty = pdirty = true; } };
     bool style_set = false;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];

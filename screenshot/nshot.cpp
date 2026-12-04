@@ -13,6 +13,7 @@
 #include <wayland-client.h>
 #include <xkbcommon/xkbcommon.h>
 #include "cursor-shape-v1-client-protocol.h"
+#include "shm.hpp"
 #include "font.hpp"
 #include "theme.hpp"
 #include "xdg.hpp"
@@ -152,23 +153,7 @@ bool clip_add(char kind, const std::string& path) {
     return ok;
 }
 
-json niri(const json& req) {
-    const char* p = getenv("NIRI_SOCKET");
-    int fd = p ? socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0) : -1;
-    sockaddr_un a{};
-    a.sun_family = AF_UNIX;
-    if (p) strncpy(a.sun_path, p, sizeof a.sun_path - 1);
-    std::string reply;
-    if (fd >= 0 && connect(fd, (sockaddr*)&a, sizeof a) == 0) {
-        std::string s = req.dump() + "\n";
-        if (write(fd, s.data(), s.size()) == ssize_t(s.size())) {
-            char b[4096];
-            for (ssize_t n; reply.find('\n') == std::string::npos && (n = read(fd, b, sizeof b)) > 0;) reply.append(b, n);
-        }
-    }
-    if (fd >= 0) close(fd);
-    return json::parse(reply, nullptr, false);
-}
+json niri(const json& req) { return json::parse(niri_call(req.dump()), nullptr, false); }
 
 // niri captures windows itself (hidden parts included), copies and announces them.
 void shoot_window(json id) {
@@ -384,33 +369,7 @@ enum Result { NONE, REGION, FULL, WINDOW } result = NONE;
 double S = 1;  // ui scale for hints and labels only; the frozen screen stays 1:1
 Rect sel;
 
-struct Buf { wl_buffer* b = nullptr; void* data = nullptr; size_t size = 0; int w = 0, h = 0; bool busy = false; };
 Buf bufs[2];
-
-const wl_buffer_listener buf_lis = {
-    .release = [](void* d, wl_buffer*) { static_cast<Buf*>(d)->busy = false; },
-};
-
-Buf* get_buf(int w, int h) {
-    for (auto& b : bufs) {
-        if (b.busy) continue;
-        if (!b.b) {
-            b.size = size_t(w) * 4 * h;
-            int fd = memfd_create("nshot", MFD_CLOEXEC);
-            if (fd < 0 || ftruncate(fd, b.size) < 0) { if (fd >= 0) close(fd); return nullptr; }
-            b.data = mmap(nullptr, b.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-            if (b.data == MAP_FAILED) { close(fd); b = Buf{}; return nullptr; }
-            wl_shm_pool* pool = wl_shm_create_pool(shm, fd, b.size);
-            b.b = wl_shm_pool_create_buffer(pool, 0, w, h, w * 4, WL_SHM_FORMAT_XRGB8888);
-            wl_shm_pool_destroy(pool);
-            close(fd);
-            wl_buffer_add_listener(b.b, &buf_lis, &b);
-            b.w = w; b.h = h;
-        }
-        return &b;
-    }
-    return nullptr;
-}
 
 // Positions are screen pixels; h, pad and pt are theme units, multiplied by the ui scale S here.
 void pill(cairo_t* cr, PangoLayout* L, double cx, double y, double h, double pad, const std::string& text, double pt) {
@@ -431,7 +390,7 @@ void pill(cairo_t* cr, PangoLayout* L, double cx, double y, double h, double pad
 void draw() {
     dirty = false;
     if (!configured) return;
-    Buf* b = get_buf(W, H);
+    Buf* b = get_buf(shm, bufs, W, H);
     if (!b) { dirty = true; return; }
     cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_RGB24, W, H, W * 4);
     cairo_t* cr = cairo_create(cs);

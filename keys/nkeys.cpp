@@ -5,6 +5,7 @@
 #include <pango/pangocairo.h>
 #include <wayland-client.h>
 #include <xkbcommon/xkbcommon.h>
+#include "shm.hpp"
 #include "font.hpp"
 #include "theme.hpp"
 #define namespace namespace_  // the generated header uses a C++ keyword as a parameter name
@@ -234,34 +235,7 @@ double S = 1;
 bool configured;
 double card_x0, card_y0, card_x1, card_y1, body_y0, body_h;  // for clicks outside and scrolling
 
-struct Buf { wl_buffer* b = nullptr; void* data = nullptr; size_t size = 0; int w = 0, h = 0; bool busy = false; };
 Buf bufs[2];
-
-const wl_buffer_listener buf_lis = {
-    .release = [](void* d, wl_buffer*) { static_cast<Buf*>(d)->busy = false; },
-};
-
-Buf* get_buf(int w, int h) {
-    for (auto& b : bufs) {
-        if (b.busy) continue;
-        if (b.b && (b.w != w || b.h != h)) { wl_buffer_destroy(b.b); munmap(b.data, b.size); b = Buf{}; }
-        if (!b.b) {
-            b.size = size_t(w) * 4 * h;
-            int fd = memfd_create("nkeys", MFD_CLOEXEC);
-            if (fd < 0 || ftruncate(fd, b.size) < 0) { if (fd >= 0) close(fd); return nullptr; }
-            b.data = mmap(nullptr, b.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-            if (b.data == MAP_FAILED) { close(fd); b = Buf{}; return nullptr; }
-            wl_shm_pool* pool = wl_shm_create_pool(shm, fd, b.size);
-            b.b = wl_shm_pool_create_buffer(pool, 0, w, h, w * 4, WL_SHM_FORMAT_ARGB8888);
-            wl_shm_pool_destroy(pool);
-            close(fd);
-            wl_buffer_add_listener(b.b, &buf_lis, &b);
-            b.w = w; b.h = h;
-        }
-        return &b;
-    }
-    return nullptr;
-}
 
 // ── drawing ──────────────────────────────────────────────────────────────────
 cairo_t* cr;
@@ -283,13 +257,6 @@ int text(const std::string& m, double pt, bool bold, double x, double cy, uint32
     cairo_move_to(cr, x, cy - h / 2.0);
     pango_cairo_show_layout(cr, L);
     return w;
-}
-
-std::string esc(const std::string& s) {
-    char* e = g_markup_escape_text(s.c_str(), -1);
-    std::string r = e;
-    g_free(e);
-    return r;
 }
 
 // What to draw for a row: groups of keycaps separated by "/". Alternatives with the same modifiers
@@ -356,7 +323,7 @@ bool row_matches(const Row& r, const std::string& q) {
 void draw() {
     dirty = false;
     if (!configured) return;
-    Buf* b = get_buf(BW, BH);
+    Buf* b = get_buf(shm, bufs, BW, BH);
     if (!b) { dirty = true; return; }
     cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, BW, BH, BW * 4);
     cr = cairo_create(cs);

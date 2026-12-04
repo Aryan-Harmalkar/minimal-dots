@@ -17,6 +17,11 @@ int main() {
     assert(state_home() == "/h/.local/state");  // relative values ignored per spec
     unsetenv("XDG_DATA_DIRS");
     assert(data_dirs().size() == 2 && data_dirs()[1] == "/usr/share");
+    unsetenv("HOME");
+    assert(home_dir() == getpwuid(getuid())->pw_dir);  // never /tmp
+    setenv("XDG_RUNTIME_DIR", "relative", 1);
+    if (std::filesystem::is_directory("/run/user/" + std::to_string(getuid())))
+        assert(runtime_dir() == "/run/user/" + std::to_string(getuid()));
     std::filesystem::remove_all(d);
     puts("xdg selftest ok");
 }

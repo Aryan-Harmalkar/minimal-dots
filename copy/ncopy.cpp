@@ -12,6 +12,7 @@
 #include <sdbus-c++/sdbus-c++.h>
 #include <wayland-client.h>
 #include <xkbcommon/xkbcommon.h>
+#include "shm.hpp"
 #include "font.hpp"
 #include "theme.hpp"
 #include "xdg.hpp"
@@ -41,6 +42,7 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
 #include <sys/statvfs.h>
 #include <sys/sysmacros.h>
 #include <sys/timerfd.h>
@@ -50,6 +52,7 @@
 using json = nlohmann::json;
 namespace fs = std::filesystem;
 extern char** environ;
+constexpr long fat_magic = 0x4d44, exfat_magic = 0x2011bab0;  // statfs f_type of vfat / exfat
 
 // ── config: every text, text size and pixel size lives here (colours: common/theme.hpp) ──
 enum Phase { SCAN, MOVE_FAST, COPY, FLUSH, VERIFY, CLEANUP, DONE, FAILED, CANCELLED, COMPRESS, PACK, PHASE_COUNT };
@@ -503,6 +506,10 @@ int run_job(const std::string& job_path) {
     std::vector<std::string> args = {cfg.rsync, "-a", "-8", "--no-inc-recursive", "--info=progress2,name1", "--outbuf=N"};  // unbuffered: progress lines end in \r
     if (conflict == SKIP) args.push_back("--ignore-existing");
     if (conflict == NEWER) args.push_back("--update");
+    // FAT/exFAT can't hold symlinks: copy what they point to, or rsync fails the whole job on them
+    struct statfs sf;
+    bool follow = statfs(dest.c_str(), &sf) == 0 && (sf.f_type == fat_magic || sf.f_type == exfat_magic);
+    if (follow) args.push_back("--copy-links");
     for (auto& s : sources) args.push_back(fs::path(s).lexically_normal().string());
     args.push_back(dest + "/");
     std::map<std::string, std::string> top;  // first path component -> the source it came from
@@ -559,23 +566,29 @@ int run_job(const std::string& job_path) {
         std::string s = src_of(rel), d = dest + "/" + rel;
         st.current = rel;
         struct stat s2;
+        std::error_code ec;
         bool ok = !s.empty() && lstat(s.c_str(), &s2) == 0 &&
-                  (S_ISLNK(s2.st_mode) ? fs::read_symlink(s) == fs::read_symlink(d) : same_file(s, d, st, vrate));
+                  (S_ISLNK(s2.st_mode) && !follow ? fs::read_symlink(s, ec) == fs::read_symlink(d, ec) && !ec : same_file(s, d, st, vrate));
         if (ok) verified.insert(s); else bad++;
         st.files_done++;
     }
     if (bad) return finish(FAILED, fmt(txt.verify_fail_fmt.c_str(), (unsigned long long)bad), "");
 
     // move: delete only originals whose copy was verified, or that rsync left because the copy already matched
+    // (rsync judged that by size and time only: compare the bytes before deleting)
     if (st.move) {
         st.phase = CLEANUP;
         st.current.clear();
         write_status(st);
+        Status scratch;
         walk(sources, [&](const fs::path& p, const std::string& rel) {
             struct stat s1, s2;
-            bool match = lstat(p.c_str(), &s1) == 0 && lstat((dest + "/" + rel).c_str(), &s2) == 0 &&
-                         s1.st_size == s2.st_size && s1.st_mtim.tv_sec == s2.st_mtim.tv_sec;
-            if (verified.count(p.string()) || (conflict == REPLACE && match)) unlink(p.c_str());
+            std::string d = dest + "/" + rel;
+            std::error_code ec;
+            bool match = conflict == REPLACE && lstat(p.c_str(), &s1) == 0 && lstat(d.c_str(), &s2) == 0 &&
+                         s1.st_size == s2.st_size && s1.st_mtim.tv_sec == s2.st_mtim.tv_sec &&
+                         (S_ISLNK(s1.st_mode) ? fs::read_symlink(p, ec) == fs::read_symlink(d, ec) && !ec : same_file(p, d, scratch, vrate));
+            if (verified.count(p.string()) || match) unlink(p.c_str());
         });
         for (auto& s : sources) {  // empty folders, deepest first
             std::error_code ec;
@@ -688,7 +701,8 @@ int run_compress(const json& job) {
     // a .zip of `name` inside `cwd`; files in `count` (relative paths) add their size to the progress as they go in
     auto pack = [&](const std::string& cwd, const std::string& name, const std::string& out, const std::map<std::string, uint64_t>& count) {
         st.phase = PACK;
-        int rc = run_tool({cfg.zip, "-r", "-9", "-n", cfg.zip_store, out, name}, cwd, [&](const std::string& l) {
+        // "./": a name like -T is a file, not a zip option
+        int rc = run_tool({cfg.zip, "-r", "-9", "-n", cfg.zip_store, out, "./" + name}, cwd, [&](const std::string& l) {
             size_t a = l.find("adding: "), b = l.rfind(" (");
             if (a == std::string::npos || b == std::string::npos || b < a + 8) return;
             std::string rel = l.substr(a + 8, b - a - 8);
@@ -719,10 +733,12 @@ int run_compress(const json& job) {
                     fs::path t = fs::path(stage) / rel;
                     fs::create_directories(t.parent_path(), ec);
                     std::string me = media_ext(p, q);
-                    if (!me.empty() && one(p, fs::path(t).replace_extension(me))) return;
+                    // unique names: x.heic and x.jpg both become x.jpg, neither may replace the other
+                    if (!me.empty() && one(p, unique_path(fs::path(t).replace_extension(me)))) return;
                     if (!me.empty()) kept++;
-                    fs::create_symlink(fs::absolute(p), t, ec);
-                    if (me.empty()) count[rel] = size_of(p);
+                    std::string link = unique_path(t);
+                    fs::create_symlink(fs::absolute(p), link, ec);
+                    if (me.empty()) count[fs::relative(link, stage).string()] = size_of(p);
                 });
             }
             if (stop_requested) break;
@@ -1275,36 +1291,11 @@ zwlr_layer_surface_v1* lsurf;
 bool configured;
 int BW, BH;
 
-struct Buf { wl_buffer* b = nullptr; void* data = nullptr; size_t size = 0; int w = 0, h = 0; bool busy = false; };
 Buf bufs[2];
-const wl_buffer_listener buf_lis = {.release = [](void* d, wl_buffer*) { static_cast<Buf*>(d)->busy = false; }};
-
-Buf* get_buf(int w, int h) {
-    for (auto& b : bufs) {
-        if (b.busy) continue;
-        if (b.b && (b.w != w || b.h != h)) { wl_buffer_destroy(b.b); munmap(b.data, b.size); b = Buf{}; }
-        if (!b.b) {
-            b.size = size_t(w) * 4 * h;
-            int fd = memfd_create("ncopy", MFD_CLOEXEC);
-            if (fd < 0 || ftruncate(fd, b.size) < 0) { if (fd >= 0) close(fd); return nullptr; }
-            b.data = mmap(nullptr, b.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-            if (b.data == MAP_FAILED) { close(fd); b = Buf{}; return nullptr; }
-            wl_shm_pool* pool = wl_shm_create_pool(shm, fd, b.size);
-            b.b = wl_shm_pool_create_buffer(pool, 0, w, h, w * 4, WL_SHM_FORMAT_ARGB8888);
-            wl_shm_pool_destroy(pool);
-            close(fd);
-            wl_buffer_add_listener(b.b, &buf_lis, &b);
-            b.w = w; b.h = h;
-        }
-        return &b;
-    }
-    return nullptr;
-}
-
 void draw() {
     dirty = false;
     if (!configured) return;
-    Buf* b = get_buf(BW, BH);
+    Buf* b = get_buf(shm, bufs, BW, BH);
     if (!b) { dirty = true; return; }
     cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, BW, BH, BW * 4);
     cairo_t* c = cairo_create(cs);
@@ -1436,6 +1427,16 @@ void selftest() {
         fa >> a;
         assert(a == "hello" && fs::file_size(t + "/dst/dir/sub/b.bin") == (3u << 20));
         assert(!fs::exists(t + "/src/a.txt") && !fs::exists(t + "/src/dir"));  // moved: originals gone after verify
+        // rsync skips files whose size and time match; a move deletes only those whose bytes match too
+        fs::create_directories(t + "/src2");
+        std::ofstream(t + "/src2/c.txt") << "AAAA";
+        std::ofstream(t + "/dst/c.txt") << "BBBB";
+        std::ofstream(t + "/src2/e.txt") << "same";
+        std::ofstream(t + "/dst/e.txt") << "same";
+        for (auto n : {"/c.txt", "/e.txt"}) fs::last_write_time(t + "/dst" + n, fs::last_write_time(t + "/src2" + n));
+        std::ofstream(t + "/job3.json") << json({{"sources", {t + "/src2/c.txt", t + "/src2/e.txt"}}, {"dest", t + "/dst"}, {"move", true}, {"conflict", REPLACE}}).dump();
+        assert(run_job(t + "/job3.json") == 0);
+        assert(fs::exists(t + "/src2/c.txt") && !fs::exists(t + "/src2/e.txt"));
     }
     // compress: a JPEG photo shrinks (EXIF kept by the encoder), a folder becomes a .zip, originals stay
     assert(media_ext("a.JPG", VISUAL) == ".jpg" && media_ext("a.heic", LOSSLESS) == "" && media_ext("a.png", SMALL) == ".png");
@@ -1446,10 +1447,19 @@ void selftest() {
     assert(unique_path(t + "/c/x.txt") == t + "/c/x-2.txt" && unique_path(t + "/c/y.txt") == t + "/c/y.txt");
     bool tools = system((cfg.magick + " -version >/dev/null 2>&1 && " + cfg.zip + " -v >/dev/null 2>&1").c_str()) == 0;
     if (tools && system((cfg.magick + " -size 1200x900 plasma:fractal -quality 98 " + t + "/c/photo.jpg 2>/dev/null").c_str()) == 0) {
-        std::ofstream(t + "/job2.json") << json({{"compress", true}, {"sources", {t + "/c/photo.jpg", t + "/c/docs"}}, {"dest", ""}, {"quality", VISUAL}}).dump();
+        fs::copy_file(t + "/c/photo.jpg", t + "/c/docs/photo.jpeg");  // docs/photo.jpeg and docs/photo.jpg: both end up .jpg
+        fs::copy_file(t + "/c/photo.jpg", t + "/c/docs/photo.jpg");
+        std::ofstream(t + "/c/-T") << std::string(1000, 't');  // not a zip option
+        std::ofstream(t + "/job2.json") << json({{"compress", true}, {"sources", {t + "/c/photo.jpg", t + "/c/docs", t + "/c/-T"}}, {"dest", ""}, {"quality", VISUAL}}).dump();
         assert(run_job(t + "/job2.json") == 0);
+        assert(fs::exists(t + "/c/-T.zip"));
+        FILE* l = popen((cfg.zip + " -sf " + t + "/c/docs.zip").c_str(), "r");
+        std::string list;
+        for (char b[256]; fgets(b, sizeof b, l);) list += b;
+        pclose(l);
+        assert(list.find("docs/photo.jpg") != std::string::npos && list.find("docs/photo-2.jpg") != std::string::npos);
         assert(fs::exists(t + "/c/photo.jpg") && size_of(t + "/c/photo-compressed.jpg") < size_of(t + "/c/photo.jpg"));
-        assert(fs::exists(t + "/c/docs.zip") && size_of(t + "/c/docs.zip") < 100000 && fs::exists(t + "/c/docs/notes.txt"));
+        assert(fs::exists(t + "/c/docs.zip") && size_of(t + "/c/docs.zip") < 100000 + 2 * size_of(t + "/c/photo.jpg") && fs::exists(t + "/c/docs/notes.txt"));
         Status st;
         assert(read_status(st) && st.phase == DONE && st.compress && st.out > 0 && st.out < st.total);
     }

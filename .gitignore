@@ -20,6 +20,7 @@ power/build/
 power/npower
 common/xdg_test
 common/theme_test
+common/image_test
 settings/build/
 settings/nsettings
 fps/nfps

@@ -171,7 +171,9 @@ inline void load_theme() {
             return s;
         };
         std::string k = trim(line.substr(0, eq)), v = trim(line.substr(eq + 1));
-        if (size_t c = v.find(" #"); c != std::string::npos) v = trim(v.substr(0, c));  // trailing comment
+        bool path = k == "lock.wallpaper" || k == "scene.image";  // a file name may contain " #": keep it when it exists
+        if (size_t c = v.find(" #"); c != std::string::npos && !(path && std::filesystem::exists(v)))
+            v = trim(v.substr(0, c));  // trailing comment
         auto yes = [](const std::string& x) { return x == "true" || x == "yes" || x == "1" || x == "on"; };
         if (k == "font" && !v.empty()) theme.font = v;
         else if (k == "mode") theme.mode = v == "light" ? "light" : "dark";
@@ -290,7 +292,8 @@ inline bool save_theme() {
       << "idle.lock_on_sleep = " << (theme.lock_on_sleep ? "true" : "false") << "\n"
       << "idle.screen_off_minutes = " << theme.idle_screen_off_min << "   # 0 = never\n"
       << "lock.wallpaper = " << theme.lock_wallpaper << "\n"
-      << "scene.image = " << theme.scene_image << "   # under the rain / petals wallpapers; empty = last still wallpaper\n\n";
+      << "# picture under the rain / petals wallpapers; empty = last still wallpaper\n"
+      << "scene.image = " << theme.scene_image << "\n\n";
     o << "wallpaper.transitions = ";
     if (theme.wall_fx_none) o << "none";
     else if (theme.wall_fx.empty()) o << "all";
@@ -396,21 +399,32 @@ inline bool write_niri_theme() {
     return std::rename(tmp.c_str(), path.c_str()) == 0;
 }
 
-// One request line to niri's IPC socket (JSON), reply ignored.
-inline void niri_request(const std::string& json) {
+// A connection to niri's IPC socket, -1 outside niri.
+inline int niri_connect() {
     const char* p = getenv("NIRI_SOCKET");
     int fd = p ? socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0) : -1;
-    if (fd < 0) return;
+    if (fd < 0) return -1;
     sockaddr_un a{};
     a.sun_family = AF_UNIX;
     strncpy(a.sun_path, p, sizeof a.sun_path - 1);
-    std::string req = json + "\n";
-    if (connect(fd, (sockaddr*)&a, sizeof a) == 0 && write(fd, req.data(), req.size()) > 0) {
-        char b[64];
-        (void)!read(fd, b, sizeof b);
+    if (connect(fd, (sockaddr*)&a, sizeof a) != 0) { close(fd); return -1; }
+    return fd;
+}
+
+// One request line (JSON) to niri; returns niri's reply line, "" when niri isn't there.
+inline std::string niri_call(const std::string& json) {
+    int fd = niri_connect();
+    if (fd < 0) return "";
+    std::string req = json + "\n", reply;
+    if (write(fd, req.data(), req.size()) == ssize_t(req.size())) {
+        char b[4096];
+        for (ssize_t n; reply.find('\n') == std::string::npos && (n = read(fd, b, sizeof b)) > 0;) reply.append(b, n);
     }
     close(fd);
+    return reply;
 }
+
+inline void niri_request(const std::string& json) { niri_call(json); }  // reply ignored
 
 // Asks niri to re-read its config: it doesn't reliably notice when an include is replaced.
 inline void niri_reload() { niri_request("{\"Action\":{\"LoadConfigFile\":{}}}"); }

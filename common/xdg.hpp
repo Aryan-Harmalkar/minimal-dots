@@ -1,13 +1,21 @@
 // XDG base and user directories with the spec's fallbacks. Every niri-dots path is built from these,
 // so nothing depends on a particular user name or home layout.
 #pragma once
+#include <pwd.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
 #include <string>
 #include <vector>
 
-inline std::string home_dir() { const char* h = getenv("HOME"); return h && *h ? h : "/tmp"; }
+inline std::string home_dir() {
+    if (const char* h = getenv("HOME"); h && *h) return h;
+    const passwd* pw = getpwuid(getuid());
+    return pw && pw->pw_dir ? pw->pw_dir : "/";
+}
 
 inline std::string xdg_dir(const char* var, const char* fallback) {
     const char* v = getenv(var);
@@ -17,7 +25,15 @@ inline std::string data_home() { return xdg_dir("XDG_DATA_HOME", ".local/share")
 inline std::string state_home() { return xdg_dir("XDG_STATE_HOME", ".local/state"); }
 inline std::string cache_home() { return xdg_dir("XDG_CACHE_HOME", ".cache"); }
 inline std::string config_home() { return xdg_dir("XDG_CONFIG_HOME", ".config"); }
-inline std::string runtime_dir() { const char* v = getenv("XDG_RUNTIME_DIR"); return v && *v ? v : "/tmp"; }
+// Never /tmp: sockets, locks and job files must not sit where other users can read or pre-create them.
+inline std::string runtime_dir() {
+    if (const char* v = getenv("XDG_RUNTIME_DIR"); v && *v == '/') return v;
+    std::string d = "/run/user/" + std::to_string(getuid());
+    struct stat st;
+    if (stat(d.c_str(), &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == getuid() && !(st.st_mode & 077)) return d;
+    fprintf(stderr, "XDG_RUNTIME_DIR is not set and %s is missing\n", d.c_str());
+    exit(1);
+}
 
 inline std::vector<std::string> data_dirs() {  // $XDG_DATA_DIRS, system data (icons, applications)
     const char* v = getenv("XDG_DATA_DIRS");

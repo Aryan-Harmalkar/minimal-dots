@@ -22,6 +22,7 @@ dlsym_fn real_dlsym() {
 
 std::atomic<uint64_t>* counter() {  // the file shared with nbar, mapped once
     static std::atomic<uint64_t>* c = [] () -> std::atomic<uint64_t>* {
+        if (!getenv("XDG_RUNTIME_DIR")) return nullptr;  // runtime_dir() would exit the game without it
         int fd = open(fps_counter_file().c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
         if (fd < 0) return nullptr;
         if (lseek(fd, 0, SEEK_END) < off_t(sizeof(uint64_t)) && ftruncate(fd, sizeof(uint64_t)) < 0) { close(fd); return nullptr; }
