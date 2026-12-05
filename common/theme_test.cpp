@@ -69,7 +69,9 @@ int main() {
     assert(save_theme());
     load_theme();
     assert(wall_fx_on("clock") && theme.wall_fx.empty());  // "all"
-    assert(write_niri_theme());
+    bool changed = false;
+    assert(write_niri_theme(&changed) && changed);
+    assert(write_niri_theme(&changed) && !changed);  // same text: no rewrite, so no niri reload
     std::ifstream n(niri_theme_path()); std::string all((std::istreambuf_iterator<char>(n)), {});
     assert(all.find(hex_colour(pal.background)) != std::string::npos && all.find("output \"HDMI-A-1\"") != std::string::npos && all.find("position x=1920 y=0") != std::string::npos);
     setenv("XDG_STATE_HOME", d.c_str(), 1);  // battery health history: one line a day

@@ -10,6 +10,7 @@
 #include <wayland-client.h>
 #include <xkbcommon/xkbcommon.h>
 #include "shm.hpp"
+#include "wheel.hpp"
 #include "font.hpp"
 #include "image.hpp"
 #include "theme.hpp"
@@ -246,14 +247,13 @@ void set_gtk_mode(bool light) {
     g_object_unref(g);
 }
 
-// Save the theme, regenerate niri's include and reload it. The bar does the same on its own; doing it here
-// too keeps niri in step when the bar isn't running.
+// Save the theme and bring niri's include in step (niri reloads only if it changed). The bar does the same on its
+// own; doing it here too keeps niri in step when the bar isn't running.
 std::function<void()> after_commit;  // work to do once a drag ends (the keyboard colour goes out then, not per pixel)
 void commit() {
     if (after_commit) { auto f = std::move(after_commit); after_commit = nullptr; f(); }
     save_theme();
-    write_niri_theme();
-    niri_reload();
+    sync_niri_theme();
 }
 
 // ── data the pages show ──────────────────────────────────────────────────────
@@ -1732,6 +1732,7 @@ const wl_keyboard_listener kb_lis = {
     .repeat_info = [](void*, wl_keyboard*, int32_t, int32_t) {},
 };
 
+Wheel wheel;
 const wl_pointer_listener ptr_lis = {
     .enter = [](void*, wl_pointer*, uint32_t, wl_surface*, wl_fixed_t x, wl_fixed_t y) { px = wl_fixed_to_double(x) / S; py = wl_fixed_to_double(y) / S; },
     .leave = [](void*, wl_pointer*, uint32_t, wl_surface*) {},
@@ -1751,13 +1752,13 @@ const wl_pointer_listener ptr_lis = {
     },
     .axis = [](void*, wl_pointer*, uint32_t, uint32_t axis, wl_fixed_t v) {
         if (axis != WL_POINTER_AXIS_VERTICAL_SCROLL) return;
-        double d = wl_fixed_to_double(v) > 0 ? cfg.scroll_step : -cfg.scroll_step;
-        if (pop.open) pop_move(d > 0 ? 1 : -1);
+        double d = wheel.pixels(wl_fixed_to_double(v), cfg.scroll_step);
+        if (pop.open) { if (int n = wheel.steps(wl_fixed_to_double(v), cfg.pop_row_h)) pop_move(n); }
         else if (px > cfg.sidebar_w) scroll = std::clamp(scroll + d, 0.0, std::max(0.0, content_h - H + cfg.pad));
         dirty = true;
     },
     .frame = [](void*, wl_pointer*) {},
-    .axis_source = [](void*, wl_pointer*, uint32_t) {},
+    .axis_source = [](void*, wl_pointer*, uint32_t s) { wheel.source(s); },
     .axis_stop = [](void*, wl_pointer*, uint32_t, uint32_t) {},
     .axis_discrete = [](void*, wl_pointer*, uint32_t, int32_t) {},
     .axis_value120 = [](void*, wl_pointer*, uint32_t, int32_t) {},

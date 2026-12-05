@@ -13,6 +13,7 @@
 #include <wayland-client.h>
 #include <xkbcommon/xkbcommon.h>
 #include "shm.hpp"
+#include "wheel.hpp"
 #include "font.hpp"
 #include "theme.hpp"
 #include "xdg.hpp"
@@ -1273,9 +1274,10 @@ void key(xkb_keysym_t sym, bool ctrl) {
     }
 }
 
-void wheel(double v) {
+Wheel wheel;
+void scroll_rows(int n) {  // n wheel notches (+ down)
     if (view != BROWSE) return;
-    top_row = std::clamp(top_row + (v > 0 ? cfg.scroll_step : -cfg.scroll_step), 0, std::max(0, int(entries.size()) - list_rows));
+    top_row = std::clamp(top_row + n * cfg.scroll_step, 0, std::max(0, int(entries.size()) - list_rows));
     cursor = std::clamp(cursor, top_row, top_row + list_rows - 1);
     dirty = true;
 }
@@ -1351,9 +1353,11 @@ const wl_pointer_listener ptr_lis = {
     .button = [](void*, wl_pointer*, uint32_t, uint32_t, uint32_t button, uint32_t st) {
         if (st == WL_POINTER_BUTTON_STATE_PRESSED && button == BTN_LEFT) click(px, py);
     },
-    .axis = [](void*, wl_pointer*, uint32_t, uint32_t axis, wl_fixed_t v) { if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL) wheel(wl_fixed_to_double(v)); },
+    .axis = [](void*, wl_pointer*, uint32_t, uint32_t axis, wl_fixed_t v) {
+        if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL) if (int n = wheel.steps(wl_fixed_to_double(v), cfg.list_row_h)) scroll_rows(n);
+    },
     .frame = [](void*, wl_pointer*) {},
-    .axis_source = [](void*, wl_pointer*, uint32_t) {},
+    .axis_source = [](void*, wl_pointer*, uint32_t s) { wheel.source(s); },
     .axis_stop = [](void*, wl_pointer*, uint32_t, uint32_t) {},
     .axis_discrete = [](void*, wl_pointer*, uint32_t, int32_t) {},
     .axis_value120 = [](void*, wl_pointer*, uint32_t, int32_t) {},

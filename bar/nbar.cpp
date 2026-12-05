@@ -15,6 +15,7 @@
 #include "image.hpp"
 #include "xdg.hpp"
 #include "shm.hpp"
+#include "wheel.hpp"
 #include "font.hpp"
 #include "theme.hpp"
 #include "battery.hpp"
@@ -210,7 +211,7 @@ struct Config {
     int seek_slop = 8;       // grab area above/below the progress bar
     // behaviour
     int vol_step = 5, bri_step = 5;  // percent per step
-    double scroll_step = 10;         // wl axis units per step
+    double scroll_step = 10;         // touchpad pixels per volume / brightness / month step (a wheel notch is one)
     int bat_low = 15;                // % shown in warn colour
     std::vector<int> bat_warn = {20, 10, 5};  // notify at each; the last also keeps a warning on screen until plugged in
     int bat_sticky_from = 10;        // notifications at or below this stay until dismissed
@@ -810,7 +811,7 @@ DiskIO disk_counters() {
 void tick_disk() {
     DiskIO now = disk_counters();
     int64_t t = mono_ms();
-    if (disk_prev_ms && t > disk_prev_ms) {
+    if (disk_prev_ms && t > disk_prev_ms && now.rd >= disk_prev.rd && now.wr >= disk_prev.wr) {  // a disk gone: counters drop, skip once
         double s = (t - disk_prev_ms) / 1000.0;
         set(disk_rd_now, fmt_speed(uint64_t((now.rd - disk_prev.rd) / s)));
         set(disk_wr_now, fmt_speed(uint64_t((now.wr - disk_prev.wr) / s)));
@@ -3435,7 +3436,8 @@ void draw_overlay() {
 
 // ── input ────────────────────────────────────────────────────────────────────
 wl_surface* ptr_surf;
-double px, py, scroll_acc;
+double px, py;
+Wheel wheel;
 
 const Hit* hit_at(double x) {
     for (auto& h : hits) if (x >= h.x0 && x <= h.x1) return &h;
@@ -3724,26 +3726,22 @@ const wl_pointer_listener ptr_lis = {
     .axis = [](void*, wl_pointer*, uint32_t, uint32_t axis, wl_fixed_t v) {
         if (axis != WL_POINTER_AXIS_VERTICAL_SCROLL) return;
         if (ptr_surf && ptr_surf == nsurf) {  // the side panel scrolls (drawing clamps it)
-            panel_scroll = std::clamp(panel_scroll + (wl_fixed_to_double(v) > 0 ? cfg.panel_scroll_step : -cfg.panel_scroll_step), 0.0, panel_max_scroll);
+            panel_scroll = std::clamp(panel_scroll + wheel.pixels(wl_fixed_to_double(v), cfg.panel_scroll_step), 0.0, panel_max_scroll);
             ndirty = true;
             return;
         }
         if (ptr_surf && ptr_surf == psurf && pop == P_CAL) {  // wheel over the calendar: months
-            scroll_acc += wl_fixed_to_double(v);
-            for (; scroll_acc >= cfg.scroll_step; scroll_acc -= cfg.scroll_step) { cal_offset++; pdirty = true; }
-            for (; scroll_acc <= -cfg.scroll_step; scroll_acc += cfg.scroll_step) { cal_offset--; pdirty = true; }
+            if (int n = wheel.steps(wl_fixed_to_double(v), cfg.scroll_step)) { cal_offset += n; pdirty = true; }
             return;
         }
         if (ptr_surf != surf) return;
         const Hit* h = hit_at(px);
         if (!h || (h->act != VOL && h->act != BRI)) return;
         auto step = h->act == VOL ? volume_step : brightness_step;
-        scroll_acc += wl_fixed_to_double(v);
-        for (; scroll_acc >= cfg.scroll_step; scroll_acc -= cfg.scroll_step) step(-1);  // touchpads send many small steps
-        for (; scroll_acc <= -cfg.scroll_step; scroll_acc += cfg.scroll_step) step(1);
+        for (int n = wheel.steps(wl_fixed_to_double(v), cfg.scroll_step); n; n -= n > 0 ? 1 : -1) step(n > 0 ? -1 : 1);
     },
     .frame = [](void*, wl_pointer*) {},
-    .axis_source = [](void*, wl_pointer*, uint32_t) {},
+    .axis_source = [](void*, wl_pointer*, uint32_t s) { wheel.source(s); },
     .axis_stop = [](void*, wl_pointer*, uint32_t, uint32_t) {},
     .axis_discrete = [](void*, wl_pointer*, uint32_t, int32_t) {},
     .axis_value120 = [](void*, wl_pointer*, uint32_t, int32_t) {},
@@ -3824,8 +3822,7 @@ void theme_cb(pa_mainloop_api*, pa_io_event*, int fd, pa_io_event_flags_t, void*
     load_theme();
     S = ui_scale("bar");
     parse_style(theme.bar_style);
-    write_niri_theme();  // niri can't read theme.conf: keep its include in step, hand edits included
-    niri_reload();
+    sync_niri_theme();  // niri can't read theme.conf: keep its include in step, hand edits included
     if ((S != old_s || style != old_style) && !hidden) { destroy_surface(); create_surface(); }
     if (S != old_s) { panel_close(); tools_close(); }
     corner_update();
@@ -4147,8 +4144,7 @@ int main(int argc, char** argv) {
         save_theme();
     }
     if (!style_set) parse_style(theme.bar_style);
-    write_niri_theme();
-    niri_reload();
+    sync_niri_theme();
 
     signal(SIGCHLD, SIG_IGN);  // auto-reap spawned apps
     sigset_t ss;

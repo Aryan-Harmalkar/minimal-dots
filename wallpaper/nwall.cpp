@@ -13,6 +13,7 @@
 #include "image.hpp"
 #include "xdg.hpp"
 #include "shm.hpp"
+#include "wheel.hpp"
 #include "font.hpp"
 #include "theme.hpp"
 #include "scenes.hpp"
@@ -77,6 +78,7 @@ struct Config {
     // wallpaper change transitions: a different one each time
     // length and the random pool come from theme.conf (wallpaper.*, Settings > Wallpaper)
     int anim_fallback_ms = 33;  // frames follow the compositor's frame callbacks; a covered wallpaper gets none, so a timer
+    int anim_frame_ms = 16;     // but no faster than ~60 fps: each frame is a full-screen redraw niri uploads again
     std::string screen_cache = "nwall/screen";  // under $XDG_CACHE_HOME: screen-sized JPEGs, decode in ms instead of 150-1000
     int cache_quality = 92;
     int checker = 16, dissolve_cols = 32, dissolve_rows = 18;  // cell grids of those transitions
@@ -135,12 +137,13 @@ bool write_line_to(const std::string& file, const std::string& p) {
 }
 bool write_current(const std::string& p) { return write_line_to(state_file(), p); }
 
-// The video's still frame, made by nlive once and cached; "" if it cannot be made.
-std::string poster_for(const std::string& video) {
+// Where the still frame of a video or scene is cached. Scenes are drawn in the theme's colours, rain / petals over a
+// picture, so those go into the name: a new accent or picture is a new still.
+std::string poster_path(const std::string& video) {
     std::error_code ec;
     auto t = fs::last_write_time(video, ec).time_since_epoch().count();
     std::string key = video;
-    if (is_scene(video)) {  // scenes are drawn in the theme's colours, rain / petals over a picture
+    if (is_scene(video)) {
         load_theme();
         t = int64_t(pal.accent) << 32 | pal.background;
         if (scene_uses_image(scene_kind(video))) {
@@ -148,7 +151,13 @@ std::string poster_for(const std::string& video) {
             key += "|" + img + "|" + std::to_string(fs::last_write_time(img, ec).time_since_epoch().count());
         }
     }
-    std::string out = cache_home() + "/" + cfg.posters + "/" + std::to_string(std::hash<std::string>{}(key + "|" + std::to_string(t))) + ".jpg";
+    return cache_home() + "/" + cfg.posters + "/" + std::to_string(std::hash<std::string>{}(key + "|" + std::to_string(t))) + ".jpg";
+}
+
+// The video's still frame, made by nlive once and cached; "" if it cannot be made.
+std::string poster_for(const std::string& video) {
+    std::string out = poster_path(video);
+    std::error_code ec;
     if (fs::exists(out)) return out;
     fs::create_directories(fs::path(out).parent_path(), ec);
     char* argv[] = {cfg.player.data(), const_cast<char*>("poster"), const_cast<char*>(video.c_str()), out.data(), nullptr};
@@ -175,6 +184,17 @@ int take_lock(const char* name, pid_t* holder) {
     *holder = pread(fd, b, sizeof b - 1, 0) > 0 ? atoi(b) : 0;
     close(fd);
     return -1;
+}
+
+// True while another process holds the lock (its pid in *holder); never takes it.
+bool lock_held(const char* name, pid_t* holder) {
+    int fd = open(lock_path(name).c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    bool held = flock(fd, LOCK_SH | LOCK_NB) != 0 && errno == EWOULDBLOCK;
+    char b[16] = {};
+    *holder = held && pread(fd, b, sizeof b - 1, 0) > 0 ? atoi(b) : 0;
+    close(fd);
+    return held;
 }
 
 void start_daemon(const char* self) {
@@ -263,16 +283,17 @@ bool connect_wayland() {
     return true;
 }
 
-bool animating();
-// Runs the wayland loop plus one extra fd; on_extra is called when it is readable.
-template <class Draw, class Extra> void run_loop(int extra_fd, Draw draw, Extra on_extra) {
+int anim_timeout();
+// Runs the wayland loop plus extra fds (read on every pass, -1 = none); on_ready(i) runs when extra fd i is readable.
+template <class Draw, class Ready> void run_loop(const std::vector<int*>& extra, Draw draw, Ready on_ready) {
     while (running) {
         wl_display_dispatch_pending(dpy);
         if (dirty && configured) draw();
         while (wl_display_prepare_read(dpy) != 0) wl_display_dispatch_pending(dpy);
         wl_display_flush(dpy);
-        pollfd fds[2] = {{wl_display_get_fd(dpy), POLLIN, 0}, {extra_fd, POLLIN, 0}};
-        int r = poll(fds, extra_fd >= 0 ? 2 : 1, animating() ? cfg.anim_fallback_ms : -1);
+        std::vector<pollfd> fds = {{wl_display_get_fd(dpy), POLLIN, 0}};
+        for (int* fd : extra) fds.push_back({*fd, POLLIN, 0});
+        int r = poll(fds.data(), fds.size(), anim_timeout());
         if (r == 0) { wl_display_cancel_read(dpy); dirty = true; continue; }  // next transition frame
         if (r < 0) {
             wl_display_cancel_read(dpy);
@@ -282,7 +303,7 @@ template <class Draw, class Extra> void run_loop(int extra_fd, Draw draw, Extra 
         if (fds[0].revents & POLLIN) { if (wl_display_read_events(dpy) < 0) break; }
         else wl_display_cancel_read(dpy);
         if (fds[0].revents & (POLLERR | POLLHUP)) break;
-        if (extra_fd >= 0 && (fds[1].revents & POLLIN)) on_extra();
+        for (size_t i = 0; i < extra.size(); i++) if (fds[i + 1].revents & (POLLIN | POLLHUP)) on_ready(i);
     }
     wl_display_flush(dpy);
 }
@@ -340,7 +361,7 @@ cairo_surface_t *anim_from, *anim_to;  // old and new picture at screen size, on
 Buf anim_buf[3];
 std::vector<int> dissolve_rank;  // dissolve: the order cells appear in, new per transition
 int anim_fx = -1;
-int64_t anim_t0;
+int64_t anim_t0, anim_next;  // start, earliest next frame
 std::mt19937 anim_rng(std::random_device{}());
 
 bool animating() { return anim_to != nullptr; }
@@ -349,6 +370,10 @@ int64_t now_ms() {
     timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+int anim_timeout() {  // poll timeout: the next transition frame, or none
+    return animating() ? int(std::clamp<int64_t>(anim_next - now_ms(), 0, cfg.anim_fallback_ms)) : -1;
 }
 
 double ease(double t) { return t < 0.5 ? 4 * t * t * t : 1 - std::pow(-2 * t + 2, 3) / 2; }  // in-out cubic
@@ -445,7 +470,8 @@ void commit_buf(Buf& b, bool want_frame) {
     wl_surface_set_opaque_region(surf, r);
     wl_region_destroy(r);
     if (want_frame) {  // next transition frame at the display's refresh rate
-        static const wl_callback_listener frame_lis = {.done = [](void*, wl_callback* cb, uint32_t) { wl_callback_destroy(cb); dirty = true; }};
+        // only while it runs: a hidden wallpaper's callbacks come late, and one after the end would start it again
+        static const wl_callback_listener frame_lis = {.done = [](void*, wl_callback* cb, uint32_t) { wl_callback_destroy(cb); dirty = dirty || animating(); }};
         wl_callback_add_listener(wl_surface_frame(surf), &frame_lis, nullptr);
     }
     wl_surface_attach(surf, b.b, 0, 0);
@@ -462,7 +488,9 @@ void keep_as_wall(Buf& b) {  // b becomes the shown wallpaper buffer
 }
 
 void anim_step() {
-    double t = std::clamp((now_ms() - anim_t0) / double(theme.wall_fx_ms), 0.0, 1.0);
+    int64_t now = now_ms();
+    if (now < anim_next) return;  // too soon: anim_timeout() brings us back
+    double t = std::clamp((now - anim_t0) / double(theme.wall_fx_ms), 0.0, 1.0);
     Buf* b = nullptr;
     for (auto& ab : anim_buf) {
         if (!ab.b && !buf_alloc(shm, ab, W, H)) continue;
@@ -476,6 +504,7 @@ void anim_step() {
     cairo_destroy(cr);
     cairo_surface_destroy(cs);
     commit_buf(*b, t < 1);
+    anim_next = now + cfg.anim_frame_ms;
     if (t < 1) return;
     keep_as_wall(*b);  // done: one buffer stays, the rest goes
     for (auto& ab : anim_buf) buf_free(ab);
@@ -530,6 +559,8 @@ cairo_surface_t* decode_cover(const std::string& img, int w, int h, bool write_c
 // so every byte the decodes used goes back to the system when it exits.
 // shortcut: entries of deleted wallpapers stay in the cache dir, prune if it ever matters.
 int cache_main(int w, int h) {
+    pid_t holder;
+    if (take_lock("nwall-cache.lock", &holder) == -1) return 0;  // another one is at it
     setpriority(PRIO_PROCESS, 0, 19);
     for (auto& img : list_images())
         if (!fs::exists(cache_path(img, w, h)))
@@ -576,7 +607,7 @@ void draw_wallpaper() {
             for (size_t i = 0; i < dissolve_rank.size(); i++) dissolve_rank[i] = int(i);
             std::shuffle(dissolve_rank.begin(), dissolve_rank.end(), anim_rng);
         }
-        anim_t0 = now_ms();
+        anim_t0 = anim_next = now_ms();
         anim_step();
         return;
     }
@@ -633,7 +664,7 @@ int daemon_main() {
     if (take_lock("nwall.lock", &holder) == -1) return 0;  // already drawing
     sigset_t ss;
     sigemptyset(&ss);
-    for (int s : {SIGUSR1, SIGUSR2, SIGTERM, SIGINT, SIGHUP}) sigaddset(&ss, s);  // USR1: new wallpaper, USR2: live settings
+    for (int s : {SIGUSR1, SIGUSR2, SIGTERM, SIGINT, SIGHUP}) sigaddset(&ss, s);  // USR1: new wallpaper, USR2: live settings, picker open
     sigprocmask(SIG_BLOCK, &ss, nullptr);
     int sfd = signalfd(-1, &ss, SFD_CLOEXEC);
     signal(SIGCHLD, SIG_IGN);  // reap the cache process
@@ -651,11 +682,11 @@ int daemon_main() {
     sync_live();
 
     // shortcut: one surface on the compositor's chosen output at scale 1, add per-output surfaces for multi-monitor/HiDPI
-    run_loop(sfd, draw_wallpaper, [&] {
+    run_loop({&sfd}, draw_wallpaper, [&](size_t) {
         signalfd_siginfo si;
         if (read(sfd, &si, sizeof si) != sizeof si) return;
         if (si.ssi_signo == SIGUSR1) { load_choice(); dirty = true; sync_live(); }
-        else if (si.ssi_signo == SIGUSR2) sync_live();
+        else if (si.ssi_signo == SIGUSR2) { sync_live(); if (W > 0) warm_cache(W, H); }  // new files get their screen-size copy
         else running = false;
     });
     if (live_pid > 0) kill(live_pid, SIGTERM);
@@ -664,7 +695,7 @@ int daemon_main() {
 
 // ── picker ───────────────────────────────────────────────────────────────────
 std::vector<std::string> imgs, lists[3];  // imgs: the open tab's list (0 static, 1 live, 2 interactive)
-std::map<int, cairo_surface_t*> thumbs;
+std::map<std::string, cairo_surface_t*> thumbs;  // by item, kept across tabs; nullptr = unreadable
 int sel, scroll, grid_y0, tab;
 double tab_x[4], tab_y0;  // tab edges in the header, for clicks
 bool lock_pick;           // `nwall pick lock` / `nwall pick scene`: still images only, the choice goes to theme.conf
@@ -680,23 +711,106 @@ std::string display_name(const std::string& p) {
 const char* self_path;
 
 std::string thumb_file(const std::string& p) {
+    std::string k = is_scene(p) ? poster_path(p) : p;  // a scene's look is in its poster's name
     std::error_code ec;
-    auto t = fs::last_write_time(p, ec).time_since_epoch().count();
-    return cache_home() + "/" + cfg.thumbs + "/" + std::to_string(std::hash<std::string>{}(p + std::to_string(t))) + ".png";
+    auto t = fs::last_write_time(k, ec).time_since_epoch().count();
+    return cache_home() + "/" + cfg.thumbs + "/" + std::to_string(std::hash<std::string>{}(k + std::to_string(t))) + ".png";
 }
 
-cairo_surface_t* thumb_for(int i) {
-    if (auto it = thumbs.find(i); it != thumbs.end()) return it->second;
-    std::string tf = thumb_file(imgs[i]);
-    cairo_surface_t* s = load_image(tf);
-    // shortcut: the first open of the Live tab makes each poster in turn (~0.3 s a video), later opens use the cache.
-    std::string src = tab ? poster_for(imgs[i]) : imgs[i];
-    if (!s && !src.empty() && (s = to_cover(load_image(src, cfg.thumb_w), cfg.thumb_w, cfg.thumb_h))) {
-        std::error_code ec;
-        fs::create_directories(fs::path(tf).parent_path(), ec);
-        cairo_surface_write_to_png(s, tf.c_str());  // shortcut: cache never shrinks, ~50 KB per wallpaper
+// `nwall thumbs`: makes the thumbnails the picker asks for on stdin (one path a line), newest request first (what is
+// on screen now), and answers each path on stdout when its file is ready. A picture takes 0.1-0.25 s, a video's
+// poster ~0.3 s: off the picker's thread it stays responsive. It finishes what was asked even if the picker closed.
+void make_thumb(const std::string& p) {
+    std::string tf = thumb_file(p), src = has_ext(p, cfg.live_exts) || is_scene(p) ? poster_for(p) : p;
+    if (fs::exists(tf) || src.empty()) return;
+    cairo_surface_t* s = to_cover(load_image(src, cfg.thumb_w), cfg.thumb_w, cfg.thumb_h);
+    if (!s) return;
+    std::error_code ec;
+    fs::create_directories(fs::path(tf).parent_path(), ec);
+    std::string tmp = tf + ".tmp";
+    if (cairo_surface_write_to_png(s, tmp.c_str()) == CAIRO_STATUS_SUCCESS) fs::rename(tmp, tf, ec);  // shortcut: cache never shrinks, ~50 KB per wallpaper
+    cairo_surface_destroy(s);
+}
+
+int thumbs_main() {
+    signal(SIGPIPE, SIG_IGN);
+    setpriority(PRIO_PROCESS, 0, 10);
+    std::vector<std::string> todo;
+    std::string buf;
+    for (bool open = true;;) {
+        pollfd p{0, POLLIN, 0};
+        if (open && poll(&p, 1, todo.empty() ? -1 : 0) > 0) {  // take every waiting request before the next thumbnail
+            char b[4096];
+            ssize_t n = read(0, b, sizeof b);
+            if (n <= 0) open = false;
+            else buf.append(b, n);
+            for (size_t nl; (nl = buf.find('\n')) != std::string::npos; buf.erase(0, nl + 1)) todo.push_back(buf.substr(0, nl));
+            continue;
+        }
+        if (todo.empty()) { if (open) continue; return 0; }
+        std::string path = todo.back();
+        todo.pop_back();
+        make_thumb(path);
+        path += "\n";
+        (void)!write(1, path.data(), path.size());
     }
-    return thumbs[i] = s;
+}
+
+int worker_in = -1, worker_out = -1;  // pipes to and from `nwall thumbs`, started at the first missing thumbnail
+std::set<std::string> asked;          // sent to it, no answer yet
+std::string worker_buf;
+
+void ask_thumb(const std::string& p) {
+    if (asked.count(p)) return;
+    if (worker_in < 0) {
+        int in[2], out[2];
+        if (pipe2(in, O_CLOEXEC) < 0) return;
+        if (pipe2(out, O_CLOEXEC) < 0) { close(in[0]); close(in[1]); return; }
+        posix_spawn_file_actions_t fa;
+        posix_spawn_file_actions_init(&fa);
+        posix_spawn_file_actions_adddup2(&fa, in[0], 0);
+        posix_spawn_file_actions_adddup2(&fa, out[1], 1);
+        char* argv[] = {const_cast<char*>(self_path), const_cast<char*>("thumbs"), nullptr};
+        pid_t pid;
+        bool ok = posix_spawn(&pid, self_path, &fa, nullptr, argv, environ) == 0;
+        posix_spawn_file_actions_destroy(&fa);
+        close(in[0]);
+        close(out[1]);
+        if (!ok) { close(in[1]); close(out[0]); return; }
+        worker_in = in[1];
+        worker_out = out[0];
+    }
+    std::string line = p + "\n";
+    if (write(worker_in, line.data(), line.size()) == ssize_t(line.size())) asked.insert(p);
+}
+
+void worker_answer() {  // thumbnails that are ready: load them and redraw
+    char b[4096];
+    ssize_t n = read(worker_out, b, sizeof b);
+    if (n <= 0) {  // the worker died: forget what it owed, the next draw asks a new one
+        close(worker_out);
+        close(worker_in);
+        worker_in = worker_out = -1;
+        asked.clear();
+        worker_buf.clear();
+        return;
+    }
+    worker_buf.append(b, n);
+    for (size_t nl; (nl = worker_buf.find('\n')) != std::string::npos; worker_buf.erase(0, nl + 1)) {
+        std::string p = worker_buf.substr(0, nl);
+        asked.erase(p);
+        thumbs[p] = load_image(thumb_file(p));  // nullptr: unreadable, shown as an empty tile
+        dirty = true;
+    }
+}
+
+// The thumbnail when it is ready; nullptr while the worker makes it (an empty tile is drawn meanwhile).
+cairo_surface_t* thumb_for(int i) {
+    const std::string& p = imgs[i];
+    if (auto it = thumbs.find(p); it != thumbs.end()) return it->second;
+    if (cairo_surface_t* s = load_image(thumb_file(p))) return thumbs[p] = s;
+    ask_thumb(p);
+    return nullptr;
 }
 
 int panel_w() { return 2 * cfg.pad + cfg.cols * cfg.thumb_w + (cfg.cols - 1) * cfg.gap; }
@@ -817,8 +931,6 @@ void move_sel(int d) {
 }
 
 void open_tab(int t) {
-    for (auto& [i, sf] : thumbs) if (sf) cairo_surface_destroy(sf);
-    thumbs.clear();
     tab = t;
     imgs = lists[t];
     sel = scroll = 0;
@@ -911,6 +1023,7 @@ const wl_keyboard_listener kb_lis = {
 };
 
 double px, py;
+Wheel wheel;
 const wl_pointer_listener ptr_lis = {
     .enter = [](void*, wl_pointer*, uint32_t, wl_surface*, wl_fixed_t x, wl_fixed_t y) { px = wl_fixed_to_double(x) / S; py = wl_fixed_to_double(y) / S; },
     .leave = [](void*, wl_pointer*, uint32_t, wl_surface*) {},
@@ -924,10 +1037,10 @@ const wl_pointer_listener ptr_lis = {
         else choose(hit(px, py));
     },
     .axis = [](void*, wl_pointer*, uint32_t, uint32_t axis, wl_fixed_t v) {
-        if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL) move_sel(wl_fixed_to_double(v) > 0 ? cfg.cols : -cfg.cols);
+        if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL) if (int n = wheel.steps(wl_fixed_to_double(v), cfg.thumb_h + cfg.gap)) move_sel(n * cfg.cols);
     },
     .frame = [](void*, wl_pointer*) {},
-    .axis_source = [](void*, wl_pointer*, uint32_t) {},
+    .axis_source = [](void*, wl_pointer*, uint32_t s) { wheel.source(s); },
     .axis_stop = [](void*, wl_pointer*, uint32_t, uint32_t) {},
     .axis_discrete = [](void*, wl_pointer*, uint32_t, int32_t) {},
     .axis_value120 = [](void*, wl_pointer*, uint32_t, int32_t) {},
@@ -977,7 +1090,10 @@ int picker_main(bool lock, bool scene) {
     wl_surface_commit(surf);
 
     rep_fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
-    run_loop(rep_fd, draw_picker, [] {
+    pid_t daemon = 0;
+    if (lock_held("nwall.lock", &daemon) && daemon > 0) kill(daemon, SIGUSR2);  // screen-size copies of new wallpapers, before one is chosen
+    run_loop({&rep_fd, &worker_out}, draw_picker, [](size_t i) {
+        if (i == 1) { worker_answer(); return; }
         uint64_t n = 0;
         (void)!read(rep_fd, &n, sizeof n);
         for (uint64_t k = 0; k < n && rep_key && running; k++) handle_key(rep_key);
@@ -1065,6 +1181,7 @@ int main(int argc, char** argv) {
     std::string sub = argc > 2 ? argv[2] : "";
     if (cmd == "pick") return picker_main(sub == "lock", sub == "scene");
     if (cmd == "cache" && argc > 3) return cache_main(atoi(argv[2]), atoi(argv[3]));
+    if (cmd == "thumbs") { load_theme(); return thumbs_main(); }
     if (cmd == "--selftest") { selftest(); return 0; }
     fprintf(stderr, "usage: nwall [set FILE | pick]\n");
     return 2;

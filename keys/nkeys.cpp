@@ -6,6 +6,7 @@
 #include <wayland-client.h>
 #include <xkbcommon/xkbcommon.h>
 #include "shm.hpp"
+#include "wheel.hpp"
 #include "font.hpp"
 #include "theme.hpp"
 #define namespace namespace_  // the generated header uses a C++ keyword as a parameter name
@@ -471,6 +472,7 @@ const wl_keyboard_listener kb_lis = {
 
 double ptr_x, ptr_y;
 
+Wheel wheel;
 const wl_pointer_listener ptr_lis = {
     .enter = [](void*, wl_pointer*, uint32_t, wl_surface*, wl_fixed_t x, wl_fixed_t y) { ptr_x = wl_fixed_to_double(x) / S; ptr_y = wl_fixed_to_double(y) / S; },
     .leave = [](void*, wl_pointer*, uint32_t, wl_surface*) {},
@@ -480,10 +482,10 @@ const wl_pointer_listener ptr_lis = {
         if (st == WL_POINTER_BUTTON_STATE_PRESSED && button == BTN_LEFT && outside) running = false;
     },
     .axis = [](void*, wl_pointer*, uint32_t, uint32_t axis, wl_fixed_t v) {
-        if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL) scroll_by(wl_fixed_to_double(v) > 0 ? cfg.scroll_step : -cfg.scroll_step);
+        if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL) scroll_by(wheel.pixels(wl_fixed_to_double(v), cfg.scroll_step));
     },
     .frame = [](void*, wl_pointer*) {},
-    .axis_source = [](void*, wl_pointer*, uint32_t) {},
+    .axis_source = [](void*, wl_pointer*, uint32_t s) { wheel.source(s); },
     .axis_stop = [](void*, wl_pointer*, uint32_t, uint32_t) {},
     .axis_discrete = [](void*, wl_pointer*, uint32_t, int32_t) {},
     .axis_value120 = [](void*, wl_pointer*, uint32_t, int32_t) {},

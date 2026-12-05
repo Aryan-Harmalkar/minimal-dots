@@ -8,6 +8,7 @@
 #include <xkbcommon/xkbcommon.h>
 #include "icons.hpp"
 #include "shm.hpp"
+#include "wheel.hpp"
 #include "font.hpp"
 #include "theme.hpp"
 #define namespace namespace_  // the generated header uses a C++ keyword as a parameter name
@@ -122,8 +123,10 @@ struct Calc {
         ws();
         size_t start = i;
         while (i < s.size() && (std::isdigit((unsigned char)s[i]) || s[i] == '.')) i++;
-        if (start == i) { ok = false; return 0; }
-        return std::stod(s.substr(start, i - start));
+        char* end = nullptr;
+        double v = std::strtod(s.c_str() + start, &end);  // stod would throw on "." and crash the launcher
+        if (start == i || end != s.c_str() + i) ok = false;
+        return v;
     }
     double unary() { if (eat('-')) return -unary(); if (eat('+')) return unary(); return primary(); }
     double power() { double b = unary(); return eat('^') ? std::pow(b, power()) : b; }
@@ -572,6 +575,7 @@ int row_at(double y) {
 
 double ptr_y;
 
+Wheel wheel;
 const wl_pointer_listener ptr_lis = {
     .enter = [](void*, wl_pointer*, uint32_t, wl_surface*, wl_fixed_t, wl_fixed_t y) { ptr_y = wl_fixed_to_double(y) / S; },
     .leave = [](void*, wl_pointer*, uint32_t, wl_surface*) {},
@@ -584,10 +588,10 @@ const wl_pointer_listener ptr_lis = {
         if (st == WL_POINTER_BUTTON_STATE_PRESSED && button == BTN_LEFT) activate(row_at(ptr_y));
     },
     .axis = [](void*, wl_pointer*, uint32_t, uint32_t axis, wl_fixed_t v) {
-        if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL) move_sel(wl_fixed_to_double(v) > 0 ? 1 : -1);
+        if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL) if (int n = wheel.steps(wl_fixed_to_double(v), cfg.row_h)) move_sel(n);
     },
     .frame = [](void*, wl_pointer*) {},
-    .axis_source = [](void*, wl_pointer*, uint32_t) {},
+    .axis_source = [](void*, wl_pointer*, uint32_t s) { wheel.source(s); },
     .axis_stop = [](void*, wl_pointer*, uint32_t, uint32_t) {},
     .axis_discrete = [](void*, wl_pointer*, uint32_t, int32_t) {},
     .axis_value120 = [](void*, wl_pointer*, uint32_t, int32_t) {},
@@ -662,6 +666,8 @@ void selftest() {
     refilter();
     assert(results.size() == 1 && results[0].app == 1);  // keyword substring still finds it
     apps.clear();
+    assert(!calculate("1+.") && !calculate("2..5*2") && calculate("2+3") == "5" && calculate(".5*4") == "2");
+    assert(!calculate("9" + std::string(400, '9') + "+1"));  // too big: no result, no crash
     puts("selftest ok");
 }
 
