@@ -188,12 +188,13 @@ Build: `cd wallpaper && make && make test && make install`.
 - `nwall pick lock`: the same picker with still images only; the choice becomes the lock / login screen wallpaper.
 - Every wallpaper change animates with a random transition from the pool chosen in Settings > Wallpaper (19: fade,
   slides, covers, circle, diamond, clock, doors, wipes, blinds, checker, dissolve, zoom in / out), never the same twice;
-  length there too. Frames follow the display's refresh. Screen-size JPEGs in `$XDG_CACHE_HOME/nwall/screen` make the
-  switch start at once; a low-priority `nwall cache` process fills them after start.
+  length there too. Frames follow the display's refresh, up to ~60 fps. Screen-size JPEGs in `$XDG_CACHE_HOME/nwall/screen`
+  make the switch start at once; a low-priority `nwall cache` process fills them after start and each time the picker opens.
 - `nwall` (started by niri) draws `~/.local/state/nwall/current` on the background layer, then idles; also shown
   behind the overview. First run picks a random image.
 - `Mod+T` opens the picker (thumbnail grid of `cfg.dirs`: ~/Pictures/Wallpapers, ~/Wallpapers). Arrows/hjkl,
-  Enter or click sets it, Esc / Mod+T closes. Thumbnails cached in `~/.cache/nwall/thumbs`.
+  Enter or click sets it, Esc / Mod+T closes. Thumbnails cached in `~/.cache/nwall/thumbs`; missing ones are made by a
+  background `nwall thumbs` process (empty tiles fill in as they are ready), so new wallpapers never freeze the picker.
 - `nwall set FILE` switches from scripts.
 - Live wallpapers: the picker's Live tab (Tab or click switches) lists videos (mp4, webm, mkv, mov, gif) in
   `cfg.live_dirs` (~/Videos/Wallpapers, ~/Pictures/Wallpapers/Live). Choosing one makes a still frame (poster, cached in
