@@ -198,6 +198,7 @@ struct Config {
     std::string bt_settings_cmd = "blueman-manager";
     int bt_pair_window_s = 60;   // only pairings you started in the popup this recently are accepted
     int bt_reread_ms = 300;      // at most this often re-read BlueZ while signals pour in (scanning)
+    int bt_autoconnect_ms = 3000;  // a speaker that connected by itself with no audio this long: connect it from here
     // volume/brightness OSD
     int osd_w = 280, osd_h = 44, osd_bottom = 96;  // size, gap to the screen bottom
     int osd_pad = 16, osd_bar_h = 6, osd_gap = 12;
@@ -1408,6 +1409,7 @@ constexpr const char* NOTIF_OWN = "org.niridots.Notifications";
 struct BtDev {
     std::string path, name, icon;
     bool paired = false, connected = false, trusted = false;
+    bool audio = false, audio_on = false;  // plays audio (A2DP sink); an audio stream is set up now
     int rssi = -1000, battery = -1;
     bool operator==(const BtDev&) const = default;
 };
@@ -1441,16 +1443,20 @@ template <class T> T prop(const std::map<std::string, sdbus::Variant>& m, const 
     return it != m.end() && it->second.containsValueOfType<T>() ? it->second.get<T>() : def;
 }
 
+void bt_autoconnect_later(const std::string& path);
+
 void read_bt() {
     bt_last_read = mono_ms();
     bt_stale = false;
     std::vector<BtDev> v;
     std::string adapter;
     bool powered = false;
+    std::vector<std::string> transports;  // audio streams: /org/bluez/hci0/dev_XX/sep1/fd0
     try {
         Managed objs;
         bluez_root->callMethod("GetManagedObjects").onInterface("org.freedesktop.DBus.ObjectManager").storeResultsTo(objs);
         for (auto& [path, ifs] : objs) {
+            if (ifs.count("org.bluez.MediaTransport1")) transports.push_back(path);
             if (auto a = ifs.find("org.bluez.Adapter1"); a != ifs.end() && adapter.empty()) {
                 adapter = path;
                 powered = prop(a->second, "Powered", false);
@@ -1461,6 +1467,8 @@ void read_bt() {
             b.paired = prop(d->second, "Paired", false);
             b.connected = prop(d->second, "Connected", false);
             b.trusted = prop(d->second, "Trusted", false);
+            auto uuids = prop<std::vector<std::string>>(d->second, "UUIDs", {});
+            b.audio = std::find(uuids.begin(), uuids.end(), "0000110b-0000-1000-8000-00805f9b34fb") != uuids.end();
             b.rssi = prop<int16_t>(d->second, "RSSI", -1000);
             if (auto bat = ifs.find("org.bluez.Battery1"); bat != ifs.end()) b.battery = prop<uint8_t>(bat->second, "Percentage", 255);
             if (b.battery == 255) b.battery = -1;
@@ -1468,12 +1476,20 @@ void read_bt() {
             if (b.paired || (named && b.rssi > -1000)) v.push_back(b);
         }
     } catch (const sdbus::Error&) {}  // bluetoothd not running: no module
+    for (auto& b : v)  // a device's stream objects come after it in the list
+        for (auto& t : transports) b.audio_on = b.audio_on || t.rfind(b.path + "/", 0) == 0;
     std::sort(v.begin(), v.end(), [](auto& a, auto& b) {
         if (a.connected != b.connected) return a.connected;
         if (a.paired != b.paired) return a.paired;
         return a.rssi > b.rssi;
     });
     if (v.size() > size_t(cfg.bt_rows)) v.resize(cfg.bt_rows);
+    for (auto& b : v) {  // just connected without audio (or already so when the bar started)
+        if (!b.connected || !b.paired || !b.audio || b.audio_on || bt_busy.count(b.path)) continue;
+        bool was = false;
+        for (auto& o : bt_devs) if (o.path == b.path) was = o.connected;
+        if (!was) bt_autoconnect_later(b.path);
+    }
     set(bt_adapter, adapter);
     set(bt_powered, powered);
     set(bt_devs, v);
@@ -1511,6 +1527,28 @@ void bt_call(const std::string& path, const char* method, std::function<void()> 
                 dirty = true;
             });
     } catch (const sdbus::Error& e) { bt_busy.erase(path); fprintf(stderr, "nbar: bluetooth %s: %s\n", method, e.what()); }
+}
+
+// Some speakers reconnect by themselves but ask for their call channel before the link is
+// encrypted; the kernel refuses it ("security block") and they never retry: "Connected", but no sound. Connecting
+// from this side works, as a phone does. The device gets bt_autoconnect_ms to manage on its own first.
+pa_time_event* bt_auto_timer;
+std::string bt_auto_path;
+void bt_autoconnect_later(const std::string& path) {
+    bt_auto_path = path;
+    timeval tv;
+    gettimeofday(&tv, nullptr);
+    tv.tv_usec += cfg.bt_autoconnect_ms * 1000L;
+    tv.tv_sec += tv.tv_usec / 1000000;
+    tv.tv_usec %= 1000000;
+    if (bt_auto_timer) { api->time_restart(bt_auto_timer, &tv); return; }
+    bt_auto_timer = api->time_new(api, &tv, [](pa_mainloop_api* a, pa_time_event* e, const timeval*, void*) {
+        a->time_free(e);
+        bt_auto_timer = nullptr;
+        read_bt();
+        for (auto& b : bt_devs)
+            if (b.path == bt_auto_path && b.connected && !b.audio_on && !bt_busy.count(b.path)) bt_call(b.path, "Connect");
+    }, nullptr);
 }
 
 void bt_trust(const std::string& path) {  // a trusted device reconnects on its own: BlueZ no longer asks the agent
