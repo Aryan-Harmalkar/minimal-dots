@@ -104,9 +104,11 @@ Rectangle {
 
     Rectangle {
         id: field
-        width: root.fieldW * root.uiScale; height: root.fieldH * root.uiScale; radius: height / 2
+        // grows with big text, like the C++ programs (a fixed height would cut the placeholder)
+        width: Math.max(root.fieldW * root.uiScale, root.px(root.textPt) * 16)
+        height: Math.max(root.fieldH * root.uiScale, root.px(root.textPt) * 2.2); radius: height / 2
         anchors.horizontalCenter: parent.horizontalCenter
-        y: parent.height / 2 + (root.fieldOffset - root.fieldH / 2) * root.uiScale
+        y: parent.height / 2 + root.fieldOffset * root.uiScale - height / 2
         color: root.cSurface
         border.width: root.lineW * root.uiScale
         border.color: root.failed ? root.cWarn : root.checking ? root.cAccent : root.cBorder
