@@ -557,7 +557,7 @@ int play_main(const std::string& file, bool asleep) {
         if (want_start && !mpv && !player_start()) break;
         int timeout = -1;
         if (scene_on && !paused_for && !frame_pending) {  // scenes animate on their own, at scfg.fps
-            int64_t due = scene_last + 1000 / scfg.fps[scene.kind], now = mono_ms();
+            int64_t due = scene_last + 1000 / scfg.fps, now = mono_ms();
             if (now >= due) render();
             else timeout = int(due - now);
         }
@@ -629,7 +629,7 @@ int scene_poster(const std::string& name, const std::string& out) {
     rgbf(pal.accent, in.accent);
     rgbf(pal.background, in.bg);
     sc.click(w / 2.0, h / 2.0, 0);  // a ripple / burst caught mid-way
-    for (int i = 0; i < cfg.poster_steps; i++) sc.draw(w, h, in, 1.0 / scfg.fps[sc.kind]);
+    for (int i = 0; i < cfg.poster_steps; i++) sc.draw(w, h, in, 1.0 / scfg.fps);
     std::vector<unsigned char> px(size_t(w) * h * 4);
     glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
     tjhandle tj = tj3Init(TJINIT_COMPRESS);

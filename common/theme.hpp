@@ -55,6 +55,7 @@ struct Theme {
     std::vector<std::string> wall_fx;      // wallpaper transitions picked from at random; empty = all
     bool wall_fx_none = false;             // the user switched every transition off: change instantly
     int wall_fx_ms = 700;                  // transition length
+    int slideshow_min = 0;                 // a new still wallpaper every this many minutes; 0 = off (nwall)
     // live (video) wallpaper, played by nlive
     bool live_enabled = true;
     std::string live_pause = "maximized";  // never | maximized | any: pause while a window covers the screen / any is open
@@ -191,6 +192,7 @@ inline void load_theme() {
             }
         }
         else if (k == "wallpaper.transition_ms") theme.wall_fx_ms = std::clamp(atoi(v.c_str()), 100, 3000);
+        else if (k == "wallpaper.slideshow") theme.slideshow_min = std::clamp(atoi(v.c_str()), 0, 24 * 60);
         else if (k == "live.enabled") theme.live_enabled = yes(v);
         else if (k == "live.pause") theme.live_pause = v;
         else if (k == "live.pause_on_battery") theme.live_pause_battery = yes(v);
@@ -299,7 +301,8 @@ inline bool save_theme() {
     else if (theme.wall_fx.empty()) o << "all";
     else for (size_t i = 0; i < theme.wall_fx.size(); i++) o << (i ? "," : "") << theme.wall_fx[i];
     o << "   # all | none | comma list\n"
-      << "wallpaper.transition_ms = " << theme.wall_fx_ms << "\n\n"
+      << "wallpaper.transition_ms = " << theme.wall_fx_ms << "\n"
+      << "wallpaper.slideshow = " << theme.slideshow_min << "   # minutes between still wallpapers, 0 = off\n\n"
       << "live.enabled = " << (theme.live_enabled ? "true" : "false") << "\n"
       << "live.pause = " << theme.live_pause << "   # never | maximized | any\n"
       << "live.pause_on_battery = " << (theme.live_pause_battery ? "true" : "false") << "\n"

@@ -52,8 +52,10 @@ namespace fs = std::filesystem;
 // ── config: every text, text size and pixel size lives here (colours: common/theme.hpp) ──
 struct Strings {
     std::string title = "Wallpapers", lock_title = "Lock screen wallpaper", scene_title = "Picture for rain / petals", empty = "No images in the wallpaper folders", empty_live = "No videos in the live wallpaper folders";
-    std::string scene_titles[SCENE_COUNT] = {"Ripples", "Particles", "Aurora", "Fluid", "Rain on glass", "Petals"};  // same order as scene_names
+    std::vector<std::string> scene_titles = {};  // same order as scene_names (scenes.hpp)
+    std::string empty_scenes = "No interactive wallpapers yet";
     std::string tabs[3] = {"Static", "Live", "Interactive"}, live_off = "Live wallpapers are off in Settings > Wallpaper", sep = "  ·  ";
+    std::string slideshow = "󰒝 Slideshow", slide_opts[5] = {"Off", "5m", "15m", "30m", "1h"};  // picker footer, Static tab
 } txt;
 
 struct Config {
@@ -87,6 +89,8 @@ struct Config {
     int blinds = 12;          // blinds transition: strip count
     int sel_w = 2, line_w = 1, mark = 8;  // selection border, panel border, current-wallpaper dot
     double tab_pt = 10;
+    int slide_min[5] = {0, 5, 15, 30, 60};  // minutes behind txt.slide_opts
+    int slide_gap = 10;                      // between the slideshow label and its choices
     int tab_pad = 12, tab_h = 26, tab_radius = 8;
 } cfg;
 
@@ -643,6 +647,36 @@ void load_choice() {
     write_current(wall_path);
 }
 
+// Slideshow (theme wallpaper.slideshow): a new still every N minutes, all of them in a shuffled round before any repeats.
+// It rests while a live or interactive wallpaper is chosen, and picks up again when a still is.
+int slide_fd = -1, slide_armed = -1;
+std::vector<std::string> slide_deck;  // stills left in this round
+
+void arm_slideshow() {
+    if (theme.slideshow_min == slide_armed) return;  // unchanged: keep the running countdown
+    slide_armed = theme.slideshow_min;
+    itimerspec t{};
+    if (slide_armed > 0) t.it_value = t.it_interval = {slide_armed * 60L, 0};
+    timerfd_settime(slide_fd, 0, &t, nullptr);
+}
+
+void slideshow_next() {
+    if (!read_live().empty()) return;
+    for (int tries = 0; tries < 2; tries++) {
+        if (slide_deck.empty()) {
+            slide_deck = list_images();
+            std::shuffle(slide_deck.begin(), slide_deck.end(), anim_rng);
+        }
+        while (!slide_deck.empty()) {
+            std::string next = slide_deck.back();
+            slide_deck.pop_back();
+            if (next == wall_path) continue;
+            set_wallpaper(next, self_path);  // we hold the lock, so this signals ourselves: the usual SIGUSR1 redraw
+            return;
+        }
+    }
+}
+
 // nlive plays the video above our still; it dies with us (PR_SET_PDEATHSIG).
 pid_t live_pid;
 std::string live_playing, live_image;  // the picture under a rain / petals scene when it started
@@ -687,13 +721,20 @@ int daemon_main() {
     wl_surface_commit(surf);
     wl_display_roundtrip(dpy);  // our surface first, so nlive's stacks above it
     sync_live();
+    slide_fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
+    arm_slideshow();
 
     // shortcut: one surface on the compositor's chosen output at scale 1, add per-output surfaces for multi-monitor/HiDPI
-    run_loop({&sfd}, draw_wallpaper, [&](size_t) {
+    run_loop({&sfd, &slide_fd}, draw_wallpaper, [&](size_t i) {
+        if (i == 1) {
+            uint64_t n;
+            if (read(slide_fd, &n, sizeof n) == sizeof n) slideshow_next();
+            return;
+        }
         signalfd_siginfo si;
         if (read(sfd, &si, sizeof si) != sizeof si) return;
         if (si.ssi_signo == SIGUSR1) { load_choice(); dirty = true; sync_live(); }
-        else if (si.ssi_signo == SIGUSR2) { sync_live(); if (W > 0) warm_cache(W, H); }  // new files get their screen-size copy
+        else if (si.ssi_signo == SIGUSR2) { sync_live(); arm_slideshow(); if (W > 0) warm_cache(W, H); }  // new files get their screen-size copy
         else running = false;
     });
     if (live_pid > 0) kill(live_pid, SIGTERM);
@@ -705,13 +746,14 @@ std::vector<std::string> imgs, lists[3];  // imgs: the open tab's list (0 static
 std::map<std::string, cairo_surface_t*> thumbs;  // by item, kept across tabs; nullptr = unreadable
 int sel, scroll, grid_y0, tab;
 double tab_x[4], tab_y0;  // tab edges in the header, for clicks
+double slide_x[6], slide_y0 = -1;  // slideshow choices in the footer (Static tab), for clicks
 bool lock_pick;           // `nwall pick lock` / `nwall pick scene`: still images only, the choice goes to theme.conf
 bool scene_pick;          // `nwall pick scene`: to scene.image instead of lock.wallpaper
 int ntabs = 3;
 std::string current, current_live;
 
 std::string display_name(const std::string& p) {
-    for (int i = 0; i < SCENE_COUNT; i++) if (p == scene_prefix + scene_names[i]) return txt.scene_titles[i];
+    for (size_t i = 0; i < scene_names.size() && i < txt.scene_titles.size(); i++) if (p == scene_prefix + scene_names[i]) return txt.scene_titles[i];
     return fs::path(p).filename().string();
 }
 
@@ -874,7 +916,7 @@ void paint_picker(cairo_t* cr) {
     grid_y0 = p + cfg.header_h;
     if (imgs.empty()) {
         set_font(L, cfg.name_pt);
-        pango_layout_set_text(L, (tab ? txt.empty_live : txt.empty).c_str(), -1);
+        pango_layout_set_text(L, (tab == 2 ? txt.empty_scenes : tab ? txt.empty_live : txt.empty).c_str(), -1);
         rgb(cr, pal.muted);
         cairo_move_to(cr, p, grid_y0);
         pango_cairo_show_layout(cr, L);
@@ -903,11 +945,43 @@ void paint_picker(cairo_t* cr) {
                 cairo_stroke(cr);
             }
         }
+    double foot_r = W - p;  // the name stops here
+    slide_y0 = -1;
+    if (tab == 0 && !lock_pick) {  // slideshow: label, then Off 5m 15m 30m 1h, right-aligned; the chosen one filled
+        set_font(L, cfg.tab_pt, true);
+        double ws[5], total = 0;
+        for (int i = 0; i < 5; i++) {
+            pango_layout_set_text(L, txt.slide_opts[i].c_str(), -1);
+            pango_layout_get_pixel_size(L, &tw, &th);
+            ws[i] = tw + 2 * cfg.tab_pad;
+            total += ws[i];
+        }
+        slide_x[0] = W - p - total;
+        for (int i = 0; i < 5; i++) slide_x[i + 1] = slide_x[i] + ws[i];
+        slide_y0 = H - p - cfg.footer_h + (cfg.footer_h - cfg.tab_h) / 2.0;
+        for (int i = 0; i < 5; i++) {
+            bool on = theme.slideshow_min == cfg.slide_min[i];
+            if (on) { round_rect(cr, slide_x[i], slide_y0, ws[i], cfg.tab_h, cfg.tab_radius); rgb(cr, pal.accent); cairo_fill(cr); }
+            pango_layout_set_text(L, txt.slide_opts[i].c_str(), -1);
+            pango_layout_get_pixel_size(L, &tw, &th);
+            rgb(cr, on ? pal.surface : pal.muted);
+            cairo_move_to(cr, slide_x[i] + cfg.tab_pad, slide_y0 + (cfg.tab_h - th) / 2.0);
+            pango_cairo_show_layout(cr, L);
+        }
+        set_font(L, cfg.name_pt);
+        pango_layout_set_text(L, txt.slideshow.c_str(), -1);
+        pango_layout_get_pixel_size(L, &tw, &th);
+        foot_r = slide_x[0] - cfg.slide_gap - tw;
+        rgb(cr, pal.text);
+        cairo_move_to(cr, foot_r, H - p - cfg.footer_h + (cfg.footer_h - th) / 2.0);
+        pango_cairo_show_layout(cr, L);
+        foot_r -= 2 * cfg.slide_gap;
+    }
     std::string foot = sel < int(imgs.size()) ? display_name(imgs[sel]) : "";
     if (tab && !theme.live_enabled) foot += (foot.empty() ? "" : txt.sep) + txt.live_off;
     if (!foot.empty()) {
         set_font(L, cfg.name_pt);
-        pango_layout_set_width(L, (W - 2 * p) * PANGO_SCALE);
+        pango_layout_set_width(L, std::max(1.0, foot_r - p) * PANGO_SCALE);
         pango_layout_set_text(L, foot.c_str(), -1);
         pango_layout_get_pixel_size(L, &tw, &th);
         rgb(cr, pal.muted);
@@ -1048,6 +1122,15 @@ const wl_pointer_listener ptr_lis = {
     .button = [](void*, wl_pointer*, uint32_t, uint32_t, uint32_t button, uint32_t st) {
         if (st != WL_POINTER_BUTTON_STATE_PRESSED || button != BTN_LEFT) return;
         if (py >= tab_y0 && py <= tab_y0 + cfg.tab_h && px >= tab_x[0] && px <= tab_x[ntabs]) open_tab(px >= tab_x[2] ? 2 : px >= tab_x[1]);
+        else if (slide_y0 >= 0 && py >= slide_y0 && py <= slide_y0 + cfg.tab_h && px >= slide_x[0] && px <= slide_x[5]) {
+            int i = 0;
+            while (i < 4 && px > slide_x[i + 1]) i++;
+            theme.slideshow_min = cfg.slide_min[i];
+            save_theme();
+            pid_t daemon = 0;
+            if (lock_held("nwall.lock", &daemon) && daemon > 0) kill(daemon, SIGUSR2);  // starts / changes / stops the timer
+            dirty = true;
+        }
         else choose(hit(px, py));
     },
     .axis = [](void*, wl_pointer*, uint32_t, uint32_t axis, wl_fixed_t v) {
@@ -1140,7 +1223,7 @@ void selftest() {
     lists[2] = {"scene:ripples", "scene:aurora"};
     current_live = "scene:aurora";
     open_tab(2);
-    assert(sel == 1 && display_name(imgs[1]) == "Aurora" && display_name("/x/y.mp4") == "y.mp4");
+    assert(sel == 1 && display_name("/x/y.mp4") == "y.mp4");
     cairo_surface_t* t = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 100, 100);  // 70 % grey, 30 % orange
     cairo_t* c = cairo_create(t);
     cairo_set_source_rgb(c, 0.5, 0.5, 0.5);
