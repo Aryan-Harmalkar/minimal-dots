@@ -594,10 +594,12 @@ void warm_cache(int w, int h) {
     posix_spawnattr_destroy(&a);
 }
 
+bool walled = true;  // false while battery saver max shows no wallpaper (plain background colour)
+
 void draw_wallpaper() {
     dirty = false;
     if (anim_to) { anim_step(); return; }
-    cairo_surface_t* img = decode_cover(wall_path, W, H, true);
+    cairo_surface_t* img = walled ? decode_cover(wall_path, W, H, true) : nullptr;
     static bool warmed;
     if (!warmed && W > 0) { warmed = true; warm_cache(W, H); }
     load_theme();  // the switch may have changed since we started
@@ -627,7 +629,7 @@ void draw_wallpaper() {
     cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)next.data, CAIRO_FORMAT_ARGB32, W, H, W * 4);
     cairo_t* cr = cairo_create(cs);
     if (img) cairo_set_source_surface(cr, img, 0, 0);
-    else rgb(cr, pal.surface);  // unreadable file: plain background
+    else rgb(cr, walled ? pal.surface : pal.background);  // unreadable file / battery saver: plain background
     cairo_paint(cr);
     cairo_destroy(cr);
     cairo_surface_destroy(cs);
@@ -661,7 +663,7 @@ void arm_slideshow() {
 }
 
 void slideshow_next() {
-    if (!read_live().empty()) return;
+    if (!read_live().empty() || !walled) return;
     for (int tries = 0; tries < 2; tries++) {
         if (slide_deck.empty()) {
             slide_deck = list_images();
@@ -683,7 +685,8 @@ std::string live_playing, live_image;  // the picture under a rain / petals scen
 
 void sync_live() {
     load_theme();
-    std::string want = theme.live_enabled ? read_live() : "";
+    bool saver = saver_does("wallpaper") || saver_does("nowall");  // battery saver: the still (or nothing) instead
+    std::string want = theme.live_enabled && !saver ? read_live() : "";
     if (!want.empty() && !is_scene(want) && !fs::is_regular_file(want)) want.clear();
     std::string image = is_scene(want) && scene_uses_image(scene_kind(want)) ? scene_image_path() : "";
     if (live_pid > 0 && (want != live_playing || image != live_image || kill(live_pid, 0) != 0)) { kill(live_pid, SIGTERM); live_pid = 0; }
@@ -723,6 +726,7 @@ int daemon_main() {
     sync_live();
     slide_fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
     arm_slideshow();
+    walled = !saver_does("nowall");
 
     // shortcut: one surface on the compositor's chosen output at scale 1, add per-output surfaces for multi-monitor/HiDPI
     run_loop({&sfd, &slide_fd}, draw_wallpaper, [&](size_t i) {
@@ -734,7 +738,12 @@ int daemon_main() {
         signalfd_siginfo si;
         if (read(sfd, &si, sizeof si) != sizeof si) return;
         if (si.ssi_signo == SIGUSR1) { load_choice(); dirty = true; sync_live(); }
-        else if (si.ssi_signo == SIGUSR2) { sync_live(); arm_slideshow(); if (W > 0) warm_cache(W, H); }  // new files get their screen-size copy
+        else if (si.ssi_signo == SIGUSR2) {  // live settings, battery saver, picker open (new files get their screen-size copy)
+            sync_live();
+            arm_slideshow();
+            if (walled == saver_does("nowall")) { walled = !walled; dirty = true; }
+            if (W > 0) warm_cache(W, H);
+        }
         else running = false;
     });
     if (live_pid > 0) kill(live_pid, SIGTERM);

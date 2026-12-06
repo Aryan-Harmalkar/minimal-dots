@@ -109,7 +109,12 @@ int main() {
         ext_idle_notification_v1_add_listener(n, lis, nullptr);
     };
     auto arm_idle = [&] { arm(idle, theme.idle_lock_min, &idle_lis); };
-    auto arm_screen = [&] { arm(screen, theme.idle_screen_off_min, &screen_lis); };
+    // battery saver: the screen goes off sooner (its minutes, if yours are longer or never)
+    auto screen_min = [] {
+        int m = theme.idle_screen_off_min, cap = theme.saver >= 2 ? theme.saver_idle_max : theme.saver_idle_medium;
+        return saver_does("idle") && (m <= 0 || m > cap) ? cap : m;
+    };
+    auto arm_screen = [&] { arm(screen, screen_min(), &screen_lis); };
     arm_idle();
     arm_screen();
     int theme_fd = watch_theme();
@@ -171,11 +176,11 @@ int main() {
             arm_screen();
         }
         if ((fds[3].revents & POLLIN) && theme_changed(theme_fd)) {
-            int old_min = theme.idle_lock_min, old_screen = theme.idle_screen_off_min;
+            int old_min = theme.idle_lock_min, old_screen = screen_min();
             bool old_sleep = theme.lock_on_sleep;
             load_theme();
             if (theme.idle_lock_min != old_min) arm_idle();
-            if (theme.idle_screen_off_min != old_screen) arm_screen();
+            if (screen_min() != old_screen) arm_screen();
             if (theme.lock_on_sleep != old_sleep && mgr) inhibit();
         }
     }

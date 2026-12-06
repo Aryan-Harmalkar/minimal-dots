@@ -87,6 +87,7 @@ struct Strings {
     std::string bt_busy = "Connecting…", bt_paired = "Paired", bt_battery = "󰥉 %d%%", bt_settings = "󰒓  Bluetooth settings";
     std::map<std::string, std::string> bt_icons = {{"audio-headset", "󰋋"}, {"audio-headphones", "󰋋"}, {"audio-card", "󰓃"},
         {"input-mouse", "󰍽"}, {"input-keyboard", "󰌌"}, {"input-gaming", "󰊴"}, {"phone", "󰏲"}, {"computer", "󰌢"}};
+    std::string t_saver = "Battery saver", saver_icon = "󰌪", saver_levels[3] = {"Off", "Medium", "Max"};
     std::string tray = "󰀻", tray_title = "Background apps", tray_none = "No background apps", tray_open = "Open", tray_quit = "Quit";
     std::string tray_more = "󰅂", tray_less = "󰅀", tray_check = "󰄬";
     std::vector<std::string> tray_quit_words = {"quit", "exit"}, tray_open_words = {"open", "show", "restore"};  // menu labels
@@ -225,6 +226,9 @@ struct Config {
     int bat_sticky_from = 10;        // notifications at or below this stay until dismissed
     std::string idle_daemon = "nidle";  // paused (SIGUSR1) / resumed (SIGUSR2) by game mode
     int session_settle_ms = 5000;  // after restoring Bluetooth / power profile, wait this long before tracking changes
+    std::string saver_file = "nbar-saver";  // in $XDG_RUNTIME_DIR while the battery saver is on: what to restore
+    int saver_tick_s = 60;                    // max's minimal bar redraws this often
+    std::string wall_daemon = "nwall";       // told (SIGUSR2) when the battery saver changes
     std::string game_file = "nbar-game";  // in $XDG_RUNTIME_DIR while game mode is on: what to restore
     int bri_min = 1;                 // % floor so the screen never goes black
     std::string settings_cmd = "nm-connection-editor";
@@ -626,6 +630,7 @@ void check_battery() {
 
 // ── screen time: the focused app per day, from niri's window events ─────────
 std::map<uint64_t, std::string> win_app;  // window id -> app id
+std::map<uint64_t, int> win_pid;          // window id -> pid (battery saver: apps with a window are never paused)
 std::string st_app, st_day, st_total_text;  // app being counted (empty: none), date of st_today, bar text
 int64_t st_since;                           // monotonic ms the current stretch began: suspend never counts
 bool st_idle, st_changed;
@@ -967,11 +972,13 @@ void niri_event(const std::string& line) {
             dirty = true;
         } else if (j.contains("WindowsChanged")) {
             win_app.clear();
+            win_pid.clear();
             bool any = false;
             std::string focused;
             for (auto& w : j["WindowsChanged"]["windows"]) {
                 std::string a = w["app_id"].is_string() ? w["app_id"].get<std::string>() : "";
                 win_app[w["id"]] = a;
+                if (w["pid"].is_number()) win_pid[w["id"]] = w["pid"];
                 if (w["is_focused"].get<bool>()) { any = true; focused = a; }
             }
             st_focus(focused, any);
@@ -979,9 +986,11 @@ void niri_event(const std::string& line) {
             auto& w = j["WindowOpenedOrChanged"]["window"];
             std::string a = w["app_id"].is_string() ? w["app_id"].get<std::string>() : "";
             win_app[w["id"]] = a;
+            if (w["pid"].is_number()) win_pid[w["id"]] = w["pid"];
             if (w["is_focused"].get<bool>() && app_label(a) != st_app) st_focus(a, true);
         } else if (j.contains("WindowClosed")) {
             win_app.erase(j["WindowClosed"]["id"].get<uint64_t>());
+            win_pid.erase(j["WindowClosed"]["id"].get<uint64_t>());
         } else if (j.contains("WindowFocusChanged")) {
             auto& id = j["WindowFocusChanged"]["id"];
             auto it = id.is_null() ? win_app.end() : win_app.find(id.get<uint64_t>());
@@ -1794,8 +1803,16 @@ void tray_read(TrayApp& a) {
     a.icon = icon;
 }
 
+void saver_apps();
+std::string app_scope(int pid);
+void systemctl_user(const std::vector<std::string>& args);
+void saver_save();
+extern std::set<std::string> saver_paused;
+std::set<std::string> saver_woken;  // paused apps opened from the list: awake until the saver turns off
+
 void tray_changed() {  // the list or an item changed: redraw the bar, and the popup at its new height
     dirty = true;
+    if (theme.saver > 0) saver_apps();
     if (pop == P_TRAY) { if (tray.empty()) close_popup(); else popup_resize(); }
 }
 
@@ -1874,6 +1891,12 @@ const TrayEntry* tray_find(TrayApp& a, const std::vector<std::string>& words) {
 }
 
 void tray_open(TrayApp& a) {  // the app's main window; apps that ignore Activate get their menu's "Open" / "Show"
+    if (std::string sc = a.pid > 0 ? app_scope(a.pid) : ""; saver_paused.count(sc)) {  // battery saver paused it: wake it first
+        systemctl_user({"thaw", sc});
+        saver_paused.erase(sc);
+        saver_woken.insert(sc);
+        saver_save();
+    }
     std::string key = a.key;
     try {
         a.proxy->callMethodAsync("Activate").onInterface(SNI).withTimeout(std::chrono::milliseconds(cfg.tray_call_ms))
@@ -2081,13 +2104,16 @@ int gap(const Seg& a, const Seg& b) { return a.dot && b.dot ? cfg.ws_gap : cfg.s
 
 bool music_visible() { return mus.status == "Playing" || (pop == P_MUSIC && !mus.status.empty()); }
 
+bool saver_hides(const std::string& module);
+bool shows(const std::string& module) { return bar_shows(module) && !saver_hides(module); }  // Settings, then the saver
+
 void build(std::vector<Group>& left, std::vector<Group>& center, std::vector<Group>& right) {
     Group ws;
     for (auto& w : workspaces)
         ws.push_back({.act = WS, .arg = w.id, .dot = true, .on = w.active,
                       .c = w.active ? pal.accent : w.occupied ? pal.text : pal.muted});
-    if (!ws.empty() && bar_shows("workspaces")) left.push_back(ws);
-    if (music_visible() && bar_shows("music")) {
+    if (!ws.empty() && shows("workspaces")) left.push_back(ws);
+    if (music_visible() && shows("music")) {
         std::string m = mus.title.empty() ? mus.status : mus.title;
         if (!mus.artist.empty()) m += " — " + mus.artist;
         left.push_back({{.text = col(pal.accent, txt.music) + "  " + esc(m), .act = MUSIC, .maxw = cfg.music_max_w}});
@@ -2095,32 +2121,32 @@ void build(std::vector<Group>& left, std::vector<Group>& center, std::vector<Gro
 
     if (!rec_text.empty()) center.push_back({{.text = txt.rec + " " + rec_text, .act = REC, .c = pal.warn}});  // click stops
     if (!copy_text.empty()) center.push_back({{.text = txt.copy + " " + copy_text, .act = COPY, .c = pal.accent}});  // click shows it
-    if (bar_shows("clock")) center.push_back({{.text = "<b>" + clock_text + "</b>", .act = CLOCK}});
+    if (shows("clock")) center.push_back({{.text = "<b>" + clock_text + "</b>", .act = CLOCK}});
 
     Group net;
-    if (!speed.empty() && bar_shows("speed"))
+    if (!speed.empty() && shows("speed"))
         net.push_back({.text = speed, .drop = 1, .compact = col(pal.muted, txt.down) + fmt_short(rate_rx) + " " + col(pal.muted, txt.up) + fmt_short(rate_tx)});
-    if (bar_shows("data"))
+    if (shows("data"))
         net.push_back({.text = col(pal.muted, txt.today) + " " + data_day + "  " + col(pal.muted, txt.month) + " " + data_month, .drop = 2,
                        .compact = fmt_short(usage.day) + col(pal.muted, txt.short_sep) + fmt_short(usage.mon)});
     if (!net.empty()) right.push_back(net);
-    if (cpu_pct >= 0 && bar_shows("sysmon")) {
+    if (cpu_pct >= 0 && shows("sysmon")) {
         auto pct = [](int v) { std::string t = std::to_string(v) + "%"; return v >= cfg.sys_hot * 100 ? col(pal.warn, t) : t; };
         right.push_back({{.text = col(pal.muted, txt.cpu) + " " + pct(cpu_pct) + "  " + col(pal.muted, txt.mem) + " " + pct(mem_pct),
                           .act = SYS, .drop = 1, .compact = pct(cpu_pct) + " " + pct(mem_pct)}});
     }
 
     Group av;
-    if (vol >= 0 && bar_shows("volume"))
+    if (vol >= 0 && shows("volume"))
         av.push_back({.text = muted ? col(pal.muted, txt.vol_muted) : txt.vol + " " + std::to_string(vol) + "%", .act = VOL});
-    if (bri >= 0 && bar_shows("brightness")) av.push_back({.text = txt.bri + " " + std::to_string(bri) + "%", .act = BRI});
-    if (!bar_shows("network")) {}
+    if (bri >= 0 && shows("brightness")) av.push_back({.text = txt.bri + " " + std::to_string(bri) + "%", .act = BRI});
+    if (!shows("network")) {}
     else if (net_type == "none") av.push_back({.text = col(pal.muted, txt.offline), .act = NET});
     else {
         const std::string& icon = net_type == "wifi" ? txt.wifi : net_type == "ethernet" ? txt.ethernet : txt.other_net;
         av.push_back({.text = icon + " " + esc(net_name), .act = NET, .compact = icon});
     }
-    if (!bt_adapter.empty() && bar_shows("bluetooth")) {
+    if (!bt_adapter.empty() && shows("bluetooth")) {
         std::string name;
         for (auto& d : bt_devs) if (d.connected) { name = d.name; break; }
         std::string t = !bt_powered ? col(pal.muted, txt.bt_off) : name.empty() ? txt.bt_on : txt.bt_connected_icon + " " + esc(name);
@@ -2129,24 +2155,25 @@ void build(std::vector<Group>& left, std::vector<Group>& center, std::vector<Gro
     if (!av.empty()) right.push_back(av);
 
     Group sys;
-    if (!tray.empty() && bar_shows("tray")) sys.push_back({.text = txt.tray + " " + std::to_string(tray.size()), .act = TRAY});
-    if (bar_shows("notifications")) {
+    if (!tray.empty() && shows("tray")) sys.push_back({.text = txt.tray + " " + std::to_string(tray.size()), .act = TRAY});
+    if (shows("notifications")) {
         std::string b = dnd_on ? txt.bell_dnd : txt.bell;
         if (notif_count > 0) b += " " + std::to_string(notif_count);
         sys.push_back({.text = dnd_on ? col(pal.muted, b) : b, .act = NOTIF});
     }
-    if (bar_shows("screentime") && !st_total_text.empty())
+    if (shows("screentime") && !st_total_text.empty())
         sys.push_back({.text = col(pal.muted, txt.st_icon) + " " + st_total_text, .act = TIME, .drop = 1, .compact = col(pal.muted, txt.st_icon)});
-    if (bar_shows("game")) sys.push_back({.text = col(game ? pal.accent : pal.muted, txt.game), .act = GAME});
-    if (!power.empty() && bar_shows("power")) {
+    if (shows("game")) sys.push_back({.text = col(game ? pal.accent : pal.muted, txt.game), .act = GAME});
+    if (!power.empty() && shows("power")) {
         std::string p = power == "power-saver" ? txt.saver : power == "performance" ? col(pal.accent, txt.turbo) : txt.balanced;
         std::string icon = power == "power-saver" ? first_word(txt.saver) : power == "performance" ? col(pal.accent, first_word(txt.turbo)) : first_word(txt.balanced);
         sys.push_back({.text = p, .act = POWER, .compact = icon});
     }
-    if (bat >= 0 && bar_shows("battery")) {
+    if (bat >= 0 && shows("battery")) {
         int n = txt.battery.size();
         std::string icon = charging ? txt.charging : ac ? txt.plugged : txt.battery[std::clamp(bat * n / 100, 0, n - 1)];
         std::string t = icon + " " + std::to_string(bat) + "%";
+        if (theme.saver > 0) t = col(pal.accent, txt.saver_icon) + " " + t;  // battery saver on
         sys.push_back({.text = charging || ac ? col(pal.accent, t) : bat <= cfg.bat_low ? col(pal.warn, t) : t});
     }
     if (!sys.empty()) right.push_back(sys);
@@ -3021,7 +3048,7 @@ void open_popup(Pop kind, const Hit& h, uint32_t serial, bool from_panel = false
 }
 
 // ── side panel ───────────────────────────────────────────────────────────────
-enum NAct { NA_WIFI, NA_WIFI_MORE, NA_BT, NA_BT_MORE, NA_DND, NA_AWAKE, NA_GAME, NA_POWER, NA_VOL, NA_BRI, NA_PREV, NA_PLAY, NA_NEXT,
+enum NAct { NA_WIFI, NA_WIFI_MORE, NA_BT, NA_BT_MORE, NA_DND, NA_AWAKE, NA_GAME, NA_POWER, NA_SAVER, NA_VOL, NA_BRI, NA_PREV, NA_PLAY, NA_NEXT,
             NA_CLEAR, NA_SETTINGS, NA_POWERMENU, NA_SOUND, NA_CAL, NA_SYS, NA_TIME, NA_KBD, NA_DISK };
 struct NHit { double x0, y0, x1, y1; NAct act; };
 std::vector<NHit> nhits;
@@ -3044,6 +3071,12 @@ void vol_set(int pct) {
     pa_cvolume cv;
     pa_cvolume_set(&cv, sink_cv.channels ? sink_cv.channels : 2, pa_volume_t(std::clamp(pct, 0, 100) * double(PA_VOLUME_NORM) / 100));
     pa_operation_unref(pa_context_set_sink_volume_by_name(pctx, sink_name.c_str(), &cv, nullptr, nullptr));
+}
+
+void kbd_set(int lv) {
+    if (!login || kbd_max <= 0) return;
+    try { login->callMethod("SetBrightness").onInterface("org.freedesktop.login1.Session").withArguments(std::string("leds"), kbd_name, uint32_t(lv)); set(kbd_level, lv); }
+    catch (const sdbus::Error& e) { fprintf(stderr, "nbar: keyboard light: %s\n", e.what()); }
 }
 
 void bri_set(int pct) {
@@ -3216,6 +3249,7 @@ void paint_panel(cairo_t* cr) {
         {awake ? txt.i_awake : txt.i_awake_off, txt.t_awake, awake ? txt.s_awake : txt.s_off, awake, NA_AWAKE, NA_AWAKE, false},
         {txt.game, txt.t_game, game ? txt.s_on : txt.s_off, game, NA_GAME, NA_GAME, false},
         {txt.i_power, txt.t_power, power.empty() ? txt.s_unavail : txt.profile_names[pi], pi == 2, NA_POWER, NA_POWER, false},
+        {txt.saver_icon, txt.t_saver, txt.saver_levels[std::clamp(theme.saver, 0, 2)], theme.saver > 0, NA_SAVER, NA_SAVER, false},
         {txt.vol, txt.t_sound, txt.s_sound, false, NA_SOUND, NA_SOUND, true},   // these open the bar's popups beside the panel
         {txt.i_cal, txt.t_cal, calb, false, NA_CAL, NA_CAL, true},
         {txt.cpu, txt.t_sys, sysb, false, NA_SYS, NA_SYS, true},
@@ -3396,11 +3430,7 @@ void panel_drag(double x) {
     int v = int(std::lround(std::clamp((x - ndrag.x0) / (ndrag.x1 - ndrag.x0), 0.0, 1.0) * 100));
     if (ndrag.kind == SL_BRI) bri_set(v);
     else if (ndrag.kind == SL_VOL) vol_set(v);
-    else if (login && kbd_max > 0) {  // keyboard: snap to its levels
-        int lv = int(std::lround(v * kbd_max / 100.0));
-        try { login->callMethod("SetBrightness").onInterface("org.freedesktop.login1.Session").withArguments(std::string("leds"), kbd_name, uint32_t(lv)); set(kbd_level, lv); }
-        catch (const sdbus::Error& e) { fprintf(stderr, "nbar: keyboard light: %s\n", e.what()); }
-    }
+    else if (kbd_max > 0) kbd_set(int(std::lround(v * kbd_max / 100.0)));  // keyboard: snap to its levels
 }
 
 void panel_click(double x, double y, uint32_t serial) {
@@ -3420,6 +3450,7 @@ void panel_click(double x, double y, uint32_t serial) {
         case NA_AWAKE: awake = !awake; idle_pause_sync(); dirty = true; break;
         case NA_GAME: game_toggle(); break;
         case NA_POWER: power_cycle(); break;
+        case NA_SAVER: theme.saver = (theme.saver + 1) % 3; save_theme(); ndirty = true; break;  // Off, Medium, Max; theme_cb applies it
         case NA_SOUND:
         case NA_CAL:
         case NA_SYS:
@@ -4212,6 +4243,9 @@ void save_style() {
 }
 
 // theme.conf changed (nsettings or a hand edit): new colours/font redraw, new size/style rebuild the surfaces.
+void saver_apply();
+bool saver_active();
+
 void theme_cb(pa_mainloop_api*, pa_io_event*, int fd, pa_io_event_flags_t, void*) {
     if (!theme_changed(fd)) return;
     double old_s = S, old_text = theme.font_scale;
@@ -4221,6 +4255,7 @@ void theme_cb(pa_mainloop_api*, pa_io_event*, int fd, pa_io_event_flags_t, void*
     S = ui_scale("bar");
     parse_style(theme.bar_style);
     sync_niri_theme();  // niri can't read theme.conf: keep its include in step, hand edits included
+    if (theme.saver > 0 || saver_active()) saver_apply();  // level, its switches, or kept apps changed
     bool resized = S != old_s || theme.font_scale != old_text;  // the bar's height follows both
     if ((resized || style != old_style) && !hidden) { destroy_surface(); create_surface(); }
     if (resized) { panel_close(); tools_close(); }
@@ -4422,6 +4457,123 @@ void game_recover() {
     game_toggle();  // the "off" half
 }
 
+// ── battery saver (theme saver.*, Settings > Battery, side panel tile) ────────
+// Turning it on keeps what it is about to change: power profile, brightness, keyboard light, Wi-Fi, Bluetooth, the
+// game overlay. Each level is applied from that snapshot (an action switched off gets the snapshot's value), and off
+// puts all of it back. The snapshot lives in $XDG_RUNTIME_DIR, so a bar that died meanwhile still undoes it at start.
+// Refresh rate and animations (niri include), wallpaper (nwall) and idle (nidle) follow theme.conf themselves.
+struct SaverSnap {
+    bool on = false;
+    std::string power;
+    int bri = -1, kbd = -1;
+    bool wifi = false, bt = false, overlay = false;
+};
+SaverSnap snap;
+std::set<std::string> saver_slowed, saver_paused;  // app scopes given idle CPU weight / frozen by us
+bool saver_active() { return snap.on; }
+void ov_toggle();
+
+void saver_save() {
+    std::string file = runtime_dir() + "/" + cfg.saver_file;
+    if (!snap.on) { unlink(file.c_str()); return; }
+    json j = {{"power", snap.power}, {"bri", snap.bri}, {"kbd", snap.kbd}, {"wifi", snap.wifi}, {"bt", snap.bt},
+              {"overlay", snap.overlay}, {"slowed", saver_slowed}, {"paused", saver_paused}};
+    std::ofstream(file) << j.dump();
+}
+
+void systemctl_user(const std::vector<std::string>& args) {  // fire and forget; SIGCHLD is ignored, so no zombies
+    std::vector<std::string> a = {"systemctl", "--user"};
+    a.insert(a.end(), args.begin(), args.end());
+    std::vector<char*> argv;
+    for (auto& x : a) argv.push_back(x.data());
+    argv.push_back(nullptr);
+    pid_t pid;
+    if (posix_spawnp(&pid, "systemctl", nullptr, nullptr, argv.data(), environ) != 0) perror("nbar: systemctl");
+}
+
+std::string app_scope(int pid) {  // "app-niri-discord-1234.scope": the unit niri started the app in, "" = none
+    std::string cg = read_line("/proc/" + std::to_string(pid) + "/cgroup"), name = cg.substr(cg.rfind('/') + 1);
+    return name.ends_with(".scope") && name.starts_with("app-") ? name : "";
+}
+
+// Background apps (the tray's): medium gives them the lowest CPU weight, max freezes them, except apps with an open
+// window and the ones Settings keeps. Called whenever the tray or the level changes; only differences reach systemd.
+void saver_apps() {
+    std::set<std::string> slow, pause, windowed;
+    for (auto& [id, pid] : win_pid) windowed.insert(app_scope(pid));
+    for (auto& a : tray) {
+        std::string sc = a->pid > 0 ? app_scope(a->pid) : "";
+        if (sc.empty()) continue;
+        bool keep = std::find(theme.saver_keep.begin(), theme.saver_keep.end(), a->name) != theme.saver_keep.end();
+        if (saver_does("pause") && !keep && !windowed.count(sc) && !saver_woken.count(sc)) pause.insert(sc);
+        else if (saver_does("apps")) slow.insert(sc);
+    }
+    for (auto& sc : saver_paused) if (!pause.count(sc)) systemctl_user({"thaw", sc});
+    for (auto& sc : saver_slowed) if (!slow.count(sc)) systemctl_user({"set-property", "--runtime", sc, "CPUWeight="});
+    for (auto& sc : slow) if (!saver_slowed.count(sc)) systemctl_user({"set-property", "--runtime", sc, "CPUWeight=idle"});
+    for (auto& sc : pause) if (!saver_paused.count(sc)) systemctl_user({"freeze", sc});
+    if (slow != saver_slowed || pause != saver_paused) { saver_slowed = slow; saver_paused = pause; saver_save(); }
+}
+
+void wifi_set(bool on) {
+    if (on == wifi_on || !nm) return;
+    try { nm->setProperty("WirelessEnabled").onInterface(NM).toValue(on); }
+    catch (const sdbus::Error& e) { fprintf(stderr, "nbar: wifi: %s\n", e.what()); }
+}
+
+// What each kept thing should be at the current level: the saver's value while its action is on, the snapshot's
+// otherwise (so off gives the snapshot back). Wi-Fi / Bluetooth go off only while nothing uses them.
+struct SaverWant { std::string power; int bri, kbd; bool wifi, bt, overlay; };
+SaverWant saver_want(const SaverSnap& s, bool wifi_used, bool bt_used) {
+    SaverWant w{s.power, s.bri, s.kbd, s.wifi, s.bt, s.overlay};
+    if (saver_does("profile") && !s.power.empty()) w.power = "power-saver";
+    if (s.bri >= 0 && saver_does("dim")) w.bri = s.bri * (100 - theme.saver_dim) / 100;
+    if (s.bri >= 0 && saver_does("cap")) w.bri = std::min(w.bri, theme.saver_cap);
+    if (s.kbd >= 0 && saver_does("keyboard")) w.kbd = 0;
+    if (saver_does("overlay")) w.overlay = false;
+    if (saver_does("wifi") && !wifi_used) w.wifi = false;
+    if (saver_does("bluetooth") && !bt_used) w.bt = false;
+    return w;
+}
+
+void saver_apply() {
+    if (theme.saver > 0 && !snap.on) {  // turning on: the way things are now
+        snap = {true, power, bri, kbd_level, wifi_on, bt_powered, ov_on};
+        saver_save();
+    }
+    if (!snap.on) return;  // off, nothing to undo
+    bool bt_used = false;
+    for (auto& d : bt_devs) bt_used = bt_used || d.connected;
+    SaverWant w = saver_want(snap, net_type == "wifi", bt_used);
+    set_profile(w.power);
+    if (w.bri >= 0 && w.bri != bri) bri_set(w.bri);
+    if (w.kbd >= 0 && w.kbd != kbd_level) kbd_set(w.kbd);
+    if (w.overlay != ov_on) ov_toggle();
+    wifi_set(w.wifi);
+    if (w.bt != bt_powered && !bt_adapter.empty()) bt_power(w.bt);
+    saver_apps();
+    signal_named(cfg.wall_daemon, SIGUSR2);  // nwall: the still, no wallpaper, or back to yours
+    if (theme.saver == 0) { snap = {}; saver_slowed.clear(); saver_paused.clear(); saver_woken.clear(); saver_save(); }
+    dirty = true;
+}
+
+// A bar that died with the saver on left its snapshot: take it back, then apply the level theme.conf has now.
+void saver_recover() {
+    std::ifstream f(runtime_dir() + "/" + cfg.saver_file);
+    json j = json::parse(f, nullptr, false);
+    if (j.is_object()) {
+        snap = {true, j.value("power", ""), j.value("bri", -1), j.value("kbd", -1), j.value("wifi", false), j.value("bt", false), j.value("overlay", false)};
+        if (j.contains("slowed")) saver_slowed = j["slowed"].get<std::set<std::string>>();
+        if (j.contains("paused")) saver_paused = j["paused"].get<std::set<std::string>>();
+    }
+    saver_apply();
+}
+
+bool saver_hides(const std::string& module) {  // medium: no per-second extras; max: clock and battery only
+    if (saver_does("minibar")) return module != "clock" && module != "battery";
+    return saver_does("bar") && (module == "speed" || module == "data" || module == "sysmon");
+}
+
 void signal_cb(pa_mainloop_api*, pa_io_event*, int fd, pa_io_event_flags_t, void*) {
     signalfd_siginfo si;
     if (read(fd, &si, sizeof si) != sizeof si) return;
@@ -4448,8 +4600,8 @@ void signal_cb(pa_mainloop_api*, pa_io_event*, int fd, pa_io_event_flags_t, void
 
 void tick_cb(pa_mainloop_api* a, pa_time_event* e, const timeval*, void*) {
     tick_misc();
-    tick_net();
-    if (bar_shows("sysmon") || pop == P_SYS || panel_open || ov_on) tick_sys();
+    if (!saver_hides("speed") || pop != P_NONE || panel_open) tick_net();
+    if (shows("sysmon") || pop == P_SYS || panel_open || ov_on) tick_sys();
     if (ov_on) ov_tick();
     if (pop == P_DISK) tick_disk();  // only while its popup is open
     if (bt_stale) read_bt();  // signals arrived faster than bt_reread_ms
@@ -4457,6 +4609,7 @@ void tick_cb(pa_mainloop_api* a, pa_time_event* e, const timeval*, void*) {
     timeval tv;
     gettimeofday(&tv, nullptr);
     tv.tv_sec += 1; tv.tv_usec = 0;  // align to the next full second so the clock flips on time
+    if (saver_does("minibar") && pop == P_NONE && !panel_open) tv.tv_sec += cfg.saver_tick_s - 1 - tv.tv_sec % cfg.saver_tick_s;  // next full minute
     a->time_restart(e, &tv);
 }
 
@@ -4499,6 +4652,21 @@ void selftest() {
     assert(bat_level(80) == -1 && bat_level(20) == 0 && bat_level(11) == 0 && bat_level(10) == 1 && bat_level(5) == 2 && bat_level(1) == 2);
     assert(first_cell(2026, 11, 1) == 6 && first_cell(2026, 11, 0) == 0);  // 1 Nov 2026 is a Sunday
     assert(first_cell(2026, 12, 1) == 1 && month_days(2026, 2) == 28 && month_days(2028, 2) == 29 && month_days(2026, 12) == 31);
+    {  // battery saver: medium, max, a switched-off action, and off giving the snapshot back
+        SaverSnap s{true, "balanced", 80, 2, true, true, true};
+        theme.saver = 1;
+        SaverWant w = saver_want(s, false, false);
+        assert(w.power == "power-saver" && w.bri == 56 && w.kbd == 0 && !w.overlay && w.wifi && w.bt);  // medium keeps radios
+        theme.saver = 2;
+        w = saver_want(s, false, true);
+        assert(w.bri == 30 && !w.wifi && w.bt);  // capped; Wi-Fi unused goes, a connected speaker keeps Bluetooth
+        theme.saver_on["wifi"] = false;
+        assert(saver_want(s, false, false).wifi && !saver_want(s, false, false).bt);
+        theme.saver = 0;
+        w = saver_want(s, false, false);
+        assert(w.power == "balanced" && w.bri == 80 && w.kbd == 2 && w.overlay && w.wifi && w.bt);
+        theme.saver_on.clear();
+    }
     assert(no_mnemonic("_Quit") == "Quit" && no_mnemonic("a__b") == "a_b" && starts_with_word("Quit Discord", txt.tray_quit_words) && !starts_with_word("Mute", txt.tray_quit_words));
     Pixmaps pm = {{2, 1, {255, 255, 0, 0, 0, 0, 0, 255}}};  // 2x1: opaque red, transparent blue
     cairo_surface_t* pi = pixmap_icon(pm, 2);
@@ -4692,6 +4860,7 @@ int main(int argc, char** argv) {
 
     create_surface();
     game_recover();
+    saver_recover();
     session_restore();
     kbd_follow_accent();
     if ((kbd_dir = find_kbd_led()) != "") { kbd_name = fs::path(kbd_dir).filename(); kbd_max = std::max(0, kbd_read(kbd_dir, "max_brightness")); }

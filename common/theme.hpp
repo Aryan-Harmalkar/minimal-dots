@@ -2,6 +2,7 @@
 // (written by nsettings, hand edits welcome). Built-in values below are the defaults when the file is missing.
 #pragma once
 #include <cairo.h>
+#include <nlohmann/json.hpp>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -56,6 +57,12 @@ struct Theme {
     bool wall_fx_none = false;             // the user switched every transition off: change instantly
     int wall_fx_ms = 700;                  // transition length
     int slideshow_min = 0;                 // a new still wallpaper every this many minutes; 0 = off (nwall)
+    // battery saver: 0 off, 1 medium, 2 max (nbar applies it; your own settings are never rewritten)
+    int saver = 0;
+    std::map<std::string, bool> saver_on;     // saver actions, switched in Settings; missing = on
+    int saver_dim = 30, saver_cap = 30;       // medium: brightness this % lower; max: at most this %
+    int saver_idle_medium = 2, saver_idle_max = 1;  // screen off after at most this many minutes
+    std::vector<std::string> saver_keep;      // background apps max never pauses (tray titles)
     // live (video) wallpaper, played by nlive
     bool live_enabled = true;
     std::string live_pause = "maximized";  // never | maximized | any: pause while a window covers the screen / any is open
@@ -102,10 +109,24 @@ inline bool wall_fx_on(const std::string& k) {
 inline const char* bar_modules[] = {"workspaces", "music", "clock", "speed", "data", "sysmon", "volume", "brightness",
                                     "network", "bluetooth", "tray", "notifications", "screentime", "game", "power", "battery"};
 // side panel: tiles first (PANEL_TILES of them), then sections
-inline const char* panel_items[] = {"wifi", "bluetooth", "dnd", "awake", "game", "power", "sound", "calendar", "system", "screentime",
-                                    "disk", "network", "sliders", "media", "notifications", "stats"};
-inline constexpr int PANEL_ITEMS = sizeof(panel_items) / sizeof(*panel_items), PANEL_TILES = 11;
+inline const char* panel_items[] = {"wifi", "bluetooth", "dnd", "awake", "game", "power", "saver", "sound", "calendar", "system",
+                                    "screentime", "disk", "network", "sliders", "media", "notifications", "stats"};
+inline constexpr int PANEL_ITEMS = sizeof(panel_items) / sizeof(*panel_items), PANEL_TILES = 12;
 inline bool panel_shows(const std::string& m) { auto it = theme.panel_show.find(m); return it == theme.panel_show.end() || it->second; }
+// battery saver actions: medium's run in both levels, max's only in max (Settings > Battery switches each one)
+inline const char* saver_medium_actions[] = {"profile", "refresh", "dim", "keyboard", "wallpaper", "apps", "bar", "overlay", "idle"};
+inline const char* saver_max_actions[] = {"nowall", "animations", "cap", "wifi", "bluetooth", "pause", "minibar"};
+inline constexpr int SAVER_MEDIUM = sizeof(saver_medium_actions) / sizeof(*saver_medium_actions);
+inline constexpr int SAVER_MAX = sizeof(saver_max_actions) / sizeof(*saver_max_actions);
+inline const char* saver_levels[] = {"off", "medium", "max"};
+inline bool saver_skips(const std::string& action) { auto it = theme.saver_on.find(action); return it != theme.saver_on.end() && !it->second; }
+// True while the saver's level includes `action` and it isn't switched off.
+inline bool saver_does(const std::string& action) {
+    if (theme.saver <= 0 || saver_skips(action)) return false;
+    for (auto a : saver_medium_actions) if (action == a) return true;
+    for (auto a : saver_max_actions) if (action == a) return theme.saver >= 2;
+    return false;
+}
 // tools panel (left edge), in its order: screenshot region / screen / window, record full / area, transfer, compress
 inline const char* tools_items[] = {"region", "screen", "window", "record_full", "record_area", "transfer", "compress"};
 inline constexpr int TOOLS_ITEMS = sizeof(tools_items) / sizeof(*tools_items);
@@ -193,6 +214,17 @@ inline void load_theme() {
         }
         else if (k == "wallpaper.transition_ms") theme.wall_fx_ms = std::clamp(atoi(v.c_str()), 100, 3000);
         else if (k == "wallpaper.slideshow") theme.slideshow_min = std::clamp(atoi(v.c_str()), 0, 24 * 60);
+        else if (k == "saver.level") theme.saver = v == "max" ? 2 : v == "medium" ? 1 : 0;
+        else if (k.rfind("saver.do.", 0) == 0) theme.saver_on[k.substr(9)] = yes(v);
+        else if (k == "saver.dim") theme.saver_dim = std::clamp(atoi(v.c_str()), 0, 90);
+        else if (k == "saver.cap") theme.saver_cap = std::clamp(atoi(v.c_str()), 5, 100);
+        else if (k == "saver.idle_medium") theme.saver_idle_medium = std::clamp(atoi(v.c_str()), 1, 60);
+        else if (k == "saver.idle_max") theme.saver_idle_max = std::clamp(atoi(v.c_str()), 1, 60);
+        else if (k == "saver.keep") {
+            theme.saver_keep.clear();
+            std::istringstream l(v);
+            for (std::string t; std::getline(l, t, ',');) if (!t.empty()) theme.saver_keep.push_back(t);
+        }
         else if (k == "live.enabled") theme.live_enabled = yes(v);
         else if (k == "live.pause") theme.live_pause = v;
         else if (k == "live.pause_on_battery") theme.live_pause_battery = yes(v);
@@ -303,6 +335,17 @@ inline bool save_theme() {
     o << "   # all | none | comma list\n"
       << "wallpaper.transition_ms = " << theme.wall_fx_ms << "\n"
       << "wallpaper.slideshow = " << theme.slideshow_min << "   # minutes between still wallpapers, 0 = off\n\n"
+      << "saver.level = " << saver_levels[std::clamp(theme.saver, 0, 2)] << "   # battery saver: off | medium | max\n"
+      << "saver.dim = " << theme.saver_dim << "   # medium: brightness this % lower\n"
+      << "saver.cap = " << theme.saver_cap << "   # max: brightness at most this %\n"
+      << "saver.idle_medium = " << theme.saver_idle_medium << "\n"
+      << "saver.idle_max = " << theme.saver_idle_max << "   # screen off after at most N minutes\n"
+      << "saver.keep = ";
+    for (size_t i = 0; i < theme.saver_keep.size(); i++) o << (i ? "," : "") << theme.saver_keep[i];
+    o << "   # background apps max never pauses\n";
+    for (auto a : saver_medium_actions) o << "saver.do." << a << " = " << (saver_skips(a) ? "false" : "true") << "\n";
+    for (auto a : saver_max_actions) o << "saver.do." << a << " = " << (saver_skips(a) ? "false" : "true") << "\n";
+    o << "\n"
       << "live.enabled = " << (theme.live_enabled ? "true" : "false") << "\n"
       << "live.pause = " << theme.live_pause << "   # never | maximized | any\n"
       << "live.pause_on_battery = " << (theme.live_pause_battery ? "true" : "false") << "\n"
@@ -378,6 +421,29 @@ inline bool theme_changed(int fd) {
 inline std::string niri_theme_path() { return config_home() + "/niri/niri-dots-theme.kdl"; }
 
 // *changed tells whether the text differed from the file (an unchanged file isn't rewritten).
+inline std::string niri_call(const std::string& json);
+
+// Battery saver: each output's lowest refresh rate of at least 59 Hz at its current size, as niri's mode string.
+inline std::map<std::string, std::string> saver_modes() {
+    std::map<std::string, std::string> out;
+    try {
+        nlohmann::json r = nlohmann::json::parse(niri_call("\"Outputs\""), nullptr, false);
+        if (!r.is_object() || !r.contains("Ok")) return out;
+        for (auto& [name, o] : r["Ok"]["Outputs"].items()) {
+            if (!o["current_mode"].is_number()) continue;
+            auto& cur = o["modes"][o["current_mode"].get<size_t>()];
+            int w = cur["width"], h = cur["height"], best = 0;
+            for (auto& m : o["modes"]) {
+                int hz = m["refresh_rate"];
+                if (m["width"] == w && m["height"] == h && hz >= 59000 && (!best || hz < best)) best = hz;
+            }
+            char b[48];
+            if (best) { snprintf(b, sizeof b, "%dx%d@%.3f", w, h, best / 1000.0); out[name] = b; }
+        }
+    } catch (const nlohmann::json::exception&) {}  // niri's reply not as expected: no refresh change
+    return out;
+}
+
 inline bool write_niri_theme(bool* changed = nullptr) {
     std::string path = niri_theme_path(), tmp = path + ".tmp";
     std::error_code ec;
@@ -388,10 +454,15 @@ inline bool write_niri_theme(bool* changed = nullptr) {
           << "overview {\n"
           << "    backdrop-color \"" << hex_colour(pal.background) << "\"\n"
           << "}\n";
+        if (saver_does("animations")) o << "animations {\n    off\n}\n";  // battery saver max
+        auto low = saver_does("refresh") ? saver_modes() : std::map<std::string, std::string>{};
+        for (auto& [name, mode] : low)  // saver on a screen never set in Display: its own block
+            if (!theme.outputs.count(name)) o << "output \"" << name << "\" {\n    mode \"" << mode << "\"\n}\n";
         for (auto& [name, op] : theme.outputs) {  // displays (set in nsettings > Display)
             o << "output \"" << name << "\" {\n";
             if (!op.enabled) o << "    off\n";
-            if (!op.mode.empty()) o << "    mode \"" << op.mode << "\"\n";
+            if (low.count(name)) o << "    mode \"" << low[name] << "\"\n";  // battery saver: your mode is kept in theme.conf
+            else if (!op.mode.empty()) o << "    mode \"" << op.mode << "\"\n";
             if (op.scale > 0) o << "    scale " << op.scale << "\n";
             o << "    variable-refresh-rate" << (op.vrr ? "" : " on-demand=true") << "\n";
             if (size_t c = op.position.find(','); c != std::string::npos)

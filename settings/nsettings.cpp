@@ -72,7 +72,7 @@ struct Strings {
     std::string compress_qs[3] = {"Lossless", "Visually lossless", "Small"};
     std::string panel_width = "Width", panel_open = "Open now", panel_show = "Show", width_fmt = "%d %%";
     std::string panel_notifs = "Notifications shown", tiles_card = "Tiles", sections_card = "Sections";
-    std::string panel_names[PANEL_ITEMS] = {"Wi-Fi", "Bluetooth", "Do Not Disturb", "Stay awake", "Game mode", "Power profile",
+    std::string panel_names[PANEL_ITEMS] = {"Wi-Fi", "Bluetooth", "Do Not Disturb", "Stay awake", "Game mode", "Power profile", "Battery saver",
                                    "Sound", "Calendar", "System monitor", "Digital wellbeing", "Disk activity", "Network speed & data",
                                    "Volume & brightness", "Now playing", "Notifications", "Battery, CPU, RAM, time"};
     std::string fx_card = "Transitions", fx_speed = "Length", fx_speed_desc = "Each change picks one of the switched-on ones";
@@ -85,6 +85,16 @@ struct Strings {
     std::string game_toggle = "Game mode now", game_toggle_desc = "Mod+Shift+G, or the 󰊴 bar item", game_switch = "Switch";
     std::string profiles[3] = {"Saver", "Balanced", "Turbo"};
     const char* profile_keys[3] = {"power-saver", "balanced", "performance"};
+    std::string saver_card = "Battery saver", saver_level = "Level", saver_level_desc = "Off puts everything back as it was";
+    std::string saver_levels[3] = {"Off", "Medium", "Max"};
+    std::string saver_medium_card = "Medium and Max", saver_max_card = "Max also", saver_keep_card = "Max never pauses";
+    std::string saver_medium_names[SAVER_MEDIUM] = {"Power saver profile", "60 Hz screen", "Dim the screen", "Keyboard light off",
+                                                    "Still wallpaper", "Slow background apps", "Calmer bar", "Game overlay off", "Screen off sooner"};
+    std::string saver_max_names[SAVER_MAX] = {"No wallpaper", "No animations", "Brightness limit", "Wi-Fi off if unused",
+                                              "Bluetooth off if unused", "Pause background apps", "Minimal bar"};
+    std::string saver_dim = "Dim by", saver_cap = "Brightness at most", saver_idle_m = "Screen off after (Medium)",
+                saver_idle_x = "Screen off after (Max)";
+    std::string saver_keep_none = "No background apps running", saver_keep_desc = "Paused apps get no messages until opened or Max ends";
     std::string bat_card = "Battery", bat_warn = "Low-battery warnings", bat_warn_desc = "At 20 %, 10 % and 5 % while unplugged";
     std::string bat_info = "Battery health", bat_status = "Status", bat_health = "Health", bat_health_fmt = "%d %%",
                 bat_cap_fmt = "%.2f of %.2f Ah when new", bat_cycles = "Charge cycles", bat_model = "Model";
@@ -193,6 +203,7 @@ struct Config {
     int btn_h = 32, btn_pad = 16, choice_w = 340;
     int pop_row_h = 34, pop_rows = 8, pop_pad = 6;
     int preview_h = 220;                 // wallpaper preview
+    int saver_dim_max = 90, saver_idle_top = 30, saver_step = 5;  // battery saver sliders
     int slide_min[5] = {0, 5, 15, 30, 60};  // slideshow choices, minutes (txt.slide_opts)
     int ring_w = 2;                      // keyboard focus ring
     double scroll_step = 48;
@@ -1392,6 +1403,25 @@ void page_game() {
     label(t + cfg.row_h + (OVERLAY_ITEMS + 1) / 2 * cfg.row_h, "", txt.ov_fps_note);
 }
 
+std::vector<std::string> tray_names;  // background apps running now (the bar's tray), for Max's never-pause list
+
+void read_tray_apps() {
+    tray_names.clear();
+    try {
+        if (!sbus) sbus = sdbus::createSessionBusConnection();
+        auto w = sdbus::createProxy(*sbus, sdbus::ServiceName{"org.kde.StatusNotifierWatcher"}, sdbus::ObjectPath{"/StatusNotifierWatcher"});
+        auto items = w->getProperty("RegisteredStatusNotifierItems").onInterface("org.kde.StatusNotifierWatcher").get<std::vector<std::string>>();
+        for (auto& it : items) {  // "service/path"
+            size_t sl = it.find('/');
+            auto p = sdbus::createProxy(*sbus, sdbus::ServiceName{it.substr(0, sl)}, sdbus::ObjectPath{sl == std::string::npos ? "/StatusNotifierItem" : it.substr(sl)});
+            std::string title = p->getProperty("Title").onInterface("org.kde.StatusNotifierItem").get<std::string>();
+            if (!title.empty() && std::find(tray_names.begin(), tray_names.end(), title) == tray_names.end()) tray_names.push_back(title);
+        }
+    } catch (const sdbus::Error&) {}  // no bar running (no watcher), or an app gone meanwhile
+    for (auto& k : theme.saver_keep)  // kept apps stay listed even when not running
+        if (std::find(tray_names.begin(), tray_names.end(), k) == tray_names.end()) tray_names.push_back(k);
+}
+
 void page_battery() {
     card_battery();  // health first, then the warnings
     double t = card(txt.bat_card, 2), r, y;
@@ -1402,6 +1432,53 @@ void page_battery() {
     char b[16];
     snprintf(b, sizeof b, txt.pct_fmt.c_str(), theme.bat_suspend);
     slider(r, y, theme.bat_suspend, 0, cfg.suspend_max, 1, theme.bat_suspend ? b : txt.never, [](double v) { theme.bat_suspend = int(v); dirty = true; });
+
+    // battery saver: the level, then a switch per action (nbar, nwall, nidle and niri follow theme.conf)
+    t = card(txt.saver_card, 1);
+    r = label(t, txt.saver_level, txt.saver_level_desc);
+    segmented(r, t, {txt.saver_levels[0], txt.saver_levels[1], txt.saver_levels[2]}, theme.saver, [](int i) { theme.saver = i; commit(); });
+    auto minutes = [](int m) { char b[24]; snprintf(b, sizeof b, txt.minutes_fmt.c_str(), m); return std::string(b); };
+
+    t = card(txt.saver_medium_card, (SAVER_MEDIUM + 1) / 2 + 2);
+    switch_grid(t, saver_medium_actions, txt.saver_medium_names, SAVER_MEDIUM, theme.saver_on);
+    y = t + (SAVER_MEDIUM + 1) / 2 * cfg.row_h;
+    r = label(y, txt.saver_dim, "", saver_skips("dim"));
+    snprintf(b, sizeof b, txt.pct_fmt.c_str(), theme.saver_dim);
+    slider(r, y, theme.saver_dim, 0, cfg.saver_dim_max, cfg.saver_step, b, [](double v) { theme.saver_dim = int(v); dirty = true; }, saver_skips("dim"));
+    y += cfg.row_h;
+    r = label(y, txt.saver_idle_m, "", saver_skips("idle"));
+    slider(r, y, theme.saver_idle_medium, 1, cfg.saver_idle_top, 1, minutes(theme.saver_idle_medium),
+           [](double v) { theme.saver_idle_medium = int(v); dirty = true; }, saver_skips("idle"));
+
+    t = card(txt.saver_max_card, (SAVER_MAX + 1) / 2 + 2);
+    switch_grid(t, saver_max_actions, txt.saver_max_names, SAVER_MAX, theme.saver_on);
+    y = t + (SAVER_MAX + 1) / 2 * cfg.row_h;
+    r = label(y, txt.saver_cap, "", saver_skips("cap"));
+    snprintf(b, sizeof b, txt.pct_fmt.c_str(), theme.saver_cap);
+    slider(r, y, theme.saver_cap, cfg.saver_step, 100, cfg.saver_step, b, [](double v) { theme.saver_cap = int(v); dirty = true; }, saver_skips("cap"));
+    y += cfg.row_h;
+    r = label(y, txt.saver_idle_x, "", saver_skips("idle"));
+    slider(r, y, theme.saver_idle_max, 1, cfg.saver_idle_top, 1, minutes(theme.saver_idle_max),
+           [](double v) { theme.saver_idle_max = int(v); dirty = true; }, saver_skips("idle"));
+
+    // Max never pauses: a switch per background app (on = keep it running)
+    int n = std::max<int>(1, tray_names.size());
+    t = card(txt.saver_keep_card, (n + 1) / 2 + 1);
+    label(t, txt.saver_keep_desc, "", true);
+    if (tray_names.empty()) label(t + cfg.row_h, txt.saver_keep_none, "", true);
+    double mid = (cx0 + cx1) / 2;
+    for (size_t i = 0; i < tray_names.size(); i++) {
+        double ry = t + (1 + i / 2) * cfg.row_h, left = i % 2 ? mid : cx0;
+        set_font(L, cfg.label_pt);
+        text(left + cfg.row_pad, ry, cfg.row_h, tray_names[i], pal.text, 0, int(mid - cx0 - 3 * cfg.row_pad - cfg.switch_w));
+        std::string name = tray_names[i];
+        bool kept = std::find(theme.saver_keep.begin(), theme.saver_keep.end(), name) != theme.saver_keep.end();
+        toggle((i % 2 ? cx1 : mid) - cfg.row_pad, ry, kept, [name](bool on) {
+            std::erase(theme.saver_keep, name);
+            if (on) theme.saver_keep.push_back(name);
+            commit();
+        });
+    }
 }
 
 void page_notifications() {
@@ -1558,6 +1635,7 @@ void draw_sidebar() {
                      page = Page(i); scroll = 0; focus_id = -1; content_focus = false;
                      if (page == DISPLAY) read_outputs();
                      if (page == NOTIFICATIONS) read_notifications();
+                     if (page == BATTERY) read_tray_apps();
                  }, nullptr, nullptr, nullptr}, false);
         y += nav_h + cfg.nav_gap;
     }
@@ -1898,6 +1976,7 @@ void preview(const std::string& dir) {
     read_outputs();
     read_families();
     read_notifications();
+    read_tray_apps();
     niri_version = "preview";
     auto shot = [&](const std::string& name) {
         W = cfg.win_w;
