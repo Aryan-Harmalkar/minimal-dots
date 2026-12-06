@@ -1513,18 +1513,23 @@ void bt_call(const std::string& path, const char* method, std::function<void()> 
     } catch (const sdbus::Error& e) { bt_busy.erase(path); fprintf(stderr, "nbar: bluetooth %s: %s\n", method, e.what()); }
 }
 
+void bt_trust(const std::string& path) {  // a trusted device reconnects on its own: BlueZ no longer asks the agent
+    try { bt_proxy(path).setProperty("Trusted").onInterface("org.bluez.Device1").toValue(true); }
+    catch (const sdbus::Error&) {}
+}
+
 void bt_click(const BtDev& d) {
     if (bt_busy.count(d.path)) return;
     if (d.connected) { bt_call(d.path, "Disconnect"); return; }
-    if (d.paired) { bt_call(d.path, "Connect"); return; }
+    if (d.paired) {  // paired by another tool without trust (bluetoothctl, an older setup): trust it now
+        if (!d.trusted) bt_trust(d.path);
+        bt_call(d.path, "Connect");
+        return;
+    }
     bt_pairing = d.path;  // our agent accepts this one pairing for bt_pair_window_s
     bt_pairing_at = time(nullptr);
     std::string path = d.path;
-    bt_call(path, "Pair", [path] {
-        try { bt_proxy(path).setProperty("Trusted").onInterface("org.bluez.Device1").toValue(true); }  // reconnects on its own later
-        catch (const sdbus::Error&) {}
-        bt_call(path, "Connect");
-    });
+    bt_call(path, "Pair", [path] { bt_trust(path); bt_call(path, "Connect"); });
 }
 
 // Pairing agent: BlueZ asks it to confirm pairings. Only a pairing the user just started from the popup is
@@ -1544,10 +1549,12 @@ void bt_register_agent() {
         sdbus::registerMethod("DisplayPasskey").implementedAs([](const sdbus::ObjectPath&, uint32_t, uint16_t) {}),
         sdbus::registerMethod("RequestConfirmation").implementedAs([allowed, reject](const sdbus::ObjectPath& d, uint32_t) { if (!allowed(d)) reject(); }),
         sdbus::registerMethod("RequestAuthorization").implementedAs([allowed, reject](const sdbus::ObjectPath& d) { if (!allowed(d)) reject(); }),
+        // A device reconnecting by itself (a speaker switched on) asks here for each profile. Bonded ones were
+        // accepted by you once: refusing them left the link up with no audio ("connected" but silent).
         sdbus::registerMethod("AuthorizeService").implementedAs([allowed, reject](const sdbus::ObjectPath& d, const std::string&) {
-            bool trusted = false;
-            for (auto& b : bt_devs) if (b.path == d) trusted = b.trusted;
-            if (!trusted && !allowed(d)) reject();
+            bool known = false;
+            for (auto& b : bt_devs) if (b.path == d) known = b.trusted || b.paired;
+            if (!known && !allowed(d)) reject();
         }),
         sdbus::registerMethod("Cancel").implementedAs([] {}))
         .forInterface("org.bluez.Agent1");
