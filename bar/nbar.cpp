@@ -303,7 +303,9 @@ void break_rest(BreakState& b) { b.active = b.end = b.snooze_until = 0; }  // a 
 void break_tick();
 void break_click();
 void break_hide();
+void break_show();
 extern wl_surface* bsurf;
+std::string break_shown_style;  // the alert's surface is shaped for this style
 
 // One step of the break clock at `now` (ms): DUE starts a break of `len`, OVER ends it (also when you walked away).
 BreakEvent break_step(BreakState& b, int64_t now, bool away, int64_t every, int64_t len) {
@@ -759,6 +761,7 @@ const ext_idle_notification_v1_listener st_idle_lis = {
     .idled = [](void*, ext_idle_notification_v1*) {
         int64_t now = st_now();
         breaks.away_since = now - cfg.st_idle_s * 1000LL;
+        breaks.active = std::max<int64_t>(0, breaks.active - cfg.st_idle_s * 1000LL);  // the idle wait wasn't screen time
         st_flush(now - cfg.st_idle_s * 1000LL);  // those idle seconds weren't use
         st_idle = true;
         st_since = now;
@@ -3128,7 +3131,8 @@ std::string break_sub() {  // the tile: minutes to the next break, "Now" during 
     if (!theme.break_on) return txt.s_off;
     if (breaks.end) return txt.break_now;
     char b[32];
-    snprintf(b, sizeof b, txt.break_soon.c_str(), int(std::max<int64_t>(1, (theme.break_every * 60000LL - breaks.active + 59999) / 60000)));
+    int64_t left = std::max<int64_t>(theme.break_every * 60000LL - breaks.active, breaks.snooze_until - mono_ms());  // snoozed: its end
+    snprintf(b, sizeof b, txt.break_soon.c_str(), int(std::max<int64_t>(1, (left + 59999) / 60000)));
     return b;
 }
 
@@ -4336,6 +4340,7 @@ void theme_cb(pa_mainloop_api*, pa_io_event*, int fd, pa_io_event_flags_t, void*
     parse_style(theme.bar_style);
     sync_niri_theme();  // niri can't read theme.conf: keep its include in step, hand edits included
     if (!theme.break_on && bsurf) break_hide();
+    if (bsurf && theme.break_style != break_shown_style) { break_hide(); break_show(); }  // reshaped (not inside its timer)
     if (saver_sig() != saver_applied_sig) saver_apply();  // level, its switches or kept apps changed (nothing else: your
                                                            // brightness etc. changed meanwhile stays)
     bool resized = S != old_s || theme.font_scale != old_text;  // the bar's height follows both
@@ -4499,6 +4504,7 @@ const zwlr_layer_surface_v1_listener blsurf_lis = {
 void break_tick();
 void break_show() {
     if (!lsh || bsurf) return;
+    break_shown_style = theme.break_style;
     bool dim = theme.break_style == "dim";
     bsurf = wl_compositor_create_surface(comp);
     blsurf = zwlr_layer_shell_v1_get_layer_surface(lsh, bsurf, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "nbar-break");
@@ -4513,7 +4519,6 @@ void break_show() {
     zwlr_layer_surface_v1_set_exclusive_zone(blsurf, -1);
     zwlr_layer_surface_v1_add_listener(blsurf, &blsurf_lis, nullptr);
     wl_surface_commit(bsurf);
-    if (theme.break_sound) spawn(txt.break_sound_cmd.c_str(), "--id", txt.break_sound_id.c_str());
     timeval tv;  // the countdown redraws once a second
     gettimeofday(&tv, nullptr);
     tv.tv_sec += 1;
@@ -4538,9 +4543,13 @@ bool process_running(const std::string& name) {
 // Called every bar tick and, while the alert shows, every second.
 void break_tick() {
     if (!theme.break_on) { if (bsurf) break_hide(); breaks = {}; return; }
+    if (bsurf && process_running(cfg.locker)) { break_rest(breaks); break_hide(); return; }  // locked meanwhile: you're away
     BreakEvent e = break_step(breaks, mono_ms(), st_idle, theme.break_every * 60000LL, theme.break_len * 1000LL);
     if (e == BREAK_DUE && process_running(cfg.locker)) { breaks.end = 0; return; }  // locked: not over the lock screen; due again later
-    if (e == BREAK_DUE) break_show();
+    if (e == BREAK_DUE) {
+        break_show();
+        if (theme.break_sound) spawn(txt.break_sound_cmd.c_str(), "--id", txt.break_sound_id.c_str());
+    }
     else if (e == BREAK_OVER) break_hide();
     else if (bsurf) bdirty = true;  // the countdown
     if (panel_open) ndirty = true;   // the tile's "in …"
