@@ -631,6 +631,7 @@ void check_battery() {
 // ── screen time: the focused app per day, from niri's window events ─────────
 std::map<uint64_t, std::string> win_app;  // window id -> app id
 std::map<uint64_t, int> win_pid;          // window id -> pid (battery saver: apps with a window are never paused)
+void saver_apps();
 std::string st_app, st_day, st_total_text;  // app being counted (empty: none), date of st_today, bar text
 int64_t st_since;                           // monotonic ms the current stretch began: suspend never counts
 bool st_idle, st_changed;
@@ -985,12 +986,15 @@ void niri_event(const std::string& line) {
         } else if (j.contains("WindowOpenedOrChanged")) {
             auto& w = j["WindowOpenedOrChanged"]["window"];
             std::string a = w["app_id"].is_string() ? w["app_id"].get<std::string>() : "";
+            bool fresh = !win_pid.count(w["id"].get<uint64_t>());
             win_app[w["id"]] = a;
             if (w["pid"].is_number()) win_pid[w["id"]] = w["pid"];
+            if (fresh && theme.saver > 0) saver_apps();  // a new window: its app is no background one
             if (w["is_focused"].get<bool>() && app_label(a) != st_app) st_focus(a, true);
         } else if (j.contains("WindowClosed")) {
             win_app.erase(j["WindowClosed"]["id"].get<uint64_t>());
             win_pid.erase(j["WindowClosed"]["id"].get<uint64_t>());
+            if (theme.saver > 0) saver_apps();  // its app may be a background one now
         } else if (j.contains("WindowFocusChanged")) {
             auto& id = j["WindowFocusChanged"]["id"];
             auto it = id.is_null() ? win_app.end() : win_app.find(id.get<uint64_t>());
@@ -1890,13 +1894,19 @@ const TrayEntry* tray_find(TrayApp& a, const std::vector<std::string>& words) {
     return nullptr;
 }
 
+// Battery saver paused it: wake it before talking to it (a frozen app answers nothing and can't even quit).
+// It stays awake until the saver turns off.
+void saver_wake(const TrayApp& a) {
+    std::string sc = a.pid > 0 ? app_scope(a.pid) : "";
+    if (!saver_paused.count(sc)) return;
+    systemctl_user({"thaw", sc});
+    saver_paused.erase(sc);
+    saver_woken.insert(sc);
+    saver_save();
+}
+
 void tray_open(TrayApp& a) {  // the app's main window; apps that ignore Activate get their menu's "Open" / "Show"
-    if (std::string sc = a.pid > 0 ? app_scope(a.pid) : ""; saver_paused.count(sc)) {  // battery saver paused it: wake it first
-        systemctl_user({"thaw", sc});
-        saver_paused.erase(sc);
-        saver_woken.insert(sc);
-        saver_save();
-    }
+    saver_wake(a);
     std::string key = a.key;
     try {
         a.proxy->callMethodAsync("Activate").onInterface(SNI).withTimeout(std::chrono::milliseconds(cfg.tray_call_ms))
@@ -1910,6 +1920,7 @@ void tray_open(TrayApp& a) {  // the app's main window; apps that ignore Activat
 }
 
 void tray_quit(TrayApp& a) {  // the app's own Quit (it saves and exits cleanly), else SIGTERM
+    saver_wake(a);
     if (const TrayEntry* q = tray_find(a, txt.tray_quit_words)) tray_menu_click(a, q->id);
     else if (a.pid > 0) kill(a.pid, SIGTERM);
 }
@@ -3883,7 +3894,7 @@ void popup_click() {
             if (size_t(h.idx) < tray.size()) {
                 TrayApp& a = *tray[h.idx];
                 if (a.key == tray_expanded) tray_expanded.clear();
-                else { tray_read_menu(a); tray_expanded = a.key; }
+                else { saver_wake(a); tray_read_menu(a); tray_expanded = a.key; }
                 popup_resize();
             }
             break;
@@ -4244,7 +4255,14 @@ void save_style() {
 
 // theme.conf changed (nsettings or a hand edit): new colours/font redraw, new size/style rebuild the surfaces.
 void saver_apply();
-bool saver_active();
+std::string saver_applied_sig;  // the saver settings last applied
+std::string saver_sig() {       // everything in theme.conf the saver acts on
+    std::ostringstream o;
+    o << theme.saver << " " << theme.saver_dim << " " << theme.saver_cap << " " << theme.saver_idle_medium << " " << theme.saver_idle_max;
+    for (auto& [k, v] : theme.saver_on) o << " " << k << v;
+    for (auto& k : theme.saver_keep) o << " " << k;
+    return o.str();
+}
 
 void theme_cb(pa_mainloop_api*, pa_io_event*, int fd, pa_io_event_flags_t, void*) {
     if (!theme_changed(fd)) return;
@@ -4255,7 +4273,8 @@ void theme_cb(pa_mainloop_api*, pa_io_event*, int fd, pa_io_event_flags_t, void*
     S = ui_scale("bar");
     parse_style(theme.bar_style);
     sync_niri_theme();  // niri can't read theme.conf: keep its include in step, hand edits included
-    if (theme.saver > 0 || saver_active()) saver_apply();  // level, its switches, or kept apps changed
+    if (saver_sig() != saver_applied_sig) saver_apply();  // level, its switches or kept apps changed (nothing else: your
+                                                           // brightness etc. changed meanwhile stays)
     bool resized = S != old_s || theme.font_scale != old_text;  // the bar's height follows both
     if ((resized || style != old_style) && !hidden) { destroy_surface(); create_surface(); }
     if (resized) { panel_close(); tools_close(); }
@@ -4470,7 +4489,6 @@ struct SaverSnap {
 };
 SaverSnap snap;
 std::set<std::string> saver_slowed, saver_paused;  // app scopes given idle CPU weight / frozen by us
-bool saver_active() { return snap.on; }
 void ov_toggle();
 
 void saver_save() {
@@ -4505,7 +4523,8 @@ void saver_apps() {
         std::string sc = a->pid > 0 ? app_scope(a->pid) : "";
         if (sc.empty()) continue;
         bool keep = std::find(theme.saver_keep.begin(), theme.saver_keep.end(), a->name) != theme.saver_keep.end();
-        if (saver_does("pause") && !keep && !windowed.count(sc) && !saver_woken.count(sc)) pause.insert(sc);
+        if (windowed.count(sc)) continue;  // in use, or a terminal's group the app was started from: left alone
+        if (saver_does("pause") && !keep && !saver_woken.count(sc)) pause.insert(sc);
         else if (saver_does("apps")) slow.insert(sc);
     }
     for (auto& sc : saver_paused) if (!pause.count(sc)) systemctl_user({"thaw", sc});
@@ -4536,7 +4555,15 @@ SaverWant saver_want(const SaverSnap& s, bool wifi_used, bool bt_used) {
     return w;
 }
 
+pa_time_event* tick_ev;  // the bar's clock tick; the saver changes its pace
+
 void saver_apply() {
+    saver_applied_sig = saver_sig();
+    if (tick_ev) {  // re-time the tick now: max's minimal bar ticks once a minute, everything else every second
+        timeval tv;
+        gettimeofday(&tv, nullptr);
+        api->time_restart(tick_ev, &tv);
+    }
     if (theme.saver > 0 && !snap.on) {  // turning on: the way things are now
         snap = {true, power, bri, kbd_level, wifi_on, bt_powered, ov_on};
         saver_save();
@@ -4856,7 +4883,7 @@ int main(int argc, char** argv) {
     timeval tv;
     gettimeofday(&tv, nullptr);
     tv.tv_sec += 1; tv.tv_usec = 0;
-    api->time_new(api, &tv, tick_cb, nullptr);
+    tick_ev = api->time_new(api, &tv, tick_cb, nullptr);
 
     create_surface();
     game_recover();

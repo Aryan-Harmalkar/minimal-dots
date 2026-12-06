@@ -204,6 +204,7 @@ struct Config {
     int pop_row_h = 34, pop_rows = 8, pop_pad = 6;
     int preview_h = 220;                 // wallpaper preview
     int saver_dim_max = 90, saver_idle_top = 30, saver_step = 5;  // battery saver sliders
+    int tray_call_ms = 500;  // D-Bus calls to a background app wait at most this long
     int slide_min[5] = {0, 5, 15, 30, 60};  // slideshow choices, minutes (txt.slide_opts)
     int ring_w = 2;                      // keyboard focus ring
     double scroll_step = 48;
@@ -1414,7 +1415,10 @@ void read_tray_apps() {
         for (auto& it : items) {  // "service/path"
             size_t sl = it.find('/');
             auto p = sdbus::createProxy(*sbus, sdbus::ServiceName{it.substr(0, sl)}, sdbus::ObjectPath{sl == std::string::npos ? "/StatusNotifierItem" : it.substr(sl)});
-            std::string title = p->getProperty("Title").onInterface("org.kde.StatusNotifierItem").get<std::string>();
+            sdbus::Variant v;  // a hung (or battery-saver-paused) app must not freeze Settings
+            p->callMethod("Get").onInterface("org.freedesktop.DBus.Properties").withTimeout(std::chrono::milliseconds(cfg.tray_call_ms))
+                .withArguments(std::string("org.kde.StatusNotifierItem"), std::string("Title")).storeResultsTo(v);
+            std::string title = v.containsValueOfType<std::string>() ? v.get<std::string>() : "";
             if (!title.empty() && std::find(tray_names.begin(), tray_names.end(), title) == tray_names.end()) tray_names.push_back(title);
         }
     } catch (const sdbus::Error&) {}  // no bar running (no watcher), or an app gone meanwhile
