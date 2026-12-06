@@ -150,6 +150,8 @@ struct Strings {
                                          "Brightness", "Network", "Bluetooth", "Background apps", "Notifications", "Digital wellbeing", "Game mode", "Power mode", "Battery"};
     // wallpaper
     std::string wall_card = "Current wallpaper", change_wall = "Change…", no_wall = "No wallpaper set";
+    std::string slideshow = "Slideshow", slideshow_desc = "A new still wallpaper this often; rests while a live one plays";
+    std::string slide_opts[5] = {"Off", "5 min", "15 min", "30 min", "1 hour"};
     std::string lock_wall_card = "Lock screen wallpaper", lock_same = "Same as desktop", lock_same_desc = "Off: pick a still image for the lock and login screens";
     std::string live_card = "Live wallpaper", live_on = "Live wallpapers", live_on_desc = "Play videos picked in the Live tab (Mod+T)";
     std::string live_pause = "Pause when", live_pause_desc = "Stops decoding while covered";
@@ -191,6 +193,7 @@ struct Config {
     int btn_h = 32, btn_pad = 16, choice_w = 340;
     int pop_row_h = 34, pop_rows = 8, pop_pad = 6;
     int preview_h = 220;                 // wallpaper preview
+    int slide_min[5] = {0, 5, 15, 30, 60};  // slideshow choices, minutes (txt.slide_opts)
     int ring_w = 2;                      // keyboard focus ring
     double scroll_step = 48;
     double card_alpha_dark = 0.55, card_alpha_light = 0.7, sidebar_alpha_dark = 0.9;
@@ -849,11 +852,20 @@ double preview(double y, cairo_surface_t* img) {
 
 void page_wallpaper() {
     double pw = cx1 - cx0 - 2 * cfg.row_pad;
-    double t = card(txt.wall_card, 1, 0, cfg.preview_h + cfg.row_pad);
+    double t = card(txt.wall_card, 2, 0, cfg.preview_h + cfg.row_pad);
     if (!wall_preview || cairo_image_surface_get_width(wall_preview) != int(pw * S)) read_wallpaper(int(pw * S), int(cfg.preview_h * S));
     double y = preview(t, wall_preview);
     double r = label(y, wall_path.empty() ? txt.no_wall : fs::path(wall_live.empty() ? wall_path : wall_live.substr(wall_live.find(':') + 1)).filename().string());
     button(r, y, txt.change_wall, [] { niri_spawn({"nwall", "pick"}); running = false; }, true);
+    y += cfg.row_h;  // slideshow, same choices as the picker's footer (wallpaper.slideshow)
+    r = label(y, txt.slideshow, txt.slideshow_desc);
+    int ss = -1;
+    for (int i = 0; i < 5; i++) if (theme.slideshow_min == cfg.slide_min[i]) ss = i;
+    segmented(r, y, std::vector<std::string>(txt.slide_opts, txt.slide_opts + 5), ss, [](int i) {
+        theme.slideshow_min = cfg.slide_min[i];
+        commit();
+        niri_spawn({"pkill", "-USR2", "-x", "nwall"});  // nwall starts, changes or stops its timer
+    });
 
     // lock screen: the desktop's still, or an own image picked in `nwall pick lock`
     t = card(txt.lock_wall_card, 2, 0, cfg.preview_h + cfg.row_pad);
