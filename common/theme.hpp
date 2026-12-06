@@ -63,6 +63,10 @@ struct Theme {
     int saver_dim = 30, saver_cap = 30;       // medium: brightness this % lower; max: at most this %
     int saver_idle_medium = 2, saver_idle_max = 1;  // screen off after at most this many minutes
     std::vector<std::string> saver_keep;      // background apps max never pauses (tray titles)
+    // break reminders (nbar): every break_every minutes of screen time, a break_len-second break
+    bool break_on = false, break_sound = true;
+    int break_every = 30, break_len = 60, break_snooze = 5;
+    std::string break_style = "card";         // card | dim
     // live (video) wallpaper, played by nlive
     bool live_enabled = true;
     std::string live_pause = "maximized";  // never | maximized | any: pause while a window covers the screen / any is open
@@ -109,9 +113,9 @@ inline bool wall_fx_on(const std::string& k) {
 inline const char* bar_modules[] = {"workspaces", "music", "clock", "speed", "data", "sysmon", "volume", "brightness",
                                     "network", "bluetooth", "tray", "notifications", "screentime", "game", "power", "battery"};
 // side panel: tiles first (PANEL_TILES of them), then sections
-inline const char* panel_items[] = {"wifi", "bluetooth", "dnd", "awake", "game", "power", "saver", "sound", "calendar", "system",
-                                    "screentime", "disk", "network", "sliders", "media", "notifications", "stats"};
-inline constexpr int PANEL_ITEMS = sizeof(panel_items) / sizeof(*panel_items), PANEL_TILES = 12;
+inline const char* panel_items[] = {"wifi", "bluetooth", "dnd", "awake", "game", "power", "saver", "breaks", "sound", "calendar",
+                                    "system", "screentime", "disk", "network", "sliders", "media", "notifications", "stats"};
+inline constexpr int PANEL_ITEMS = sizeof(panel_items) / sizeof(*panel_items), PANEL_TILES = 13;
 inline bool panel_shows(const std::string& m) { auto it = theme.panel_show.find(m); return it == theme.panel_show.end() || it->second; }
 // battery saver actions: medium's run in both levels, max's only in max (Settings > Battery switches each one)
 inline const char* saver_medium_actions[] = {"profile", "refresh", "dim", "keyboard", "wallpaper", "apps", "bar", "overlay", "idle"};
@@ -215,6 +219,12 @@ inline void load_theme() {
         else if (k == "wallpaper.transition_ms") theme.wall_fx_ms = std::clamp(atoi(v.c_str()), 100, 3000);
         else if (k == "wallpaper.slideshow") theme.slideshow_min = std::clamp(atoi(v.c_str()), 0, 24 * 60);
         else if (k == "saver.level") theme.saver = v == "max" ? 2 : v == "medium" ? 1 : 0;
+        else if (k == "break.on") theme.break_on = yes(v);
+        else if (k == "break.every") theme.break_every = std::clamp(atoi(v.c_str()), 5, 240);
+        else if (k == "break.length") theme.break_len = std::clamp(atoi(v.c_str()), 10, 3600);
+        else if (k == "break.style") theme.break_style = v == "dim" ? "dim" : "card";
+        else if (k == "break.sound") theme.break_sound = yes(v);
+        else if (k == "break.snooze") theme.break_snooze = std::clamp(atoi(v.c_str()), 1, 60);
         else if (k.rfind("saver.do.", 0) == 0) theme.saver_on[k.substr(9)] = yes(v);
         else if (k == "saver.dim") theme.saver_dim = std::clamp(atoi(v.c_str()), 0, 90);
         else if (k == "saver.cap") theme.saver_cap = std::clamp(atoi(v.c_str()), 5, 100);
@@ -335,6 +345,12 @@ inline bool save_theme() {
     o << "   # all | none | comma list\n"
       << "wallpaper.transition_ms = " << theme.wall_fx_ms << "\n"
       << "wallpaper.slideshow = " << theme.slideshow_min << "   # minutes between still wallpapers, 0 = off\n\n"
+      << "break.on = " << (theme.break_on ? "true" : "false") << "   # break reminders\n"
+      << "break.every = " << theme.break_every << "   # minutes of screen time between breaks\n"
+      << "break.length = " << theme.break_len << "   # seconds\n"
+      << "break.style = " << theme.break_style << "   # card | dim\n"
+      << "break.sound = " << (theme.break_sound ? "true" : "false") << "\n"
+      << "break.snooze = " << theme.break_snooze << "   # minutes\n\n"
       << "saver.level = " << saver_levels[std::clamp(theme.saver, 0, 2)] << "   # battery saver: off | medium | max\n"
       << "saver.dim = " << theme.saver_dim << "   # medium: brightness this % lower\n"
       << "saver.cap = " << theme.saver_cap << "   # max: brightness at most this %\n"

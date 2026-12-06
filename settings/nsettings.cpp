@@ -72,7 +72,7 @@ struct Strings {
     std::string compress_qs[3] = {"Lossless", "Visually lossless", "Small"};
     std::string panel_width = "Width", panel_open = "Open now", panel_show = "Show", width_fmt = "%d %%";
     std::string panel_notifs = "Notifications shown", tiles_card = "Tiles", sections_card = "Sections";
-    std::string panel_names[PANEL_ITEMS] = {"Wi-Fi", "Bluetooth", "Do Not Disturb", "Stay awake", "Game mode", "Power profile", "Battery saver",
+    std::string panel_names[PANEL_ITEMS] = {"Wi-Fi", "Bluetooth", "Do Not Disturb", "Stay awake", "Game mode", "Power profile", "Battery saver", "Break reminders",
                                    "Sound", "Calendar", "System monitor", "Digital wellbeing", "Disk activity", "Network speed & data",
                                    "Volume & brightness", "Now playing", "Notifications", "Battery, CPU, RAM, time"};
     std::string fx_card = "Transitions", fx_speed = "Length", fx_speed_desc = "Each change picks one of the switched-on ones";
@@ -85,6 +85,11 @@ struct Strings {
     std::string game_toggle = "Game mode now", game_toggle_desc = "Mod+Shift+G, or the 󰊴 bar item", game_switch = "Switch";
     std::string profiles[3] = {"Saver", "Balanced", "Turbo"};
     const char* profile_keys[3] = {"power-saver", "balanced", "performance"};
+    std::string break_card = "Break reminders", break_on = "Remind me", break_on_desc = "Shows over fullscreen apps and games";
+    std::string break_every = "Every", break_len = "Break length", break_style = "Alert", break_sound = "Sound", break_snooze = "Snooze for";
+    std::string break_styles[2] = {"Card", "Dim screen"}, break_style_keys[2] = {"card", "dim"};
+    std::string break_snoozes[3] = {"5 min", "10 min", "15 min"};
+    std::string secs_fmt = "%d s", mins_secs_fmt = "%d min %d s";
     std::string saver_card = "Battery saver", saver_level = "Level", saver_level_desc = "Off puts everything back as it was";
     std::string saver_levels[3] = {"Off", "Medium", "Max"};
     std::string saver_medium_card = "Medium and Max", saver_max_card = "Max also", saver_keep_card = "Max never pauses";
@@ -204,6 +209,8 @@ struct Config {
     int pop_row_h = 34, pop_rows = 8, pop_pad = 6;
     int preview_h = 220;                 // wallpaper preview
     int saver_dim_max = 90, saver_idle_top = 30, saver_step = 5;  // battery saver sliders
+    int break_every_min = 5, break_every_max = 120, break_len_min = 20, break_len_max = 900, break_len_step = 10;
+    int break_snooze_min[3] = {5, 10, 15};
     int tray_call_ms = 500;  // D-Bus calls to a background app wait at most this long
     int slide_min[5] = {0, 5, 15, 30, 60};  // slideshow choices, minutes (txt.slide_opts)
     int ring_w = 2;                      // keyboard focus ring
@@ -1321,6 +1328,39 @@ void page_wellbeing() {
     t = card(txt.wb_options, 1);
     double r = label(t, txt.wb_report, txt.wb_report_desc);
     toggle(r, t, theme.wb_report, [](bool on) { theme.wb_report = on; commit(); });
+
+    // break reminders: nbar counts the screen time and shows the alert (theme break.*)
+    bool off = !theme.break_on;
+    t = card(txt.break_card, 6);
+    r = label(t, txt.break_on, txt.break_on_desc);
+    toggle(r, t, theme.break_on, [](bool on) { theme.break_on = on; commit(); });
+    y = t + cfg.row_h;
+    r = label(y, txt.break_every, "", off);
+    char b[48];
+    snprintf(b, sizeof b, txt.minutes_fmt.c_str(), theme.break_every);
+    slider(r, y, theme.break_every, cfg.break_every_min, cfg.break_every_max, cfg.saver_step, b,
+           [](double v) { theme.break_every = int(v); dirty = true; }, off);
+    y += cfg.row_h;
+    r = label(y, txt.break_len, "", off);
+    int sec = theme.break_len;
+    if (sec < 60) snprintf(b, sizeof b, txt.secs_fmt.c_str(), sec);
+    else if (sec % 60 == 0) snprintf(b, sizeof b, txt.minutes_fmt.c_str(), sec / 60);
+    else snprintf(b, sizeof b, txt.mins_secs_fmt.c_str(), sec / 60, sec % 60);
+    slider(r, y, sec, cfg.break_len_min, cfg.break_len_max, cfg.break_len_step, b,
+           [](double v) { theme.break_len = int(v); dirty = true; }, off);
+    y += cfg.row_h;
+    r = label(y, txt.break_style, "", off);
+    segmented(r, y, {txt.break_styles[0], txt.break_styles[1]}, theme.break_style == "dim",
+              [](int i) { theme.break_style = txt.break_style_keys[i]; commit(); }, {off, off});
+    y += cfg.row_h;
+    r = label(y, txt.break_sound, "", off);
+    toggle(r, y, theme.break_sound, [](bool on) { theme.break_sound = on; commit(); }, off);
+    y += cfg.row_h;
+    r = label(y, txt.break_snooze, "", off);
+    int sn = -1;
+    for (int i = 0; i < 3; i++) if (theme.break_snooze == cfg.break_snooze_min[i]) sn = i;
+    segmented(r, y, {txt.break_snoozes[0], txt.break_snoozes[1], txt.break_snoozes[2]}, sn,
+              [](int i) { theme.break_snooze = cfg.break_snooze_min[i]; commit(); }, {off, off, off});
 }
 
 void page_game() {

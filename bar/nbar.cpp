@@ -87,6 +87,10 @@ struct Strings {
     std::string bt_busy = "Connecting…", bt_paired = "Paired", bt_battery = "󰥉 %d%%", bt_settings = "󰒓  Bluetooth settings";
     std::map<std::string, std::string> bt_icons = {{"audio-headset", "󰋋"}, {"audio-headphones", "󰋋"}, {"audio-card", "󰓃"},
         {"input-mouse", "󰍽"}, {"input-keyboard", "󰌌"}, {"input-gaming", "󰊴"}, {"phone", "󰏲"}, {"computer", "󰌢"}};
+    std::string t_breaks = "Breaks", break_icon = "󰈈", break_title = "Time for a break", break_soon = "in %dm", break_now = "Now";
+    std::string break_look = "Look away from the screen", break_move = "Stand up, stretch and look away";
+    std::string break_snooze = "Snooze %dm", break_skip = "Skip";
+    std::string break_sound_cmd = "canberra-gtk-play", break_sound_id = "bell";  // freedesktop sound theme
     std::string t_saver = "Battery saver", saver_icon = "󰌪", saver_levels[3] = {"Off", "Medium", "Max"};
     std::string tray = "󰀻", tray_title = "Background apps", tray_none = "No background apps", tray_open = "Open", tray_quit = "Quit";
     std::string tray_more = "󰅂", tray_less = "󰅀", tray_check = "󰄬";
@@ -228,6 +232,12 @@ struct Config {
     int session_settle_ms = 5000;  // after restoring Bluetooth / power profile, wait this long before tracking changes
     std::string saver_file = "nbar-saver";  // in $XDG_RUNTIME_DIR while the battery saver is on: what to restore
     int saver_tick_s = 60;                    // max's minimal bar redraws this often
+    // break reminders: card size and gap under the bar; a break this long or longer says "stand up"
+    int break_w = 440, break_h = 104, break_gap = 12, break_pad = 16, break_btn_h = 30, break_btn_pad = 14, break_radius = 16;
+    int break_move_s = 120;
+    std::string locker = "nlock";  // no break alert while it runs (the overlay layer would cover the lock screen)
+    int64_t break_max_step_ms = 120000;  // a longer gap between steps (a stalled loop) counts as this much
+    double break_count_pt = 20, break_dim_alpha = 0.88, break_dim_k = 2.2;  // countdown size; dim screen: shade, text scale
     std::string wall_daemon = "nwall";       // told (SIGUSR2) when the battery saver changes
     std::string game_file = "nbar-game";  // in $XDG_RUNTIME_DIR while game mode is on: what to restore
     int bri_min = 1;                 // % floor so the screen never goes black
@@ -270,13 +280,48 @@ void fit_sizes() {
                          {&cfg.cal_today_r, d.cal_today_r}, {&cfg.vol_pct_w, d.vol_pct_w}, {&cfg.app_name_w, d.app_name_w}, {&cfg.radio, d.radio},
                          {&cfg.osd_w, d.osd_w}, {&cfg.osd_h, d.osd_h}, {&cfg.osd_pad, d.osd_pad}, {&cfg.osd_gap, d.osd_gap},
                          {&cfg.icon_gap, d.icon_gap}, {&cfg.gap_artist, d.gap_artist}, {&cfg.gap_progress, d.gap_progress},
-                         {&cfg.gap_times, d.gap_times}, {&cfg.art_size, d.art_size}, {&cfg.art_gap, d.art_gap}})
+                         {&cfg.gap_times, d.gap_times}, {&cfg.art_size, d.art_size}, {&cfg.art_gap, d.art_gap},
+                         {&cfg.break_w, d.break_w}, {&cfg.break_h, d.break_h}, {&cfg.break_pad, d.break_pad},
+                         {&cfg.break_btn_h, d.break_btn_h}, {&cfg.break_btn_pad, d.break_btn_pad}})
         grow(*v, dv);
     growd(cfg.panel_min_w, d.panel_min_w);
     growd(cfg.panel_max_w, d.panel_max_w);
 }
 
 // ── state ────────────────────────────────────────────────────────────────────
+// Break reminders (theme break.*): screen time you are at counts towards the next break; never while idle or locked.
+enum BreakEvent { BREAK_NONE, BREAK_DUE, BREAK_OVER };
+struct BreakState {
+    int64_t active = 0;        // ms of screen time towards the next break
+    int64_t last = 0;          // the previous step
+    int64_t end = 0;           // > 0 while a break runs: when it ends
+    int64_t snooze_until = 0;
+    int64_t away_since = 0;    // > 0 while idle: since when
+};
+BreakState breaks;
+void break_rest(BreakState& b) { b.active = b.end = b.snooze_until = 0; }  // a break taken: count from zero
+void break_tick();
+void break_click();
+void break_hide();
+extern wl_surface* bsurf;
+
+// One step of the break clock at `now` (ms): DUE starts a break of `len`, OVER ends it (also when you walked away).
+BreakEvent break_step(BreakState& b, int64_t now, bool away, int64_t every, int64_t len) {
+    int64_t dt = b.last ? std::clamp<int64_t>(now - b.last, 0, cfg.break_max_step_ms) : 0;
+    b.last = now;
+    if (b.end) {
+        if (now < b.end && !away) return BREAK_NONE;
+        break_rest(b);
+        return BREAK_OVER;
+    }
+    if (away) return BREAK_NONE;
+    b.active += dt;
+    if (now < b.snooze_until || b.active < every) return BREAK_NONE;
+    b.end = now + len;
+    b.snooze_until = 0;
+    return BREAK_DUE;
+}
+
 struct Ws {
     uint64_t id; int idx; bool active, focused, occupied; std::string output;
     bool operator==(const Ws&) const = default;
@@ -713,11 +758,17 @@ void st_tick() {
 const ext_idle_notification_v1_listener st_idle_lis = {
     .idled = [](void*, ext_idle_notification_v1*) {
         int64_t now = st_now();
+        breaks.away_since = now - cfg.st_idle_s * 1000LL;
         st_flush(now - cfg.st_idle_s * 1000LL);  // those idle seconds weren't use
         st_idle = true;
         st_since = now;
     },
-    .resumed = [](void*, ext_idle_notification_v1*) { st_idle = false; st_since = st_now(); },
+    .resumed = [](void*, ext_idle_notification_v1*) {
+        st_idle = false;
+        st_since = st_now();
+        if (breaks.away_since && st_since - breaks.away_since >= theme.break_len * 1000LL) break_rest(breaks);  // you took one
+        breaks.away_since = 0;
+    },
 };
 ext_idle_notifier_v1* idle_notifier;
 
@@ -3059,7 +3110,7 @@ void open_popup(Pop kind, const Hit& h, uint32_t serial, bool from_panel = false
 }
 
 // ── side panel ───────────────────────────────────────────────────────────────
-enum NAct { NA_WIFI, NA_WIFI_MORE, NA_BT, NA_BT_MORE, NA_DND, NA_AWAKE, NA_GAME, NA_POWER, NA_SAVER, NA_VOL, NA_BRI, NA_PREV, NA_PLAY, NA_NEXT,
+enum NAct { NA_WIFI, NA_WIFI_MORE, NA_BT, NA_BT_MORE, NA_DND, NA_AWAKE, NA_GAME, NA_POWER, NA_SAVER, NA_BREAKS, NA_VOL, NA_BRI, NA_PREV, NA_PLAY, NA_NEXT,
             NA_CLEAR, NA_SETTINGS, NA_POWERMENU, NA_SOUND, NA_CAL, NA_SYS, NA_TIME, NA_KBD, NA_DISK };
 struct NHit { double x0, y0, x1, y1; NAct act; };
 std::vector<NHit> nhits;
@@ -3072,6 +3123,14 @@ double panel_scroll, panel_max_scroll;  // how far the part above the footer is 
 pa_time_event* panel_timer;     // close after the pointer left
 void idle_pause_sync();
 void signal_named(const std::string& name, int sig);
+
+std::string break_sub() {  // the tile: minutes to the next break, "Now" during one, "Off"
+    if (!theme.break_on) return txt.s_off;
+    if (breaks.end) return txt.break_now;
+    char b[32];
+    snprintf(b, sizeof b, txt.break_soon.c_str(), int(std::max<int64_t>(1, (theme.break_every * 60000LL - breaks.active + 59999) / 60000)));
+    return b;
+}
 
 int panel_width() {  // % of the screen (the bar spans it), in logical units
     return int(std::clamp(BW * theme.panel_width / 100.0 / S, cfg.panel_min_w, cfg.panel_max_w));
@@ -3261,6 +3320,7 @@ void paint_panel(cairo_t* cr) {
         {txt.game, txt.t_game, game ? txt.s_on : txt.s_off, game, NA_GAME, NA_GAME, false},
         {txt.i_power, txt.t_power, power.empty() ? txt.s_unavail : txt.profile_names[pi], pi == 2, NA_POWER, NA_POWER, false},
         {txt.saver_icon, txt.t_saver, txt.saver_levels[std::clamp(theme.saver, 0, 2)], theme.saver > 0, NA_SAVER, NA_SAVER, false},
+        {txt.break_icon, txt.t_breaks, break_sub(), theme.break_on, NA_BREAKS, NA_BREAKS, false},
         {txt.vol, txt.t_sound, txt.s_sound, false, NA_SOUND, NA_SOUND, true},   // these open the bar's popups beside the panel
         {txt.i_cal, txt.t_cal, calb, false, NA_CAL, NA_CAL, true},
         {txt.cpu, txt.t_sys, sysb, false, NA_SYS, NA_SYS, true},
@@ -3462,6 +3522,7 @@ void panel_click(double x, double y, uint32_t serial) {
         case NA_GAME: game_toggle(); break;
         case NA_POWER: power_cycle(); break;
         case NA_SAVER: theme.saver = (theme.saver + 1) % 3; save_theme(); ndirty = true; break;  // Off, Medium, Max; theme_cb applies it
+        case NA_BREAKS: theme.break_on = !theme.break_on; breaks = {}; save_theme(); break_tick(); ndirty = true; break;
         case NA_SOUND:
         case NA_CAL:
         case NA_SYS:
@@ -4160,6 +4221,7 @@ const wl_pointer_listener ptr_lis = {
         if (ptr_surf == nsurf) panel_click(px, py + panel_scroll, serial);  // hits are in scrolled coordinates
         else if (ptr_surf == tsurf) { for (auto& h : thits) if (py >= h.y0 && py < h.y1) { tools_run(h.tool); break; } }
         else if (ptr_surf == psurf) popup_click();
+        else if (ptr_surf == bsurf) break_click();
         else if (ptr_surf == surf) bar_click(button, serial);
     },
     .axis = [](void*, wl_pointer*, uint32_t, uint32_t axis, wl_fixed_t v) {
@@ -4273,6 +4335,7 @@ void theme_cb(pa_mainloop_api*, pa_io_event*, int fd, pa_io_event_flags_t, void*
     S = ui_scale("bar");
     parse_style(theme.bar_style);
     sync_niri_theme();  // niri can't read theme.conf: keep its include in step, hand edits included
+    if (!theme.break_on && bsurf) break_hide();
     if (saver_sig() != saver_applied_sig) saver_apply();  // level, its switches or kept apps changed (nothing else: your
                                                            // brightness etc. changed meanwhile stays)
     bool resized = S != old_s || theme.font_scale != old_text;  // the bar's height follows both
@@ -4315,6 +4378,183 @@ const zwlr_layer_surface_v1_listener olsurf_lis = {
     },
     .closed = [](void*, zwlr_layer_surface_v1*) { hide_osd(); },
 };
+
+// ── break alert: overlay layer, so it shows over fullscreen apps and games; never takes the keyboard ──
+wl_surface* bsurf;
+zwlr_layer_surface_v1* blsurf;
+Buf bbufs[2];
+int BKW, BKH, BKBW, BKBH;  // logical / pixels
+bool bconfigured, bdirty;
+pa_time_event* break_timer;
+struct BHit { double x0, y0, x1, y1; bool snooze; };
+std::vector<BHit> bhits;
+
+void paint_break(cairo_t* cr) {
+    cairo_scale(cr, S, S);
+    cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+    cairo_set_source_rgba(cr, 0, 0, 0, 0);
+    cairo_paint(cr);
+    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+    bool dim = theme.break_style == "dim";
+    double k = dim ? cfg.break_dim_k : 1, p = cfg.break_pad;
+    int64_t left = std::max<int64_t>(0, breaks.end - mono_ms()) / 1000;
+    char count[32], snooze[32];
+    snprintf(count, sizeof count, "%lld:%02lld", (long long)(left / 60), (long long)(left % 60));
+    snprintf(snooze, sizeof snooze, txt.break_snooze.c_str(), theme.break_snooze);
+    const std::string& body = theme.break_len >= cfg.break_move_s ? txt.break_move : txt.break_look;
+    PangoLayout* L = pango_cairo_create_layout(cr);
+    bhits.clear();
+    auto button = [&](const std::string& t, double x_right, double y, bool snz, bool accent) {  // returns its left edge
+        set_font(L, cfg.popup_pt * k, true);
+        auto [w, h] = layout(L, esc(t));
+        double bw = w + 2 * cfg.break_btn_pad * k, bh = cfg.break_btn_h * k, x = x_right - bw;
+        round_rect(cr, x, y, bw, bh, bh / 2);
+        rgb(cr, accent ? pal.accent : pal.border);
+        cairo_fill(cr);
+        show(cr, L, x + cfg.break_btn_pad * k, y + (bh - h) / 2.0, accent ? pal.surface : pal.text);
+        bhits.push_back({x, y, x + bw, y + bh, snz});
+        return x;
+    };
+    if (dim) {  // the whole screen, a big countdown in the middle
+        cairo_set_source_rgba(cr, (pal.background >> 16 & 255) / 255.0, (pal.background >> 8 & 255) / 255.0, (pal.background & 255) / 255.0, cfg.break_dim_alpha);
+        cairo_paint(cr);
+        double y = BKH / 2.0 - 2 * cfg.break_btn_h * k;
+        auto centred = [&](const std::string& t, double pt, bool bold, uint32_t c) {
+            set_font(L, pt, bold);
+            auto [w, h] = layout(L, t);
+            show(cr, L, (BKW - w) / 2.0, y, c);
+            y += h + cfg.break_gap;
+        };
+        centred(col(pal.accent, txt.break_icon) + "  " + esc(txt.break_title), cfg.title_pt * k, true, pal.text);
+        centred(count, cfg.break_count_pt * k, true, pal.text);
+        centred(esc(body), cfg.popup_pt * k, false, pal.muted);
+        set_font(L, cfg.popup_pt * k, true);  // Skip, centred under the text
+        auto [sw, sh] = layout(L, esc(txt.break_skip));
+        button(txt.break_skip, (BKW + sw) / 2.0 + cfg.break_btn_pad * k, y + cfg.break_gap, false, true);
+    } else {  // a card at the top
+        double lw = cfg.line_w;
+        round_rect(cr, lw / 2, lw / 2, BKW - lw, BKH - lw, cfg.break_radius);
+        rgb(cr, pal.surface);
+        cairo_fill_preserve(cr);
+        rgb(cr, pal.accent);
+        cairo_set_line_width(cr, lw);
+        cairo_stroke(cr);
+        set_font(L, cfg.title_pt);
+        auto [iw, ih] = layout(L, txt.break_icon);
+        show(cr, L, p, p, pal.accent);
+        double tx = p + iw + cfg.icon_gap;
+        set_font(L, cfg.break_count_pt, true);
+        auto [cw, ch] = layout(L, count);
+        show(cr, L, BKW - p - cw, p - 2, pal.text);
+        set_font(L, cfg.popup_pt, true);
+        auto [tw, th] = layout(L, esc(txt.break_title), int(BKW - p - cw - cfg.icon_gap - tx));
+        show(cr, L, tx, p, pal.text);
+        set_font(L, cfg.small_pt);
+        layout(L, esc(body), int(BKW - p - cw - cfg.icon_gap - tx));
+        show(cr, L, tx, p + th + 2, pal.muted);
+        double by = BKH - p - cfg.break_btn_h;
+        double x = button(txt.break_skip, BKW - p, by, false, false);
+        button(snooze, x - cfg.icon_gap, by, true, true);
+    }
+    g_object_unref(L);
+}
+
+void draw_break() {
+    bdirty = false;
+    if (!bconfigured || !bsurf) return;
+    Buf* b = get_buf(shm, bbufs, BKBW, BKBH);
+    if (!b) { pending_draw = true; return; }
+    cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, BKBW, BKBH, BKBW * 4);
+    cairo_t* cr = cairo_create(cs);
+    paint_break(cr);
+    cairo_destroy(cr);
+    cairo_surface_destroy(cs);
+    wl_surface_attach(bsurf, b->b, 0, 0);
+    wl_surface_damage_buffer(bsurf, 0, 0, BKBW, BKBH);
+    wl_surface_commit(bsurf);
+    b->busy = true;
+}
+
+void break_hide() {
+    if (break_timer) { api->time_free(break_timer); break_timer = nullptr; }
+    if (!bsurf) return;
+    if (ptr_surf == bsurf) ptr_surf = nullptr;
+    zwlr_layer_surface_v1_destroy(blsurf);
+    wl_surface_destroy(bsurf);
+    bsurf = nullptr;
+    blsurf = nullptr;
+    for (auto& b : bbufs) buf_free(b);
+    bconfigured = false;
+    ndirty = true;  // the tile's "in …"
+}
+
+const zwlr_layer_surface_v1_listener blsurf_lis = {
+    .configure = [](void*, zwlr_layer_surface_v1* s, uint32_t serial, uint32_t w, uint32_t h) {
+        zwlr_layer_surface_v1_ack_configure(s, serial);
+        BKBW = w; BKBH = h; BKW = int(w / S); BKH = int(h / S); bconfigured = bdirty = true;
+    },
+    .closed = [](void*, zwlr_layer_surface_v1*) { break_hide(); },
+};
+
+void break_tick();
+void break_show() {
+    if (!lsh || bsurf) return;
+    bool dim = theme.break_style == "dim";
+    bsurf = wl_compositor_create_surface(comp);
+    blsurf = zwlr_layer_shell_v1_get_layer_surface(lsh, bsurf, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "nbar-break");
+    if (dim) {
+        zwlr_layer_surface_v1_set_anchor(blsurf, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
+                                                     ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+    } else {
+        zwlr_layer_surface_v1_set_anchor(blsurf, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP);
+        zwlr_layer_surface_v1_set_size(blsurf, int(cfg.break_w * S), int(cfg.break_h * S));
+        zwlr_layer_surface_v1_set_margin(blsurf, int((cfg.bar_h[style] + cfg.break_gap) * S), 0, 0, 0);
+    }
+    zwlr_layer_surface_v1_set_exclusive_zone(blsurf, -1);
+    zwlr_layer_surface_v1_add_listener(blsurf, &blsurf_lis, nullptr);
+    wl_surface_commit(bsurf);
+    if (theme.break_sound) spawn(txt.break_sound_cmd.c_str(), "--id", txt.break_sound_id.c_str());
+    timeval tv;  // the countdown redraws once a second
+    gettimeofday(&tv, nullptr);
+    tv.tv_sec += 1;
+    break_timer = api->time_new(api, &tv, [](pa_mainloop_api* a, pa_time_event* e, const timeval*, void*) {
+        break_tick();
+        if (!bsurf) return;  // break_hide freed this timer
+        timeval t;
+        gettimeofday(&t, nullptr);
+        t.tv_sec += 1;
+        a->time_restart(e, &t);
+    }, nullptr);
+    ndirty = true;
+}
+
+bool process_running(const std::string& name) {
+    std::error_code ec;
+    for (auto& e : std::filesystem::directory_iterator("/proc", ec))
+        if (atoi(e.path().filename().c_str()) > 0 && read_line(e.path() / "comm") == name) return true;
+    return false;
+}
+
+// Called every bar tick and, while the alert shows, every second.
+void break_tick() {
+    if (!theme.break_on) { if (bsurf) break_hide(); breaks = {}; return; }
+    BreakEvent e = break_step(breaks, mono_ms(), st_idle, theme.break_every * 60000LL, theme.break_len * 1000LL);
+    if (e == BREAK_DUE && process_running(cfg.locker)) { breaks.end = 0; return; }  // locked: not over the lock screen; due again later
+    if (e == BREAK_DUE) break_show();
+    else if (e == BREAK_OVER) break_hide();
+    else if (bsurf) bdirty = true;  // the countdown
+    if (panel_open) ndirty = true;   // the tile's "in …"
+}
+
+void break_click() {
+    for (auto& h : bhits) {
+        if (px < h.x0 || px > h.x1 || py < h.y0 || py > h.y1) continue;
+        if (h.snooze) { breaks.end = 0; breaks.snooze_until = mono_ms() + theme.break_snooze * 60000LL; }
+        else break_rest(breaks);
+        break_hide();
+        return;
+    }
+}
 
 void show_osd(Osd kind) {
     if (!lsh || (kind == OSD_VOL ? vol : kind == OSD_BRI ? bri : kind == OSD_BAT ? bat : 0) < 0) return;
@@ -4625,8 +4865,11 @@ void signal_cb(pa_mainloop_api*, pa_io_event*, int fd, pa_io_event_flags_t, void
     }
 }
 
+void break_tick();
+
 void tick_cb(pa_mainloop_api* a, pa_time_event* e, const timeval*, void*) {
     tick_misc();
+    break_tick();
     if (!saver_hides("speed") || pop != P_NONE || panel_open) tick_net();
     if (shows("sysmon") || pop == P_SYS || panel_open || ov_on) tick_sys();
     if (ov_on) ov_tick();
@@ -4649,6 +4892,7 @@ int poll_func(pollfd* fds, unsigned long n, int timeout, void*) {
     if (tdirty) draw_tools_surface();
     if (vdirty) draw_overlay();
     if (odirty) draw_osd();
+    if (bdirty) draw_break();
     wl_display_dispatch_pending(dpy);
     wl_display_flush(dpy);
     return poll(fds, n, timeout);
@@ -4679,6 +4923,21 @@ void selftest() {
     assert(bat_level(80) == -1 && bat_level(20) == 0 && bat_level(11) == 0 && bat_level(10) == 1 && bat_level(5) == 2 && bat_level(1) == 2);
     assert(first_cell(2026, 11, 1) == 6 && first_cell(2026, 11, 0) == 0);  // 1 Nov 2026 is a Sunday
     assert(first_cell(2026, 12, 1) == 1 && month_days(2026, 2) == 28 && month_days(2028, 2) == 29 && month_days(2026, 12) == 31);
+    {  // break clock: counts only while you are there, idle pauses it, the break runs out, snooze, walking away
+        BreakState b;
+        int64_t m = 60000, t = 1'000'000;
+        assert(break_step(b, t, false, 30 * m, m) == BREAK_NONE);
+        for (int i = 1; i <= 29; i++) assert(break_step(b, t + i * m, false, 30 * m, m) == BREAK_NONE);
+        assert(break_step(b, t + 40 * m, true, 30 * m, m) == BREAK_NONE && b.active == 29 * m);  // away: not counted
+        assert(break_step(b, t + 41 * m, false, 30 * m, m) == BREAK_DUE && b.end == t + 42 * m);  // the step after is capped
+        assert(break_step(b, t + 41 * m + 30000, false, 30 * m, m) == BREAK_NONE);
+        assert(break_step(b, t + 42 * m, false, 30 * m, m) == BREAK_OVER && b.active == 0);
+        b.active = 30 * m;
+        b.snooze_until = t + 50 * m;  // snoozed: due only after it
+        assert(break_step(b, t + 43 * m, false, 30 * m, m) == BREAK_NONE);
+        assert(break_step(b, t + 50 * m, false, 30 * m, m) == BREAK_DUE);
+        assert(break_step(b, t + 50 * m + 1000, true, 30 * m, m) == BREAK_OVER);  // walked away during it: done
+    }
     {  // battery saver: medium, max, a switched-off action, and off giving the snapshot back
         SaverSnap s{true, "balanced", 80, 2, true, true, true};
         theme.saver = 1;
@@ -4807,6 +5066,15 @@ void preview(const std::string& dir) {
                 {"FPS", "144", "000", -1}};
     OvGeo g = ov_geo();
     png("overlay", std::ceil(g.w), std::ceil(g.h), [](cairo_t* cr) { paint_overlay(cr); });
+    breaks.end = mono_ms() + 42000;  // a break alert, 0:42 left
+    theme.break_style = "card";
+    BKW = cfg.break_w;
+    BKH = cfg.break_h;
+    png("break-card", BKW, BKH, [](cairo_t* cr) { paint_break(cr); });
+    theme.break_style = "dim";
+    BKW = int(sw / S);
+    BKH = int(sh / S);
+    png("break-dim", BKW, BKH, [](cairo_t* cr) { paint_break(cr); });
 }
 
 int main(int argc, char** argv) {
