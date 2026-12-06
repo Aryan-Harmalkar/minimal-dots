@@ -176,16 +176,21 @@ struct Strings {
 } txt;
 
 struct Config {
-    int win_w = 900, win_h = 740;        // logical size of the window
+    int win_w = 1200, win_h = 780;       // logical size of the window (16:10), shrunk to fit a smaller screen
+    int screen_margin = 24;              // px kept free around it on the screen
     int sidebar_w = 254, side_pad = 14, nav_h = 40, nav_gap = 4;
     int pad = 32, gap = 24;              // content padding, space between cards
     int card_radius = 14, row_h = 58, row_pad = 18, header_h = 32, line_w = 1, radius = 18, nav_radius = 10;
+    // the heights and widths above and below are minimums: fit_sizes() grows them to the text at the theme's font size
+    int row_vpad = 8, ctl_vpad = 6, value_gap = 12, nav_icon_gap = 12;
+    double label_frac = 0.6;  // a row's label and description take at most this much of it; the control has the rest
+    double min_shrink = 0.6;  // a control too wide for its row shrinks its text, down to this much
     double title_pt = 15, page_pt = 21, header_pt = 9.5, label_pt = 10.5, desc_pt = 8.5, value_pt = 9.5, icon_pt = 13;
     double preview_big = 1.3;            // font preview headline, relative to label_pt
     int slider_w = 220, value_w = 52, knob = 18, track_h = 4;
     int switch_w = 42, switch_h = 24, switch_inset = 3;
     int seg_h = 32, seg_pad = 14, swatch = 26, swatch_gap = 10;
-    int btn_h = 32, btn_pad = 16, choice_w = 240;
+    int btn_h = 32, btn_pad = 16, choice_w = 340;
     int pop_row_h = 34, pop_rows = 8, pop_pad = 6;
     int preview_h = 220;                 // wallpaper preview
     int ring_w = 2;                      // keyboard focus ring
@@ -428,9 +433,13 @@ void add_hit(Hit h, bool focusable = true) {
 }
 
 // value in [lo, hi]; changes live while dragging, saves on release (or on every key step)
+double cy, cx0, cx1;  // layout cursor and content column
+double label_end;     // where the current row's label text ends; its control stays right of it
+double room_left() { double l = label_end + cfg.row_pad; label_end = cx0; return l; }  // once per row
+
 void slider(double right, double y, double v, double lo, double hi, double step, const std::string& label,
             std::function<void(double)> set, bool disabled = false) {
-    double w = cfg.slider_w, x = right - cfg.value_w - w, cy = y + cfg.row_h / 2.0, r = cfg.knob / 2.0;
+    double w = std::clamp<double>(right - cfg.value_w - room_left(), cfg.knob * 2.0, cfg.slider_w), x = right - cfg.value_w - w, cy = y + cfg.row_h / 2.0, r = cfg.knob / 2.0;
     double t = std::clamp((v - lo) / (hi - lo), 0.0, 1.0);
     round_rect(cr, x, cy - cfg.track_h / 2.0, w, cfg.track_h, cfg.track_h / 2.0);
     fill(pal.border);
@@ -460,10 +469,17 @@ void toggle(double right, double y, bool on, std::function<void(bool)> set, bool
 
 void segmented(double right, double y, const std::vector<std::string>& opts, int sel, std::function<void(int)> pick,
                std::vector<bool> disabled = {}) {
-    set_font(L, cfg.value_pt);
+    double pt = cfg.value_pt, room = right - room_left();
     std::vector<int> ws;
     double total = 0;
-    for (auto& o : opts) { ws.push_back(text_size(o).first + 2 * cfg.seg_pad); total += ws.back(); }
+    for (int pass = 0; pass < 2; pass++) {  // too wide for the row (big text): smaller text, never over the label
+        set_font(L, pt, true);  // measured bold: the selected one is drawn bold
+        ws.clear();
+        total = 0;
+        for (auto& o : opts) { ws.push_back(text_size(o).first + 2 * cfg.seg_pad); total += ws.back(); }
+        if (total <= room) break;
+        pt = std::max(cfg.value_pt * cfg.min_shrink, pt * (room - opts.size() * 2 * cfg.seg_pad) / (total - opts.size() * 2 * cfg.seg_pad));
+    }
     double x = right - total, sy = y + (cfg.row_h - cfg.seg_h) / 2.0;
     round_rect(cr, x, sy, total, cfg.seg_h, cfg.seg_h / 2.0);
     fill(pal.border, 0.6);
@@ -475,7 +491,7 @@ void segmented(double right, double y, const std::vector<std::string>& opts, int
             round_rect(cr, cx + 2, sy + 2, ws[i] - 4, cfg.seg_h - 4, (cfg.seg_h - 4) / 2.0);
             fill(all_off ? pal.muted : pal.accent);
         }
-        set_font(L, cfg.value_pt, int(i) == sel);
+        set_font(L, pt, int(i) == sel);
         text(cx + ws[i] / 2.0, sy, cfg.seg_h, opts[i], int(i) == sel ? pal.surface : off ? pal.muted : pal.text, 1);
         if (!off) add_hit({cx, sy, cx + ws[i], sy + cfg.seg_h, 0, [=](double, double) { pick(int(i)); }, nullptr, nullptr, nullptr}, false);
         cx += ws[i];
@@ -512,7 +528,7 @@ void open_pop(double x, double y, double w, std::vector<std::string> items, int 
 
 void choice(double right, double y, const std::string& label, std::vector<std::string> items, int sel,
             bool filterable, std::function<void(int)> pick, bool disabled = false) {
-    double w = cfg.choice_w, x = right - w, by = y + (cfg.row_h - cfg.btn_h) / 2.0;
+    double w = std::min<double>(cfg.choice_w, right - room_left()), x = right - w, by = y + (cfg.row_h - cfg.btn_h) / 2.0;
     round_rect(cr, x, by, w, cfg.btn_h, cfg.nav_radius);
     fill(pal.border, disabled ? 0.4 : 1);
     set_font(L, cfg.value_pt);
@@ -524,17 +540,17 @@ void choice(double right, double y, const std::string& label, std::vector<std::s
 }
 
 // ── page layout: cards with rows ─────────────────────────────────────────────
-double cy, cx0, cx1;  // layout cursor and content column
 
-double card(const std::string& title, int rows, double extra = 0) {
+// A card of `rows` rows; `below` / `above` add free space under / over them (charts, previews).
+double card(const std::string& title, int rows, double below = 0, double above = 0) {
     set_font(L, cfg.header_pt, true);
-    text(cx0 + cfg.row_pad, cy, cfg.header_h, title, pal.muted);
+    text(cx0 + cfg.row_pad, cy, cfg.header_h, title, pal.muted, 0, int(cx1 - cx0 - 2 * cfg.row_pad));
     cy += cfg.header_h;
-    double h = rows * cfg.row_h + extra, top = cy;
+    double h = rows * cfg.row_h + below + above, top = cy;
     round_rect(cr, cx0, top, cx1 - cx0, h, cfg.card_radius);
     fill(pal.background, theme.mode == "light" ? cfg.card_alpha_light : cfg.card_alpha_dark);
     for (int i = 1; i < rows; i++) {  // separators between rows
-        cairo_rectangle(cr, cx0 + cfg.row_pad, top + i * cfg.row_h, cx1 - cx0 - 2 * cfg.row_pad, cfg.line_w);
+        cairo_rectangle(cr, cx0 + cfg.row_pad, top + above + i * cfg.row_h, cx1 - cx0 - 2 * cfg.row_pad, cfg.line_w);
         fill(pal.border);
     }
     cy += h + cfg.gap;
@@ -543,17 +559,20 @@ double card(const std::string& title, int rows, double extra = 0) {
 
 // Row label (and optional description) on the left; returns the right edge for the control.
 double label(double y, const std::string& l, const std::string& desc = "", bool disabled = false) {
+    double mw = (cx1 - cx0 - 2 * cfg.row_pad) * cfg.label_frac;
     set_font(L, cfg.label_pt);
-    if (desc.empty()) text(cx0 + cfg.row_pad, y, cfg.row_h, l, disabled ? pal.muted : pal.text);
+    label_end = cx0 + cfg.row_pad + std::min<double>(mw, text_size(l).first);
+    if (!desc.empty()) { set_font(L, cfg.desc_pt); label_end = std::max(label_end, cx0 + cfg.row_pad + std::min<double>(mw, text_size(desc).first)); set_font(L, cfg.label_pt); }
+    if (desc.empty()) text(cx0 + cfg.row_pad, y, cfg.row_h, l, disabled ? pal.muted : pal.text, 0, mw);
     else {
         auto [w, lh] = text_size(l);
         set_font(L, cfg.desc_pt);
         auto [dw, dh] = text_size(desc);
         double top = y + (cfg.row_h - lh - dh) / 2.0;
         set_font(L, cfg.label_pt);
-        text(cx0 + cfg.row_pad, top, lh, l, disabled ? pal.muted : pal.text);
+        text(cx0 + cfg.row_pad, top, lh, l, disabled ? pal.muted : pal.text, 0, mw);
         set_font(L, cfg.desc_pt);
-        text(cx0 + cfg.row_pad, top + lh, dh, desc, pal.muted);
+        text(cx0 + cfg.row_pad, top + lh, dh, desc, pal.muted, 0, mw);
     }
     return cx1 - cfg.row_pad;
 }
@@ -752,7 +771,7 @@ void switch_grid(double t, const char* const* keys, const std::string* names, in
     for (int i = 0; i < n; i++) {
         double ry = t + (i / 2) * cfg.row_h, left = i % 2 ? mid : cx0;
         set_font(L, cfg.label_pt);
-        text(left + cfg.row_pad, ry, cfg.row_h, names[i], pal.text);
+        text(left + cfg.row_pad, ry, cfg.row_h, names[i], pal.text, 0, int(mid - cx0 - 3 * cfg.row_pad - cfg.switch_w));
         std::string key = keys[i];
         auto it = show.find(key);
         toggle((i % 2 ? cx1 : mid) - cfg.row_pad, ry, it == show.end() || it->second, [key, &show](bool on) { show[key] = on; commit(); });
@@ -832,14 +851,14 @@ double preview(double y, cairo_surface_t* img) {
 
 void page_wallpaper() {
     double pw = cx1 - cx0 - 2 * cfg.row_pad;
-    double t = card(txt.wall_card, 1, cfg.preview_h + cfg.row_pad);
+    double t = card(txt.wall_card, 1, 0, cfg.preview_h + cfg.row_pad);
     if (!wall_preview || cairo_image_surface_get_width(wall_preview) != int(pw * S)) read_wallpaper(int(pw * S), int(cfg.preview_h * S));
     double y = preview(t, wall_preview);
     double r = label(y, wall_path.empty() ? txt.no_wall : fs::path(wall_live.empty() ? wall_path : wall_live.substr(wall_live.find(':') + 1)).filename().string());
     button(r, y, txt.change_wall, [] { niri_spawn({"nwall", "pick"}); running = false; }, true);
 
     // lock screen: the desktop's still, or an own image picked in `nwall pick lock`
-    t = card(txt.lock_wall_card, 2, cfg.preview_h + cfg.row_pad);
+    t = card(txt.lock_wall_card, 2, 0, cfg.preview_h + cfg.row_pad);
     if (!lock_preview || cairo_image_surface_get_width(lock_preview) != int(pw * S)) {
         if (lock_preview) cairo_surface_destroy(lock_preview);
         std::string lp = lock_wallpaper_path();
@@ -1265,7 +1284,7 @@ void page_wellbeing() {
     // chart: oldest left, today right; click a day for its apps below
     auto apps = wb_top(days[wb_sel], cfg.wb_day_apps);
     int rows = 1 + std::max<int>(1, apps.size());
-    t = card(txt.wb_days, rows, cfg.wb_chart_h + cfg.row_h);
+    t = card(txt.wb_days, rows, 0, cfg.wb_chart_h + cfg.row_h);
     int64_t peak = 1;
     for (auto& d : days) peak = std::max(peak, wb_total(d));
     double x0 = cx0 + cfg.row_pad, x1 = cx1 - cfg.row_pad, cw = (x1 - x0) / 7, bw = cw * cfg.wb_bar_fill / 100.0, base = t + cfg.wb_chart_h;
@@ -1461,12 +1480,52 @@ bool configured;
 
 Buf bufs[2];
 
+// The window in surface pixels: cfg.win_w × win_h at scale S, no bigger than the focused screen allows.
+std::pair<int, int> window_px() {
+    int w = int(cfg.win_w * S), h = int(cfg.win_h * S);
+    json f = niri("FocusedOutput");
+    if (f.is_object() && f.contains("Ok") && f["Ok"].is_object() && f["Ok"]["FocusedOutput"].is_object()) {
+        auto& lg = f["Ok"]["FocusedOutput"]["logical"];
+        if (lg.is_object()) {
+            w = std::min(w, int(lg.value("width", w)) - 2 * cfg.screen_margin);
+            h = std::min(h, int(lg.value("height", h)) - 2 * cfg.screen_margin);
+        }
+    }
+    return {w, h};
+}
+
 void resize() {  // the window's own scale may have changed
     double s = ui_scale("settings");
     if (s == S && configured) return;
     S = s;
-    zwlr_layer_surface_v1_set_size(lsurf, int(cfg.win_w * S), int(cfg.win_h * S));
+    auto [w, h] = window_px();
+    zwlr_layer_surface_v1_set_size(lsurf, w, h);
     wl_surface_commit(surf);
+}
+
+double nav_icon_w;  // the sidebar's icon column, from the widest page icon
+
+// cfg's sizes in use: the configured numbers are minimums, grown so the text fits at the theme's font and font.scale.
+void fit_sizes() {
+    static const Config design = cfg;
+    cfg.row_h = std::max(design.row_h, text_h(cfg.label_pt) + text_h(cfg.desc_pt) + 2 * cfg.row_vpad);
+    cfg.header_h = std::max(design.header_h, text_h(cfg.header_pt, true) + 2 * cfg.ctl_vpad);
+    cfg.nav_h = std::max(design.nav_h, text_h(cfg.label_pt, true) + 2 * cfg.row_vpad);
+    cfg.seg_h = std::max(design.seg_h, text_h(cfg.value_pt) + 2 * cfg.ctl_vpad);
+    cfg.btn_h = std::max(design.btn_h, text_h(cfg.value_pt) + 2 * cfg.ctl_vpad);
+    cfg.pop_row_h = std::max(design.pop_row_h, text_h(cfg.value_pt) + 2 * cfg.ctl_vpad);
+    set_font(L, cfg.value_pt);
+    cfg.value_w = std::max(design.value_w, int(text_size("100 px").first) + cfg.value_gap);
+    set_font(L, cfg.icon_pt);
+    nav_icon_w = 0;
+    for (auto& i : txt.icons) nav_icon_w = std::max(nav_icon_w, double(text_size(i).first));
+    nav_icon_w += cfg.nav_icon_gap;
+    set_font(L, cfg.label_pt, true);
+    double widest = 0;
+    for (auto& p : txt.pages) widest = std::max(widest, double(text_size(p).first));
+    set_font(L, cfg.desc_pt);
+    double hint = text_size(txt.hint).first + 2 * cfg.side_pad;
+    cfg.sidebar_w = std::max({design.sidebar_w, int(4 * cfg.side_pad + nav_icon_w + widest), int(hint)});
 }
 
 void draw_sidebar() {
@@ -1476,25 +1535,36 @@ void draw_sidebar() {
     fill(pal.background, theme.mode == "light" ? 1 : cfg.sidebar_alpha_dark);
     double x = cfg.side_pad, y = cfg.pad;
     set_font(L, cfg.title_pt, true);
-    text(x + cfg.side_pad / 2.0, y, cfg.nav_h, txt.title, pal.text);
-    y += cfg.nav_h + cfg.nav_gap * 2;
+    double th = std::max<double>(cfg.nav_h, text_h(cfg.title_pt, true));
+    text(x + cfg.side_pad / 2.0, y, th, txt.title, pal.text);
+    y += th + cfg.nav_gap * 2;
+    // a short window (big text, small screen): rows close up to their text, then the key hint goes
+    int n = PAGE_COUNT;
+    double nav_h = cfg.nav_h, room = H - y - cfg.pad, least = text_h(cfg.label_pt, true);
+    bool hint = room - cfg.nav_h >= n * (nav_h + cfg.nav_gap);
+    if (!hint) {
+        double fit = (room - cfg.nav_h) / n - cfg.nav_gap;
+        hint = fit >= least;
+        nav_h = hint ? fit : std::max(least, room / n - cfg.nav_gap);
+    }
     for (int i = 0; i < PAGE_COUNT; i++) {
         bool on = i == page;
         if (on) {
-            round_rect(cr, x, y, cfg.sidebar_w - 2 * x, cfg.nav_h, cfg.nav_radius);
+            round_rect(cr, x, y, cfg.sidebar_w - 2 * x, nav_h, cfg.nav_radius);
             fill(pal.border, content_focus ? 0.6 : 1);
         }
         set_font(L, cfg.icon_pt);
-        text(x + cfg.side_pad, y, cfg.nav_h, txt.icons[i], on ? pal.accent : pal.muted);
+        text(x + cfg.side_pad, y, nav_h, txt.icons[i], on ? pal.accent : pal.muted);
         set_font(L, cfg.label_pt, on);
-        text(x + cfg.side_pad + cfg.icon_pt * 2.4, y, cfg.nav_h, txt.pages[i], on ? pal.text : pal.muted);
-        add_hit({x, y, cfg.sidebar_w - x, y + cfg.nav_h, 0, [i](double, double) {
+        text(x + cfg.side_pad + nav_icon_w, y, nav_h, txt.pages[i], on ? pal.text : pal.muted);
+        add_hit({x, y, cfg.sidebar_w - x, y + nav_h, 0, [i](double, double) {
                      page = Page(i); scroll = 0; focus_id = -1; content_focus = false;
                      if (page == DISPLAY) read_outputs();
                      if (page == NOTIFICATIONS) read_notifications();
                  }, nullptr, nullptr, nullptr}, false);
-        y += cfg.nav_h + cfg.nav_gap;
+        y += nav_h + cfg.nav_gap;
     }
+    if (!hint) return;
     set_font(L, cfg.desc_pt);
     text(cfg.sidebar_w / 2.0, H - cfg.pad - cfg.nav_h, cfg.nav_h, txt.hint, pal.muted, 1, cfg.sidebar_w - 2 * cfg.side_pad);
 }
@@ -1528,19 +1598,15 @@ void draw_popover() {
     }
 }
 
-void draw() {
-    dirty = false;
-    if (!configured) return;
-    Buf* bf = get_buf(shm, bufs, BW, BH);
-    if (!bf) { dirty = true; return; }
-    cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)bf->data, CAIRO_FORMAT_ARGB32, BW, BH, BW * 4);
-    cr = cairo_create(cs);
+// The whole window into cr (W × H logical, scaled by S): the screen buffer, or a --preview PNG.
+void paint() {
     cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
     cairo_set_source_rgba(cr, 0, 0, 0, 0);
     cairo_paint(cr);
     cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
     cairo_scale(cr, S, S);
     L = pango_cairo_create_layout(cr);
+    fit_sizes();
     hits.clear();
     next_id = 0;
     focus_y0 = focus_y1 = -1;
@@ -1559,8 +1625,9 @@ void draw() {
     cx1 = W - cfg.pad;
     cy = cfg.pad - scroll;
     set_font(L, cfg.page_pt, true);
-    text(cx0, cy, cfg.nav_h, txt.pages[page], pal.text);
-    cy += cfg.nav_h + cfg.gap / 2.0;
+    double ph = std::max<double>(cfg.nav_h, text_h(cfg.page_pt, true));
+    text(cx0, cy, ph, txt.pages[page], pal.text);
+    cy += ph + cfg.gap / 2.0;
     size_t content_first = hits.size();
     pages[page]();
     content_h = cy + scroll;
@@ -1573,8 +1640,17 @@ void draw() {
     cairo_set_line_width(cr, cfg.line_w);
     cairo_stroke(cr);
     draw_popover();
-
     g_object_unref(L);
+}
+
+void draw() {
+    dirty = false;
+    if (!configured) return;
+    Buf* bf = get_buf(shm, bufs, BW, BH);
+    if (!bf) { dirty = true; return; }
+    cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)bf->data, CAIRO_FORMAT_ARGB32, BW, BH, BW * 4);
+    cr = cairo_create(cs);
+    paint();
     cairo_destroy(cr);
     cairo_surface_destroy(cs);
     wl_surface_attach(surf, bf->b, 0, 0);
@@ -1818,10 +1894,52 @@ void selftest() {
     puts("selftest ok");
 }
 
+// `nsettings --preview DIR`: every page at full height (and an open list) as PNGs, nothing on screen. The data
+// readers below only read (niri, fontconfig, the notification daemon).
+void preview(const std::string& dir) {
+    S = ui_scale("settings");
+    read_outputs();
+    read_families();
+    read_notifications();
+    niri_version = "preview";
+    auto shot = [&](const std::string& name) {
+        W = cfg.win_w;
+        H = cfg.win_h;
+        for (int pass = 0; pass < 2; pass++) {  // the first pass measures the page, the second draws all of it
+            cairo_surface_t* cs = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, int(W * S), int(H * S));
+            cr = cairo_create(cs);
+            paint();
+            cairo_destroy(cr);
+            if (pass) cairo_surface_write_to_png(cs, (dir + "/" + name + ".png").c_str());
+            cairo_surface_destroy(cs);
+            H = std::max(cfg.win_h, int(content_h + cfg.pad));
+        }
+    };
+    for (int p = 0; p < PAGE_COUNT; p++) {
+        page = Page(p);
+        std::string n = std::to_string(p) + "-" + txt.pages[p];
+        std::replace(n.begin(), n.end(), ' ', '_');
+        std::replace(n.begin(), n.end(), '&', '+');
+        shot(n);
+        if (p == 4) { panel_side = 1; shot(n + "-left"); panel_side = 0; }
+    }
+    page = Page(1);  // Fonts with its family list open
+    pop = {};
+    pop.open = true;
+    pop.filterable = true;
+    pop.items = families;
+    pop.x = cfg.sidebar_w + cfg.pad;
+    pop.y = 200;
+    pop.w = cfg.choice_w;
+    refilter();
+    shot("1-Fonts-list");
+}
+
 int main(int argc, char** argv) {
     std::string cmd = argc > 1 ? argv[1] : "";
     if (cmd == "--selftest") { selftest(); return 0; }
     load_theme();
+    if (cmd == "--preview" && argc > 2) { preview(argv[2]); return 0; }
     if (cmd == "apply") { bool ok = write_niri_theme(); niri_reload(); return ok ? 0 : 1; }
     int lock = open((runtime_dir() + "/nsettings.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     if (lock >= 0 && flock(lock, LOCK_EX | LOCK_NB) != 0) {  // second Mod+Comma closes the open window
