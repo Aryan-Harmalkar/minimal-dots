@@ -99,7 +99,7 @@ inline bool wall_fx_on(const std::string& k) {
 }
 
 inline const char* bar_modules[] = {"workspaces", "music", "clock", "speed", "data", "sysmon", "volume", "brightness",
-                                    "network", "bluetooth", "notifications", "screentime", "game", "power", "battery"};
+                                    "network", "bluetooth", "tray", "notifications", "screentime", "game", "power", "battery"};
 // side panel: tiles first (PANEL_TILES of them), then sections
 inline const char* panel_items[] = {"wifi", "bluetooth", "dnd", "awake", "game", "power", "sound", "calendar", "system", "screentime",
                                     "disk", "network", "sliders", "media", "notifications", "stats"};

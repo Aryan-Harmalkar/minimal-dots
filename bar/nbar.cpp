@@ -12,6 +12,7 @@
 #include <sdbus-c++/sdbus-c++.h>
 #include <nlohmann/json.hpp>
 #include <wayland-client.h>
+#include "icon_theme.hpp"
 #include "image.hpp"
 #include "xdg.hpp"
 #include "shm.hpp"
@@ -86,6 +87,9 @@ struct Strings {
     std::string bt_busy = "Connecting…", bt_paired = "Paired", bt_battery = "󰥉 %d%%", bt_settings = "󰒓  Bluetooth settings";
     std::map<std::string, std::string> bt_icons = {{"audio-headset", "󰋋"}, {"audio-headphones", "󰋋"}, {"audio-card", "󰓃"},
         {"input-mouse", "󰍽"}, {"input-keyboard", "󰌌"}, {"input-gaming", "󰊴"}, {"phone", "󰏲"}, {"computer", "󰌢"}};
+    std::string tray = "󰀻", tray_title = "Background apps", tray_none = "No background apps", tray_open = "Open", tray_quit = "Quit";
+    std::string tray_more = "󰅂", tray_less = "󰅀", tray_check = "󰄬";
+    std::vector<std::string> tray_quit_words = {"quit", "exit"}, tray_open_words = {"open", "show", "restore"};  // menu labels
     std::string bell = "󰂚", bell_dnd = "󰂛", notif_title = "Notifications", dnd_label = "Do not disturb";
     std::string no_notifs = "No notifications", clear_all = "󰎟  Clear all", now = "now", minutes = "m", hours = "h", days = "d";
     std::string charging = "󰂄", plugged = "󰚥";  // plugged: on the charger but not charging (held at the limit)
@@ -155,6 +159,8 @@ struct Config {
     int switch_w = 34, switch_h = 18, switch_inset = 3;
     int notif_w = 340, notif_rows = 5, notif_row_h = 46;
     int bt_w = 320, bt_rows = 6;
+    int tray_w = 320, tray_icon = 18, tray_menu_rows = 10, tray_btn_gap = 14;  // background apps popup
+    int tray_call_ms = 500;  // D-Bus calls to an app wait at most this long: a hung app must not freeze the bar
     int sys_w = 320, sys_procs = 5, sys_label_w = 28;
     // side panel: width from theme panel.width (% of the screen), clamped to these
     double panel_min_w = 360, panel_max_w = 520;
@@ -277,7 +283,7 @@ double S = 1;  // ui scale from the theme (bar, popups, OSD)
 bool configured, hidden, pending_draw;
 Style style = FIXED;
 
-enum Pop { P_NONE, P_MUSIC, P_WIFI, P_NOTIF, P_BT, P_AUDIO, P_CAL, P_SYS, P_TIME, P_DISK };
+enum Pop { P_NONE, P_MUSIC, P_WIFI, P_NOTIF, P_BT, P_AUDIO, P_CAL, P_SYS, P_TIME, P_DISK, P_TRAY };
 wl_surface* psurf;
 xdg_surface* pxs;
 xdg_popup* ppop;
@@ -1665,6 +1671,217 @@ void notif_call(const char* method, bool arg = false) {  // starts nnotify via D
     } catch (const sdbus::Error& e) { fprintf(stderr, "nbar: notifications: %s\n", e.what()); }
 }
 
+// ── background apps: the StatusNotifierItem tray ─────────────────────────────
+// nbar is the tray's watcher and host: apps that keep running when closed (Telegram, Discord, Steam…) register an
+// item here, and the popup lists them with Open, Quit and the app's own menu (com.canonical.dbusmenu).
+// shortcut: if another tray already owns the watcher name the module stays empty; add a host-only mode if needed.
+constexpr const char *SNW = "org.kde.StatusNotifierWatcher", *SNI = "org.kde.StatusNotifierItem", *DBUSMENU = "com.canonical.dbusmenu";
+using Pixmaps = std::vector<sdbus::Struct<int32_t, int32_t, std::vector<uint8_t>>>;
+using MenuNode = sdbus::Struct<int32_t, std::map<std::string, sdbus::Variant>, std::vector<sdbus::Variant>>;
+struct TrayEntry { int32_t id; std::string label; bool enabled, checked; };
+struct TrayApp {
+    std::string key, service, path, menu, name;  // key = service + path
+    pid_t pid = 0;
+    cairo_surface_t* icon = nullptr;  // tray_icon * S pixels; nullptr = the glyph
+    std::vector<TrayEntry> entries;   // the app's own menu, read when expanded
+    std::unique_ptr<sdbus::IProxy> proxy, menu_proxy;
+    ~TrayApp() { if (icon) cairo_surface_destroy(icon); }
+    bool has_menu() const { return !menu.empty() && menu != "/" && menu != "/NO_DBUSMENU"; }
+};
+std::vector<std::unique_ptr<TrayApp>> tray;
+std::unique_ptr<sdbus::IObject> tray_watcher;
+std::unique_ptr<sdbus::IProxy> tray_bus;  // org.freedesktop.DBus: owners going away
+std::string tray_expanded;                // key of the app whose menu shows in the popup
+
+std::string no_mnemonic(const std::string& s) {  // "_Quit" -> "Quit", "a__b" -> "a_b"
+    std::string r;
+    for (size_t i = 0; i < s.size(); i++) {
+        if (s[i] != '_') { r += s[i]; continue; }
+        if (i + 1 < s.size() && s[i + 1] == '_') { r += '_'; i++; }
+    }
+    return r;
+}
+
+bool starts_with_word(const std::string& label, const std::vector<std::string>& words) {
+    std::string l = label;
+    for (auto& c : l) c = char(tolower((unsigned char)c));
+    for (auto& w : words) if (l.rfind(w, 0) == 0) return true;
+    return false;
+}
+
+// The item's ARGB pixmap closest to (not below) `px`, as a px×px surface. Pixels come in network byte order.
+cairo_surface_t* pixmap_icon(const Pixmaps& pm, int px) {
+    const Pixmaps::value_type* best = nullptr;
+    for (auto& p : pm) {
+        int w = p.get<0>(), h = p.get<1>();
+        if (w <= 0 || h <= 0 || p.get<2>().size() < size_t(w) * h * 4) continue;
+        if (!best || (best->get<0>() < px ? w > best->get<0>() : w >= px && w < best->get<0>())) best = &p;
+    }
+    if (!best) return nullptr;
+    int w = best->get<0>(), h = best->get<1>();
+    const auto& d = best->get<2>();
+    cairo_surface_t* s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
+    cairo_surface_flush(s);
+    unsigned char* out = cairo_image_surface_get_data(s);
+    int stride = cairo_image_surface_get_stride(s);
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            const uint8_t* q = &d[(size_t(y) * w + x) * 4];
+            uint32_t a = q[0], pm_ = a * 257;  // premultiply: c * a / 255
+            uint32_t r = (q[1] * pm_) >> 16, g = (q[2] * pm_) >> 16, b = (q[3] * pm_) >> 16;
+            uint32_t v = a << 24 | r << 16 | g << 8 | b;
+            memcpy(out + size_t(y) * stride + size_t(x) * 4, &v, 4);
+        }
+    cairo_surface_mark_dirty(s);
+    return to_square(s, px, false);
+}
+
+void tray_read(TrayApp& a) {
+    std::map<std::string, sdbus::Variant> p;
+    try {
+        a.proxy->callMethod("GetAll").onInterface("org.freedesktop.DBus.Properties").withTimeout(std::chrono::milliseconds(cfg.tray_call_ms))
+            .withArguments(std::string(SNI)).storeResultsTo(p);
+    } catch (const sdbus::Error& e) { fprintf(stderr, "nbar: tray item %s: %s\n", a.key.c_str(), e.what()); return; }
+    std::string title = prop<std::string>(p, "Title", ""), comm = a.pid > 0 ? read_line("/proc/" + std::to_string(a.pid) + "/comm") : "";
+    a.name = !title.empty() ? title : !comm.empty() ? comm : prop<std::string>(p, "Id", a.service);
+    a.menu = prop<sdbus::ObjectPath>(p, "Menu", sdbus::ObjectPath{"/"});
+    int px = int(cfg.tray_icon * S + 0.5);
+    cairo_surface_t* icon = pixmap_icon(prop<Pixmaps>(p, "IconPixmap", {}), px);
+    std::string name = prop<std::string>(p, "IconName", ""), dir = prop<std::string>(p, "IconThemePath", "");
+    // shortcut: an icon found only as svg shows the glyph (the bar does not link librsvg); tray apps send a pixmap or png
+    if (!icon && !name.empty()) {
+        std::string f = !dir.empty() && access((dir + "/" + name + ".png").c_str(), R_OK) == 0 ? dir + "/" + name + ".png"
+                                                                                           : IconTheme(default_icon_theme(), px).find(name, true);
+        if (f.ends_with(".png")) icon = to_square(load_image(f), px, false);
+    }
+    if (a.icon) cairo_surface_destroy(a.icon);
+    a.icon = icon;
+}
+
+void tray_changed() {  // the list or an item changed: redraw the bar, and the popup at its new height
+    dirty = true;
+    if (pop == P_TRAY) { if (tray.empty()) close_popup(); else popup_resize(); }
+}
+
+void tray_add(const std::string& service, const std::string& path) {
+    std::string key = service + path;
+    for (auto& a : tray) if (a->key == key) return;
+    auto a = std::make_unique<TrayApp>();
+    a->key = key;
+    a->service = service;
+    a->path = path;
+    try {
+        uint32_t pid = 0;
+        tray_bus->callMethod("GetConnectionUnixProcessID").onInterface("org.freedesktop.DBus").withArguments(service).storeResultsTo(pid);
+        a->pid = pid_t(pid);
+        a->proxy = sdbus::createProxy(*sbus, sdbus::ServiceName{service}, sdbus::ObjectPath{path});
+        TrayApp* raw = a.get();
+        for (auto sig : {"NewIcon", "NewTitle", "NewStatus", "NewToolTip", "NewAttentionIcon"})
+            a->proxy->uponSignal(sig).onInterface(SNI).call([raw] { tray_read(*raw); tray_changed(); });
+    } catch (const sdbus::Error& e) { fprintf(stderr, "nbar: tray item %s: %s\n", key.c_str(), e.what()); return; }
+    tray_read(*a);
+    tray.push_back(std::move(a));
+    tray_watcher->emitSignal("StatusNotifierItemRegistered").onInterface(SNW).withArguments(key);
+    tray_changed();
+}
+
+void tray_remove_service(const std::string& service) {
+    size_t n = tray.size();
+    std::erase_if(tray, [&](auto& a) {
+        if (a->service != service) return false;
+        if (a->key == tray_expanded) tray_expanded.clear();
+        tray_watcher->emitSignal("StatusNotifierItemUnregistered").onInterface(SNW).withArguments(a->key);
+        return true;
+    });
+    if (tray.size() != n) tray_changed();
+}
+
+void tray_read_menu(TrayApp& a) {
+    a.entries.clear();
+    if (!a.has_menu()) return;
+    try {
+        if (!a.menu_proxy) a.menu_proxy = sdbus::createProxy(*sbus, sdbus::ServiceName{a.service}, sdbus::ObjectPath{a.menu});
+        auto timeout = std::chrono::milliseconds(cfg.tray_call_ms);
+        try { a.menu_proxy->callMethod("AboutToShow").onInterface(DBUSMENU).withTimeout(timeout).withArguments(int32_t(0)); }
+        catch (const sdbus::Error&) {}  // optional: some apps fill their menu only now
+        uint32_t revision;
+        MenuNode root;
+        a.menu_proxy->callMethod("GetLayout").onInterface(DBUSMENU).withTimeout(timeout)
+            .withArguments(int32_t(0), int32_t(1), std::vector<std::string>{}).storeResultsTo(revision, root);
+        // shortcut: top level only, submenus are left out; no tray app here nests its menu
+        for (auto& v : root.get<2>()) {
+            if (!v.containsValueOfType<MenuNode>()) continue;
+            MenuNode n = v.get<MenuNode>();
+            auto& pr = n.get<1>();
+            std::string label = no_mnemonic(prop<std::string>(pr, "label", ""));
+            if (label.empty() || !prop(pr, "visible", true) || prop<std::string>(pr, "type", "") == "separator" ||
+                prop<std::string>(pr, "children-display", "") == "submenu") continue;
+            a.entries.push_back({n.get<0>(), label, prop(pr, "enabled", true), prop<int32_t>(pr, "toggle-state", 0) == 1});
+        }
+    } catch (const sdbus::Error& e) { fprintf(stderr, "nbar: tray menu of %s: %s\n", a.name.c_str(), e.what()); }
+}
+
+void tray_menu_click(TrayApp& a, int32_t id) {
+    if (!a.menu_proxy) return;
+    try {
+        a.menu_proxy->callMethodAsync("Event").onInterface(DBUSMENU).withTimeout(std::chrono::milliseconds(cfg.tray_call_ms))
+            .withArguments(id, std::string("clicked"), sdbus::Variant(int32_t(0)), uint32_t(time(nullptr)))
+            .uponReplyInvoke([](std::optional<sdbus::Error>) {});  // a quitting app may never answer
+    } catch (const sdbus::Error& e) { fprintf(stderr, "nbar: tray menu: %s\n", e.what()); }
+}
+
+const TrayEntry* tray_find(TrayApp& a, const std::vector<std::string>& words) {
+    if (a.entries.empty()) tray_read_menu(a);
+    for (auto& e : a.entries) if (e.enabled && starts_with_word(e.label, words)) return &e;
+    return nullptr;
+}
+
+void tray_open(TrayApp& a) {  // the app's main window; apps that ignore Activate get their menu's "Open" / "Show"
+    std::string key = a.key;
+    try {
+        a.proxy->callMethodAsync("Activate").onInterface(SNI).withTimeout(std::chrono::milliseconds(cfg.tray_call_ms))
+            .withArguments(int32_t(0), int32_t(0))
+            .uponReplyInvoke([key](std::optional<sdbus::Error> e) {
+                if (!e) return;
+                for (auto& t : tray)
+                    if (t->key == key) if (const TrayEntry* o = tray_find(*t, txt.tray_open_words)) tray_menu_click(*t, o->id);
+            });
+    } catch (const sdbus::Error& e) { fprintf(stderr, "nbar: tray open: %s\n", e.what()); }
+}
+
+void tray_quit(TrayApp& a) {  // the app's own Quit (it saves and exits cleanly), else SIGTERM
+    if (const TrayEntry* q = tray_find(a, txt.tray_quit_words)) tray_menu_click(a, q->id);
+    else if (a.pid > 0) kill(a.pid, SIGTERM);
+}
+
+void tray_init() {
+    try {
+        tray_bus = sdbus::createProxy(*sbus, sdbus::ServiceName{"org.freedesktop.DBus"}, sdbus::ObjectPath{"/org/freedesktop/DBus"});
+        tray_bus->uponSignal("NameOwnerChanged").onInterface("org.freedesktop.DBus")
+            .call([](const std::string& name, const std::string&, const std::string& now) { if (now.empty()) tray_remove_service(name); });
+        tray_watcher = sdbus::createObject(*sbus, sdbus::ObjectPath{"/StatusNotifierWatcher"});
+        tray_watcher->addVTable(
+            sdbus::registerMethod("RegisterStatusNotifierItem").implementedAs([](const std::string& s) {
+                std::string sender = tray_watcher->getCurrentlyProcessedMessage().getSender();
+                if (!s.empty() && s[0] == '/') tray_add(sender, s);  // libappindicator sends its object path
+                else tray_add(s.empty() ? sender : s, "/StatusNotifierItem");
+            }),
+            sdbus::registerMethod("RegisterStatusNotifierHost").implementedAs([](const std::string&) {}),
+            sdbus::registerProperty("RegisteredStatusNotifierItems").withGetter([] {
+                std::vector<std::string> v;
+                for (auto& a : tray) v.push_back(a->key);
+                return v;
+            }),
+            sdbus::registerProperty("IsStatusNotifierHostRegistered").withGetter([] { return true; }),
+            sdbus::registerProperty("ProtocolVersion").withGetter([] { return int32_t(0); }),
+            sdbus::registerSignal("StatusNotifierItemRegistered").withParameters<std::string>(),
+            sdbus::registerSignal("StatusNotifierItemUnregistered").withParameters<std::string>(),
+            sdbus::registerSignal("StatusNotifierHostRegistered"))
+            .forInterface(SNW);
+        sbus->requestName(sdbus::ServiceName{SNW});
+    } catch (const sdbus::Error& e) { fprintf(stderr, "nbar: tray: %s\n", e.what()); }
+}
+
 void bus_pump() {
     try {
         if (sbus) while (sbus->processPendingEvent()) {}
@@ -1745,6 +1962,7 @@ void dbus_init() {
             if (pop == P_NOTIF || panel_open) read_notif_history();
         });
         bus_watch(*sbus);
+        tray_init();
         read_music();
         bool running = false;  // ask the daemon only if it is up, so the bar never starts it at login
         auto dbus = sdbus::createProxy(*sbus, sdbus::ServiceName{"org.freedesktop.DBus"}, sdbus::ObjectPath{"/org/freedesktop/DBus"});
@@ -1793,7 +2011,7 @@ void dbus_init() {
 }
 
 // ── drawing ──────────────────────────────────────────────────────────────────
-enum Act { NONE, WS, MUSIC, VOL, BRI, NET, NOTIF, POWER, REC, BT, CLOCK, SYS, GAME, TIME, COPY };
+enum Act { NONE, WS, MUSIC, VOL, BRI, NET, NOTIF, POWER, REC, BT, CLOCK, SYS, GAME, TIME, COPY, TRAY };
 struct Seg { std::string text; Act act = NONE; uint64_t arg = 0; bool dot = false, on = false; uint32_t c = 0; int maxw = 0, w = 0;
             int drop = 0;          // > 0: may be hidden when the bar is too narrow, highest first
             std::string compact;   // shorter text used before anything is hidden
@@ -1802,7 +2020,8 @@ using Group = std::vector<Seg>;
 struct Hit { int x0, x1; Act act; uint64_t arg; };
 std::vector<Hit> hits;
 
-enum PAct { PA_PREV, PA_PLAY, PA_NEXT, PA_SEEK, PA_WIFI_TOGGLE, PA_CONNECT, PA_FORGET, PA_SETTINGS, PA_DND, PA_CLEAR, PA_BT_POWER, PA_BT_DEV, PA_BT_SETTINGS, PA_SINK, PA_SOURCE, PA_MUTE, PA_VOL, PA_CAL_PREV, PA_CAL_NEXT, PA_CAL_TODAY, PA_ST_DAY };
+enum PAct { PA_PREV, PA_PLAY, PA_NEXT, PA_SEEK, PA_WIFI_TOGGLE, PA_CONNECT, PA_FORGET, PA_SETTINGS, PA_DND, PA_CLEAR, PA_BT_POWER, PA_BT_DEV, PA_BT_SETTINGS, PA_SINK, PA_SOURCE, PA_MUTE, PA_VOL, PA_CAL_PREV, PA_CAL_NEXT, PA_CAL_TODAY, PA_ST_DAY,
+            PA_TRAY_EXPAND, PA_TRAY_OPEN, PA_TRAY_QUIT, PA_TRAY_ITEM };
 struct PHit { double x0, y0, x1, y1; PAct act; int idx; };
 std::vector<PHit> phits;
 
@@ -1873,6 +2092,7 @@ void build(std::vector<Group>& left, std::vector<Group>& center, std::vector<Gro
     if (!av.empty()) right.push_back(av);
 
     Group sys;
+    if (!tray.empty() && bar_shows("tray")) sys.push_back({.text = txt.tray + " " + std::to_string(tray.size()), .act = TRAY});
     if (bar_shows("notifications")) {
         std::string b = dnd_on ? txt.bell_dnd : txt.bell;
         if (notif_count > 0) b += " " + std::to_string(notif_count);
@@ -2001,6 +2221,11 @@ int popup_height(Pop p) {
                line_h(cfg.small_pt) + cfg.gap_times + cfg.btn;
     if (p == P_NOTIF) return cfg.popup_pad + 2 * cfg.row_h + cfg.notif_rows * cfg.notif_row_h + 2 * cfg.line_w;
     if (p == P_BT) return cfg.popup_pad + (cfg.bt_rows + 2) * cfg.row_h + 2 * cfg.line_w;  // header + devices + footer
+    if (p == P_TRAY) {  // title, one row per app, the expanded app's menu
+        int menu = 0;
+        for (auto& a : tray) if (a->key == tray_expanded) menu = std::min<int>(a->entries.size(), cfg.tray_menu_rows);
+        return cfg.popup_pad + (1 + std::max<int>(1, tray.size()) + menu) * cfg.row_h + cfg.line_w;
+    }
     if (p == P_DISK) return cfg.popup_pad + (5 + int(mounts.size())) * cfg.row_h + 2 * cfg.line_w + int(mounts.size()) * cfg.mount_bar_h;  // title, 4 figures, partitions
     if (p == P_TIME) return 2 * cfg.popup_pad + (cfg.st_rows + 2 + 1 + cfg.st_top_week) * cfg.row_h + 2 * cfg.line_w + cfg.st_chart_h;  // title, apps, chart, weekdays, week
     if (p == P_SYS) return cfg.popup_pad + (5 + cfg.sys_procs) * cfg.row_h + cfg.line_w;  // title, cpu, ram, temps, header, processes
@@ -2516,6 +2741,56 @@ void draw_bt(cairo_t* cr, PangoLayout* L) {
     phits.push_back({0, y, double(PW), y + rh, PA_BT_SETTINGS, 0});
 }
 
+void draw_tray(cairo_t* cr, PangoLayout* L) {
+    int p = cfg.popup_pad, rh = cfg.row_h;
+    double y = p / 2.0;
+    set_font(L, cfg.popup_pt, true);
+    auto [tw, th] = layout(L, txt.tray_title);
+    show(cr, L, p, y + (rh - th) / 2.0, pal.text);
+    y += rh;
+    rgb(cr, pal.border);
+    cairo_rectangle(cr, p, y, PW - 2 * p, cfg.line_w);
+    cairo_fill(cr);
+    y += cfg.line_w;
+    set_font(L, cfg.popup_pt);
+    if (tray.empty()) { auto [w, h] = layout(L, txt.tray_none); show(cr, L, p, y + (rh - h) / 2.0, pal.muted); }
+    for (size_t i = 0; i < tray.size(); i++, y += rh) {
+        TrayApp& a = *tray[i];
+        bool open = a.key == tray_expanded;
+        double iy = y + (rh - cfg.tray_icon) / 2.0;
+        if (a.icon) {  // icons are made in device pixels: draw them unscaled
+            cairo_save(cr);
+            cairo_translate(cr, p, iy);
+            cairo_scale(cr, 1 / S, 1 / S);
+            cairo_set_source_surface(cr, a.icon, 0, 0);
+            cairo_paint(cr);
+            cairo_restore(cr);
+        } else { auto [w, h] = layout(L, txt.tray); show(cr, L, p + (cfg.tray_icon - w) / 2.0, y + (rh - h) / 2.0, pal.muted); }
+        auto [qw, qh] = layout(L, esc(txt.tray_quit));
+        double qx = PW - p - qw;
+        show(cr, L, qx, y + (rh - qh) / 2.0, pal.warn);
+        auto [ow, oh] = layout(L, esc(txt.tray_open));
+        double ox = qx - cfg.tray_btn_gap - ow;
+        show(cr, L, ox, y + (rh - oh) / 2.0, pal.accent);
+        double nx = p + cfg.tray_icon + cfg.icon_gap;
+        std::string chev = a.has_menu() ? col(pal.muted, open ? txt.tray_less : txt.tray_more) + " " : "";
+        auto [nw, nh] = layout(L, chev + esc(a.name), int(ox - cfg.tray_btn_gap - nx));
+        show(cr, L, nx, y + (rh - nh) / 2.0, pal.text);
+        phits.push_back({0, y, ox - cfg.tray_btn_gap / 2.0, y + rh, PA_TRAY_EXPAND, int(i)});
+        phits.push_back({ox - cfg.tray_btn_gap / 2.0, y, qx - cfg.tray_btn_gap / 2.0, y + rh, PA_TRAY_OPEN, int(i)});
+        phits.push_back({qx - cfg.tray_btn_gap / 2.0, y, double(PW), y + rh, PA_TRAY_QUIT, int(i)});
+        if (!open) continue;
+        for (size_t k = 0; k < a.entries.size() && int(k) < cfg.tray_menu_rows; k++) {  // the app's own menu, under it
+            y += rh;
+            const TrayEntry& e = a.entries[k];
+            std::string t = (e.checked ? txt.tray_check + " " : "") + esc(e.label);
+            auto [ew, eh] = layout(L, t, int(PW - p - nx));
+            show(cr, L, nx, y + (rh - eh) / 2.0, e.enabled ? pal.text : pal.muted);
+            if (e.enabled) phits.push_back({0, y, double(PW), y + rh, PA_TRAY_ITEM, int(i * 1000 + k)});
+        }
+    }
+}
+
 void draw_wifi(cairo_t* cr, PangoLayout* L) {
     int p = cfg.popup_pad, rh = cfg.row_h;
     double y = p / 2.0;
@@ -2594,6 +2869,7 @@ void draw_popup() {
     else if (pop == P_SYS) draw_sys(cr, L);
     else if (pop == P_TIME) draw_time(cr, L);
     else if (pop == P_DISK) draw_disk(cr, L);
+    else if (pop == P_TRAY) draw_tray(cr, L);
     else draw_wifi(cr, L);
     g_object_unref(L);
     cairo_destroy(cr);
@@ -2646,7 +2922,7 @@ xdg_positioner* popup_positioner() {
 
 // The audio popup grows / shrinks with its lists (xdg_popup.reposition, xdg-shell v3).
 void popup_resize() {
-    if ((pop != P_AUDIO && pop != P_DISK) || !ppop || xdg_popup_get_version(ppop) < XDG_POPUP_REPOSITION_SINCE_VERSION) { dirty = true; return; }
+    if ((pop != P_AUDIO && pop != P_DISK && pop != P_TRAY) || !ppop || xdg_popup_get_version(ppop) < XDG_POPUP_REPOSITION_SINCE_VERSION) { dirty = true; return; }
     int h = popup_height(pop);
     if (h == PH) { dirty = true; return; }
     PH = h;
@@ -2663,9 +2939,10 @@ void open_popup(Pop kind, const Hit& h, uint32_t serial, bool from_panel = false
     if (same || !wm || !parent) return;  // tapping the same module again closes it
     popup_from_panel = from_panel;
     pop = kind;
-    PW = kind == P_MUSIC ? cfg.music_w : kind == P_NOTIF ? cfg.notif_w : kind == P_BT ? cfg.bt_w : kind == P_AUDIO ? cfg.audio_w : kind == P_CAL ? 2 * cfg.popup_pad + 7 * cfg.cal_cell : kind == P_SYS ? cfg.sys_w : kind == P_TIME ? cfg.st_w : kind == P_DISK ? cfg.sys_w : cfg.wifi_w;
+    PW = kind == P_MUSIC ? cfg.music_w : kind == P_NOTIF ? cfg.notif_w : kind == P_BT ? cfg.bt_w : kind == P_AUDIO ? cfg.audio_w : kind == P_CAL ? 2 * cfg.popup_pad + 7 * cfg.cal_cell : kind == P_SYS ? cfg.sys_w : kind == P_TIME ? cfg.st_w : kind == P_DISK ? cfg.sys_w : kind == P_TRAY ? cfg.tray_w : cfg.wifi_w;
     popup_anchor = h;
     if (kind == P_DISK) { disk_prev_ms = 0; tick_disk(); }  // partitions decide the height; speeds come a second later
+    if (kind == P_TRAY) tray_expanded.clear();
     PH = popup_height(kind);
     PBW = int(PW * S);
     PBH = int(PH * S);
@@ -2684,6 +2961,7 @@ void open_popup(Pop kind, const Hit& h, uint32_t serial, bool from_panel = false
     else if (kind == P_BT) { read_bt(); bt_scan(true); }
     else if (kind == P_AUDIO) refresh_audio();
     else if (kind == P_CAL) cal_offset = 0;
+    else if (kind == P_TRAY) {}
     else if (kind == P_TIME) {
         for (int d = 0; d < 6; d++) st_days[d] = wb_load(wb_date(6 - d));  // past days from their files once; today is live
         st_sel = 6;
@@ -3512,6 +3790,21 @@ void popup_click() {
         case PA_CAL_NEXT: cal_offset++; pdirty = true; break;
         case PA_CAL_TODAY: cal_offset = 0; pdirty = true; break;
         case PA_ST_DAY: st_sel = h.idx; st_popup_data(); pdirty = true; break;
+        case PA_TRAY_EXPAND:
+            if (size_t(h.idx) < tray.size()) {
+                TrayApp& a = *tray[h.idx];
+                if (a.key == tray_expanded) tray_expanded.clear();
+                else { tray_read_menu(a); tray_expanded = a.key; }
+                popup_resize();
+            }
+            break;
+        case PA_TRAY_OPEN: if (size_t(h.idx) < tray.size()) tray_open(*tray[h.idx]); close_popup(); break;
+        case PA_TRAY_QUIT: if (size_t(h.idx) < tray.size()) tray_quit(*tray[h.idx]); break;  // the row goes when the app does
+        case PA_TRAY_ITEM:
+            if (size_t(h.idx / 1000) < tray.size() && size_t(h.idx % 1000) < tray[h.idx / 1000]->entries.size())
+                tray_menu_click(*tray[h.idx / 1000], tray[h.idx / 1000]->entries[h.idx % 1000].id);
+            close_popup();
+            break;
         case PA_MUTE: audio_toggle_mute(h.idx / 1000, h.idx % 1000); break;
         case PA_VOL:
             vdrag = {true, h.idx / 1000, h.idx % 1000, h.x0 + cfg.vol_knob, h.x1 - cfg.vol_knob};
@@ -3540,6 +3833,7 @@ void bar_click(uint32_t button, uint32_t serial) {
     case POWER: power_cycle(); break;
     case REC: if (rec_pid > 0) kill(rec_pid, SIGUSR1); break;  // nshot stops the recorder (and kills it if it hangs)
     case COPY: spawn(cfg.tools_cmd[5]); break;
+    case TRAY: open_popup(P_TRAY, *h, serial); break;
     default: break;
     }
 }
@@ -4147,6 +4441,11 @@ void selftest() {
     assert(bat_level(80) == -1 && bat_level(20) == 0 && bat_level(11) == 0 && bat_level(10) == 1 && bat_level(5) == 2 && bat_level(1) == 2);
     assert(first_cell(2026, 11, 1) == 6 && first_cell(2026, 11, 0) == 0);  // 1 Nov 2026 is a Sunday
     assert(first_cell(2026, 12, 1) == 1 && month_days(2026, 2) == 28 && month_days(2028, 2) == 29 && month_days(2026, 12) == 31);
+    assert(no_mnemonic("_Quit") == "Quit" && no_mnemonic("a__b") == "a_b" && starts_with_word("Quit Discord", txt.tray_quit_words) && !starts_with_word("Mute", txt.tray_quit_words));
+    Pixmaps pm = {{2, 1, {255, 255, 0, 0, 0, 0, 0, 255}}};  // 2x1: opaque red, transparent blue
+    cairo_surface_t* pi = pixmap_icon(pm, 2);
+    assert(pi && cairo_image_surface_get_width(pi) == 2);
+    cairo_surface_destroy(pi);
     assert(fmt_time(0) == "0:00" && fmt_time(83'500'000) == "1:23" && fmt_time(-5) == "0:00");
     int64_t t0 = 1'000'000;  // edge: two pushes within the window open, a slow second push starts over
     assert(!edge_hit(t0) && edge_hit(t0 + 500));
@@ -4177,8 +4476,42 @@ int main(int argc, char** argv) {
             }
             return 0;
         }
+        if (a == "--preview-tray" && i + 1 < argc) {  // the background apps popup with sample apps, as a PNG
+            load_theme();
+            S = ui_scale("bar");
+            int px = int(cfg.tray_icon * S + 0.5);
+            for (auto [name, icon] : {std::pair{"Telegram", "org.telegram.desktop"}, {"Discord", "discord"}}) {
+                auto t = std::make_unique<TrayApp>();
+                t->key = t->name = name;
+                t->menu = "/MenuBar";
+                std::string f = IconTheme(default_icon_theme(), px).find(icon, true);
+                if (f.ends_with(".png")) t->icon = to_square(load_image(f), px, false);
+                tray.push_back(std::move(t));
+            }
+            tray[0]->entries = {{1, "Open Telegram", true, false}, {2, "Mute notifications", true, true}, {3, "Quit Telegram", true, false}};
+            tray_expanded = tray[0]->key;
+            PW = cfg.tray_w;
+            PH = popup_height(P_TRAY);
+            cairo_surface_t* cs = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, int(PW * S), int(PH * S));
+            cairo_t* cr = cairo_create(cs);
+            cairo_scale(cr, S, S);
+            round_rect(cr, cfg.line_w / 2.0, cfg.line_w / 2.0, PW - cfg.line_w, PH - cfg.line_w, cfg.popup_radius);
+            rgb(cr, pal.surface);
+            cairo_fill_preserve(cr);
+            rgb(cr, pal.border);
+            cairo_set_line_width(cr, cfg.line_w);
+            cairo_stroke(cr);
+            PangoLayout* L = pango_cairo_create_layout(cr);
+            pango_layout_set_ellipsize(L, PANGO_ELLIPSIZE_END);
+            draw_tray(cr, L);
+            g_object_unref(L);
+            cairo_destroy(cr);
+            cairo_surface_write_to_png(cs, argv[i + 1]);
+            cairo_surface_destroy(cs);
+            return 0;
+        }
         if (a == "--style" && i + 1 < argc && parse_style(argv[++i])) { style_set = true; continue; }
-        fprintf(stderr, "usage: nbar [--style fixed|floating|minimal] [--selftest] [--preview-tools FILE]\n");
+        fprintf(stderr, "usage: nbar [--style fixed|floating|minimal] [--selftest] [--preview-tools FILE] [--preview-tray FILE]\n");
         return 2;
     }
     load_theme();
