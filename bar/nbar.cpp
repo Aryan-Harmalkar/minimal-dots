@@ -200,7 +200,7 @@ struct Config {
     int audio_w = 340, audio_header_h = 26, audio_max_devices = 5, audio_max_apps = 6;
     int cal_cell = 36, cal_today_r = 14;  // day cell, highlight radius
     int week_start = 1;                   // 0 Sunday, 1 Monday
-    int vol_track_h = 4, vol_knob = 12, vol_pct_w = 42, app_name_w = 110, radio = 10;
+    int vol_track_h = 4, vol_knob = 12, vol_pct_w = 50, app_name_w = 110, radio = 10;
     std::string bt_settings_cmd = "blueman-manager";
     int bt_pair_window_s = 60;   // only pairings you started in the popup this recently are accepted
     int bt_reread_ms = 300;      // at most this often re-read BlueZ while signals pour in (scanning)
@@ -235,7 +235,41 @@ struct Config {
     std::string spotify_art_big = "ab67616d0000b273", spotify_art_small = "ab67616d00004851";
 } cfg;
 
-int line_h(double pt) { return int(pt * 96.0 / 72.0 * cfg.line_spacing + 0.5); }
+int line_h(double pt) { return std::max(int(pt * theme.font_scale * 96.0 / 72.0 * cfg.line_spacing + 0.5), text_h(pt)); }
+
+// The layout is designed for text at 100 %: above that, every size that holds text grows with it, so a bigger
+// font.scale makes the bar, popups, panels and OSD bigger instead of squeezing text out of them.
+double FK = 1;  // that growth, for the few offsets written as numbers in the drawing code
+
+void fit_sizes() {
+    static const Config design = cfg;
+    double k = FK = std::max(1.0, theme.font_scale);
+    auto grow = [k](int& v, int d) { v = int(d * k + 0.5); };
+    auto growd = [k](double& v, double d) { v = d * k; };
+    const Config& d = design;
+    for (int i = 0; i < STYLE_COUNT; i++) { grow(cfg.bar_h[i], d.bar_h[i]); grow(cfg.bar_pad[i], d.bar_pad[i]); }
+    for (auto [v, dv] : {std::pair{&cfg.pill_pad, d.pill_pad}, {&cfg.group_gap, d.group_gap}, {&cfg.pill_gap, d.pill_gap}, {&cfg.seg_gap, d.seg_gap},
+                         {&cfg.music_max_w, d.music_max_w}, {&cfg.popup_pad, d.popup_pad}, {&cfg.music_w, d.music_w}, {&cfg.wifi_w, d.wifi_w},
+                         {&cfg.row_h, d.row_h}, {&cfg.btn, d.btn}, {&cfg.btn_gap, d.btn_gap}, {&cfg.switch_w, d.switch_w}, {&cfg.switch_h, d.switch_h},
+                         {&cfg.notif_w, d.notif_w}, {&cfg.notif_row_h, d.notif_row_h}, {&cfg.bt_w, d.bt_w}, {&cfg.tray_w, d.tray_w},
+                         {&cfg.tray_icon, d.tray_icon}, {&cfg.tray_btn_gap, d.tray_btn_gap}, {&cfg.sys_w, d.sys_w}, {&cfg.sys_label_w, d.sys_label_w},
+                         {&cfg.panel_gap, d.panel_gap}, {&cfg.panel_pad, d.panel_pad}, {&cfg.panel_header_h, d.panel_header_h},
+                         {&cfg.panel_btn_r, d.panel_btn_r}, {&cfg.panel_btn_gap, d.panel_btn_gap}, {&cfg.tile_h, d.tile_h}, {&cfg.tile_gap, d.tile_gap},
+                         {&cfg.tile_icon_r, d.tile_icon_r}, {&cfg.tile_more_w, d.tile_more_w}, {&cfg.ov_pad, d.ov_pad}, {&cfg.ov_line_h, d.ov_line_h},
+                         {&cfg.ov_gap, d.ov_gap}, {&cfg.ov_label_gap, d.ov_label_gap}, {&cfg.slider_value_w, d.slider_value_w},
+                         {&cfg.slider_row_h, d.slider_row_h}, {&cfg.media_h, d.media_h}, {&cfg.panel_art, d.panel_art},
+                         {&cfg.notif_card_h, d.notif_card_h}, {&cfg.notif_icon_r, d.notif_icon_r}, {&cfg.footer_h, d.footer_h},
+                         {&cfg.tools_w, d.tools_w}, {&cfg.tools_row_h, d.tools_row_h}, {&cfg.tools_section_h, d.tools_section_h},
+                         {&cfg.st_w, d.st_w}, {&cfg.st_name_w, d.st_name_w}, {&cfg.st_dur_w, d.st_dur_w}, {&cfg.st_chart_h, d.st_chart_h},
+                         {&cfg.audio_w, d.audio_w}, {&cfg.audio_header_h, d.audio_header_h}, {&cfg.cal_cell, d.cal_cell},
+                         {&cfg.cal_today_r, d.cal_today_r}, {&cfg.vol_pct_w, d.vol_pct_w}, {&cfg.app_name_w, d.app_name_w}, {&cfg.radio, d.radio},
+                         {&cfg.osd_w, d.osd_w}, {&cfg.osd_h, d.osd_h}, {&cfg.osd_pad, d.osd_pad}, {&cfg.osd_gap, d.osd_gap},
+                         {&cfg.icon_gap, d.icon_gap}, {&cfg.gap_artist, d.gap_artist}, {&cfg.gap_progress, d.gap_progress},
+                         {&cfg.gap_times, d.gap_times}, {&cfg.art_size, d.art_size}, {&cfg.art_gap, d.art_gap}})
+        grow(*v, dv);
+    growd(cfg.panel_min_w, d.panel_min_w);
+    growd(cfg.panel_max_w, d.panel_max_w);
+}
 
 // ── state ────────────────────────────────────────────────────────────────────
 struct Ws {
@@ -2115,16 +2149,9 @@ void build(std::vector<Group>& left, std::vector<Group>& center, std::vector<Gro
     if (!sys.empty()) right.push_back(sys);
 }
 
-void draw() {
-    dirty = false;
-    if (!configured || hidden || W <= 0) return;
-    Buf* b = get_buf(shm, bufs, BW, BH);
-    if (!b) { pending_draw = true; return; }
+void paint_bar(cairo_t* cr) {
     bool pills = style == MINIMAL;
     int inner = pills ? cfg.pill_pad : 0, ggap = pills ? cfg.pill_gap : cfg.group_gap;
-
-    cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, BW, BH, BW * 4);
-    cairo_t* cr = cairo_create(cs);
     cairo_scale(cr, S, S);
     cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
     cairo_set_source_rgba(cr, 0, 0, 0, 0);
@@ -2205,6 +2232,16 @@ void draw() {
         }
     }
     g_object_unref(L);
+}
+
+void draw() {
+    dirty = false;
+    if (!configured || hidden || W <= 0) return;
+    Buf* b = get_buf(shm, bufs, BW, BH);
+    if (!b) { pending_draw = true; return; }
+    cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, BW, BH, BW * 4);
+    cairo_t* cr = cairo_create(cs);
+    paint_bar(cr);
     cairo_destroy(cr);
     cairo_surface_destroy(cs);
 
@@ -2839,13 +2876,7 @@ void draw_wifi(cairo_t* cr, PangoLayout* L) {
     phits.push_back({0, y, double(PW), y + rh, PA_SETTINGS, 0});
 }
 
-void draw_popup() {
-    pdirty = false;
-    if (!pconfigured || !psurf) return;
-    Buf* b = get_buf(shm, pbufs, PBW, PBH);
-    if (!b) { pending_draw = true; return; }
-    cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, PBW, PBH, PBW * 4);
-    cairo_t* cr = cairo_create(cs);
+void paint_popup(cairo_t* cr) {
     cairo_scale(cr, S, S);
     cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
     cairo_set_source_rgba(cr, 0, 0, 0, 0);
@@ -2872,6 +2903,16 @@ void draw_popup() {
     else if (pop == P_TRAY) draw_tray(cr, L);
     else draw_wifi(cr, L);
     g_object_unref(L);
+}
+
+void draw_popup() {
+    pdirty = false;
+    if (!pconfigured || !psurf) return;
+    Buf* b = get_buf(shm, pbufs, PBW, PBH);
+    if (!b) { pending_draw = true; return; }
+    cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, PBW, PBH, PBW * 4);
+    cairo_t* cr = cairo_create(cs);
+    paint_popup(cr);
     cairo_destroy(cr);
     cairo_surface_destroy(cs);
 
@@ -2932,6 +2973,10 @@ void popup_resize() {
     xdg_positioner_destroy(p);
 }
 
+int popup_width(Pop kind) {
+    return kind == P_MUSIC ? cfg.music_w : kind == P_NOTIF ? cfg.notif_w : kind == P_BT ? cfg.bt_w : kind == P_AUDIO ? cfg.audio_w : kind == P_CAL ? 2 * cfg.popup_pad + 7 * cfg.cal_cell : kind == P_SYS ? cfg.sys_w : kind == P_TIME ? cfg.st_w : kind == P_DISK ? cfg.sys_w : kind == P_TRAY ? cfg.tray_w : cfg.wifi_w;
+}
+
 void open_popup(Pop kind, const Hit& h, uint32_t serial, bool from_panel = false) {
     bool same = pop == kind;
     close_popup();
@@ -2939,7 +2984,7 @@ void open_popup(Pop kind, const Hit& h, uint32_t serial, bool from_panel = false
     if (same || !wm || !parent) return;  // tapping the same module again closes it
     popup_from_panel = from_panel;
     pop = kind;
-    PW = kind == P_MUSIC ? cfg.music_w : kind == P_NOTIF ? cfg.notif_w : kind == P_BT ? cfg.bt_w : kind == P_AUDIO ? cfg.audio_w : kind == P_CAL ? 2 * cfg.popup_pad + 7 * cfg.cal_cell : kind == P_SYS ? cfg.sys_w : kind == P_TIME ? cfg.st_w : kind == P_DISK ? cfg.sys_w : kind == P_TRAY ? cfg.tray_w : cfg.wifi_w;
+    PW = popup_width(kind);
     popup_anchor = h;
     if (kind == P_DISK) { disk_prev_ms = 0; tick_disk(); }  // partitions decide the height; speeds come a second later
     if (kind == P_TRAY) tray_expanded.clear();
@@ -3104,13 +3149,7 @@ void corner_update() {  // follow theme panel.hot_corner
 
 double ease_out(double t) { return 1 - std::pow(1 - t, 3); }
 
-void draw_panel() {
-    ndirty = false;
-    if (!nconfigured || !nsurf) return;
-    Buf* b = get_buf(shm, nbufs, NBW, NBH);
-    if (!b) { pending_draw = true; return; }
-    cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, NBW, NBH, NBW * 4);
-    cairo_t* cr = cairo_create(cs);
+void paint_panel(cairo_t* cr) {
     cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
     cairo_set_source_rgba(cr, 0, 0, 0, 0);
     cairo_paint(cr);
@@ -3149,8 +3188,8 @@ void draw_panel() {
     char tb[32], db[64];
     strftime(tb, sizeof tb, txt.panel_time_fmt.c_str(), localtime(&now));
     strftime(db, sizeof db, txt.panel_date_fmt.c_str(), localtime(&now));
-    text(tb, cfg.panel_time_pt, true, p, y + 16, pal.text);
-    text(esc(db), cfg.small_pt, false, p, y + 40, pal.muted);
+    text(tb, cfg.panel_time_pt, true, p, y + 16 * FK, pal.text);
+    text(esc(db), cfg.small_pt, false, p, y + 40 * FK, pal.muted);
     for (int i = 0; i < 2; i++) {
         double cx = NW - p - cfg.panel_btn_r - i * cfg.panel_btn_gap, cy = y + 24;
         circle(cx, cy, cfg.panel_btn_r, pal.background, cfg.panel_card_alpha);
@@ -3188,11 +3227,11 @@ void draw_panel() {
         double tx = p + (i % 2) * (tw + cfg.tile_gap), ty = y + (i / 2) * (th + cfg.tile_gap), cy = ty + th / 2;
         card(tx, ty, tw, th, cfg.tile_radius, tl.on ? pal.accent : pal.background, tl.on ? 1 : cfg.panel_card_alpha);
         uint32_t fg = tl.on ? pal.surface : pal.text, sub = tl.on ? pal.surface : pal.muted;
-        circle(tx + 26, cy, cfg.tile_icon_r, tl.on ? pal.surface : pal.border, tl.on ? 0.18 : 1);
-        text(tl.icon, cfg.title_pt, false, tx + 26, cy, fg, 1);
-        int tmax = int(tw - 50 - (tl.has_more ? cfg.tile_more_w : 10));
-        text("<b>" + esc(tl.title) + "</b>", cfg.popup_pt, true, tx + 50, cy - 8, fg, 0, tmax);
-        text(esc(tl.sub), cfg.small_pt, false, tx + 50, cy + 9, sub, 0, tmax);
+        circle(tx + 26 * FK, cy, cfg.tile_icon_r, tl.on ? pal.surface : pal.border, tl.on ? 0.18 : 1);
+        text(tl.icon, cfg.title_pt, false, tx + 26 * FK, cy, fg, 1);
+        int tmax = int(tw - 50 * FK - (tl.has_more ? cfg.tile_more_w : 10));
+        text("<b>" + esc(tl.title) + "</b>", cfg.popup_pt, true, tx + 50 * FK, cy - 8 * FK, fg, 0, tmax);
+        text(esc(tl.sub), cfg.small_pt, false, tx + 50 * FK, cy + 9 * FK, sub, 0, tmax);
         double split = tl.has_more ? tx + tw - cfg.tile_more_w : tx + tw;
         nhits.push_back({tx, ty, split, ty + th, tl.act});
         if (tl.has_more) {
@@ -3228,7 +3267,7 @@ void draw_panel() {
         int v = std::max(0, is_vol ? vol : sl[i] == SL_BRI ? bri : kbd_level * 100 / std::max(1, kbd_max));
         bool off = is_vol && muted;
         double cy = y + 4 + cfg.slider_row_h / 2.0 + i * cfg.slider_row_h, x0 = p + 44, x1 = p + w - cfg.slider_value_w, r = cfg.vol_track_h / 2.0;
-        text(is_vol ? (muted ? txt.osd_muted : txt.vol) : sl[i] == SL_BRI ? txt.bri : txt.kbd, cfg.title_pt, false, p + 22, cy, off ? pal.muted : pal.text, 1);
+        text(is_vol ? (muted ? txt.osd_muted : txt.vol) : sl[i] == SL_BRI ? txt.bri : txt.kbd, cfg.title_pt, false, p + 22 * FK, cy, off ? pal.muted : pal.text, 1);
         round_rect(cr, x0, cy - r, x1 - x0, cfg.vol_track_h, r);
         rgb(cr, pal.border);
         cairo_fill(cr);
@@ -3262,8 +3301,8 @@ void draw_panel() {
         cairo_restore(cr);
         if (!art) text(txt.i_music, cfg.title_pt, false, ax + cfg.panel_art / 2.0, ay + cfg.panel_art / 2.0, pal.muted, 1);
         int tmax = int(w - 76 - 116);
-        text("<b>" + esc(mus.title) + "</b>", cfg.popup_pt, true, p + 76, y + cfg.media_h / 2.0 - 10, pal.text, 0, tmax);
-        text(esc(mus.artist), cfg.small_pt, false, p + 76, y + cfg.media_h / 2.0 + 9, pal.muted, 0, tmax);
+        text("<b>" + esc(mus.title) + "</b>", cfg.popup_pt, true, p + 76 * FK, y + cfg.media_h / 2.0 - 10 * FK, pal.text, 0, tmax);
+        text(esc(mus.artist), cfg.small_pt, false, p + 76 * FK, y + cfg.media_h / 2.0 + 9 * FK, pal.muted, 0, tmax);
         std::string icons[3] = {txt.prev, mus.status == "Playing" ? txt.pause : txt.play, txt.next};
         NAct acts[3] = {NA_PREV, NA_PLAY, NA_NEXT};
         for (int i = 0; i < 3; i++) {
@@ -3291,10 +3330,10 @@ void draw_panel() {
         double cy = y + cfg.notif_card_h / 2.0;
         circle(p + 24, cy, cfg.notif_icon_r, pal.border, 1);
         std::string initial = n.app.empty() ? "?" : std::string(1, char(toupper(n.app[0])));
-        text(esc(initial), cfg.small_pt, true, p + 24, cy, pal.text, 1);
-        int aw = text(fmt_ago(n.time), cfg.small_pt, false, p + w - 12, cy - 9, pal.muted, 2);
-        text("<b>" + esc(n.summary) + "</b>", cfg.popup_pt, true, p + 46, cy - 9, pal.text, 0, int(w - 46 - aw - 20));
-        text(esc(n.body), cfg.small_pt, false, p + 46, cy + 10, pal.muted, 0, int(w - 46 - 16));
+        text(esc(initial), cfg.small_pt, true, p + 24 * FK, cy, pal.text, 1);
+        int aw = text(fmt_ago(n.time), cfg.small_pt, false, p + w - 12, cy - 9 * FK, pal.muted, 2);
+        text("<b>" + esc(n.summary) + "</b>", cfg.popup_pt, true, p + 46 * FK, cy - 9 * FK, pal.text, 0, int(w - 46 * FK - aw - 20));
+        text(esc(n.body), cfg.small_pt, false, p + 46 * FK, cy + 10 * FK, pal.muted, 0, int(w - 46 * FK - 16));
         y += cfg.notif_card_h + 8;
         shown++;
     }
@@ -3320,12 +3359,23 @@ void draw_panel() {
     std::string fl[4] = {txt.f_cpu, txt.f_gpu, txt.f_ram, txt.f_up};
     for (int i = 0; i < 4; i++) {
         double cx = p + w / 8 + i * w / 4;
-        text(fi[i] + " <b>" + esc(fv[i]) + "</b>", cfg.popup_pt, true, cx, footer_y + cfg.footer_h / 2.0 - 6, pal.text, 1);
-        text(fl[i], cfg.small_pt * 0.9, false, cx, footer_y + cfg.footer_h / 2.0 + 11, pal.muted, 1);
+        text(fi[i] + " <b>" + esc(fv[i]) + "</b>", cfg.popup_pt, true, cx, footer_y + cfg.footer_h / 2.0 - 6 * FK, pal.text, 1);
+        text(fl[i], cfg.small_pt * 0.9, false, cx, footer_y + cfg.footer_h / 2.0 + 11 * FK, pal.muted, 1);
     }
     }
 
     g_object_unref(L);
+}
+
+void draw_panel() {
+    ndirty = false;
+    if (!nconfigured || !nsurf) return;
+    Buf* b = get_buf(shm, nbufs, NBW, NBH);
+    if (!b) { pending_draw = true; return; }
+    cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, NBW, NBH, NBW * 4);
+    cairo_t* cr = cairo_create(cs);
+    paint_panel(cr);
+    double t = std::clamp((mono_ms() - panel_t0) / double(cfg.panel_anim_ms), 0.0, 1.0);
     cairo_destroy(cr);
     cairo_surface_destroy(cs);
     if (t < 1) {  // keep sliding: next frame when the compositor wants one
@@ -3670,15 +3720,8 @@ void ov_toggle() {
     if (ov_on) ov_show(); else ov_hide();
 }
 
-void draw_overlay() {
-    vdirty = false;
-    if (!vconfigured || !vsurf) return;
+void paint_overlay(cairo_t* cr) {
     OvGeo g = ov_geo();
-    if (int(std::ceil(g.w) * S) != VBW || int(std::ceil(g.h) * S) != VBH) { ov_show(); return; }  // items / size changed
-    Buf* b = get_buf(shm, vbufs, VBW, VBH);
-    if (!b) { pending_draw = true; return; }
-    cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, VBW, VBH, VBW * 4);
-    cairo_t* cr = cairo_create(cs);
     cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
     cairo_set_source_rgba(cr, 0, 0, 0, 0);
     cairo_paint(cr);
@@ -3749,6 +3792,18 @@ void draw_overlay() {
     g_object_unref(L);
     cairo_pop_group_to_source(cr);
     cairo_paint_with_alpha(cr, theme.ov_alpha / 100.0);
+}
+
+void draw_overlay() {
+    vdirty = false;
+    if (!vconfigured || !vsurf) return;
+    OvGeo g = ov_geo();
+    if (int(std::ceil(g.w) * S) != VBW || int(std::ceil(g.h) * S) != VBH) { ov_show(); return; }  // items / size changed
+    Buf* b = get_buf(shm, vbufs, VBW, VBH);
+    if (!b) { pending_draw = true; return; }
+    cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, VBW, VBH, VBW * 4);
+    cairo_t* cr = cairo_create(cs);
+    paint_overlay(cr);
     cairo_destroy(cr);
     cairo_surface_destroy(cs);
     wl_surface_attach(vsurf, b->b, 0, 0);
@@ -3940,7 +3995,7 @@ void draw_tools(cairo_t* cr, double W, double H) {
     cairo_stroke(cr);
 
     double p = cfg.panel_pad, w = W - 2 * p, y = p;
-    text(txt.tools_title, cfg.panel_time_pt, true, p, y + 16, pal.text);
+    text(txt.tools_title, cfg.panel_time_pt, true, p, y + 16 * FK, pal.text);
     y += cfg.panel_header_h - p;
     thits.clear();
     auto section = [&](const std::string& title, std::vector<int> rows) {  // rows switched off in Settings are left out
@@ -3954,8 +4009,8 @@ void draw_tools(cairo_t* cr, double W, double H) {
         for (int i : rows) {
             double cy = y + cfg.tools_row_h / 2.0;
             bool rec = (i == 3 || i == 4) && !rec_text.empty();  // recording: one row with the time and Stop
-            text(rec ? txt.tools_rec_dot : txt.tools_icons[i], cfg.title_pt, false, p + 16, cy, rec ? pal.warn : pal.accent);
-            text(rec ? rec_text : txt.tools_names[i], cfg.popup_pt, true, p + 48, cy, rec ? pal.warn : pal.text);
+            text(rec ? txt.tools_rec_dot : txt.tools_icons[i], cfg.title_pt, false, p + 16 * FK, cy, rec ? pal.warn : pal.accent);
+            text(rec ? rec_text : txt.tools_names[i], cfg.popup_pt, true, p + 48 * FK, cy, rec ? pal.warn : pal.text);
             if (rec) text(txt.tools_stop, cfg.popup_pt, true, p + w - 16, cy, pal.warn, 2);
             thits.push_back({y, y + cfg.tools_row_h, i});
             y += cfg.tools_row_h;
@@ -4156,14 +4211,16 @@ void save_style() {
 // theme.conf changed (nsettings or a hand edit): new colours/font redraw, new size/style rebuild the surfaces.
 void theme_cb(pa_mainloop_api*, pa_io_event*, int fd, pa_io_event_flags_t, void*) {
     if (!theme_changed(fd)) return;
-    double old_s = S;
+    double old_s = S, old_text = theme.font_scale;
     Style old_style = style;
     load_theme();
+    fit_sizes();
     S = ui_scale("bar");
     parse_style(theme.bar_style);
     sync_niri_theme();  // niri can't read theme.conf: keep its include in step, hand edits included
-    if ((S != old_s || style != old_style) && !hidden) { destroy_surface(); create_surface(); }
-    if (S != old_s) { panel_close(); tools_close(); }
+    bool resized = S != old_s || theme.font_scale != old_text;  // the bar's height follows both
+    if ((resized || style != old_style) && !hidden) { destroy_surface(); create_surface(); }
+    if (resized) { panel_close(); tools_close(); }
     corner_update();
     edge_update();
     kbd_follow_accent();
@@ -4232,13 +4289,7 @@ void show_osd(Osd kind) {
     }, nullptr);
 }
 
-void draw_osd() {
-    odirty = false;
-    if (!oconfigured) return;
-    Buf* b = get_buf(shm, obufs, OBW, OBH);
-    if (!b) { pending_draw = true; return; }
-    cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, OBW, OBH, OBW * 4);
-    cairo_t* cr = cairo_create(cs);
+void paint_osd(cairo_t* cr) {
     cairo_scale(cr, S, S);
     cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
     cairo_set_source_rgba(cr, 0, 0, 0, 0);
@@ -4264,12 +4315,6 @@ void draw_osd() {
         layout(G, game ? txt.game_on : txt.game_off);
         show(cr, G, x + iw + cfg.osd_gap, (OH - th) / 2.0, pal.text);
         g_object_unref(G);
-        cairo_destroy(cr);
-        cairo_surface_destroy(cs);
-        wl_surface_attach(osurf, b->b, 0, 0);
-        wl_surface_damage_buffer(osurf, 0, 0, OBW, OBH);
-        wl_surface_commit(osurf);
-        b->busy = true;
         return;
     }
     bool is_vol = osd_kind == OSD_VOL, is_bat = osd_kind == OSD_BAT, off = is_vol && muted;
@@ -4292,6 +4337,16 @@ void draw_osd() {
         cairo_fill(cr);
     }
     g_object_unref(L);
+}
+
+void draw_osd() {
+    odirty = false;
+    if (!oconfigured) return;
+    Buf* b = get_buf(shm, obufs, OBW, OBH);
+    if (!b) { pending_draw = true; return; }
+    cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, OBW, OBH, OBW * 4);
+    cairo_t* cr = cairo_create(cs);
+    paint_osd(cr);
     cairo_destroy(cr);
     cairo_surface_destroy(cs);
     wl_surface_attach(osurf, b->b, 0, 0);
@@ -4453,68 +4508,122 @@ void selftest() {
     puts("selftest ok");
 }
 
+// `nbar --preview DIR`: the bar in each style, every popup, the side panel, tools panel, OSD and game overlay as PNGs,
+// filled with sample data. Nothing is shown and no D-Bus or Wayland connection is made.
+void preview(const std::string& dir) {
+    load_theme();
+    fit_sizes();
+    S = ui_scale("bar");
+    int sw = 1920, sh = 1080;  // the focused screen, logical
+    if (json o = json::parse(niri_call("\"FocusedOutput\""), nullptr, false); o.is_object() && o.contains("Ok") && o["Ok"]["FocusedOutput"].is_object()) {
+        auto& lg = o["Ok"]["FocusedOutput"]["logical"];
+        if (lg.is_object()) { sw = lg.value("width", sw); sh = lg.value("height", sh); }
+    }
+    auto png = [&](const std::string& name, double w, double h, auto&& paint) {
+        cairo_surface_t* cs = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, int(w * S), int(h * S));
+        cairo_t* cr = cairo_create(cs);
+        paint(cr);
+        cairo_destroy(cr);
+        cairo_surface_write_to_png(cs, (dir + "/" + name + ".png").c_str());
+        cairo_surface_destroy(cs);
+    };
+    // sample state
+    workspaces = {{1, 1, true, true, true, ""}, {2, 2, false, false, true, ""}, {3, 3, false, false, false, ""}};
+    mus = {"Playing", "Midnight City (Extended Mix)", "M83", "/t/1", "", 240'000'000, 83'000'000};
+    clock_text = "Sat 28 Nov  10:42";
+    speed = col(pal.muted, txt.down) + " 1.2 MB/s  " + col(pal.muted, txt.up) + " 86 KB/s";
+    rate_rx = 1'200'000; rate_tx = 86'000;
+    data_day = "1.84 GB"; data_month = "36.2 GB";
+    cpu_pct = 23; mem_pct = 41; gpu_pct = 12; mem_used_kb = 6'400'000; mem_total_kb = 15'600'000;
+    vol = 45; bri = 70; bat = 76; ac = true; charging = false;
+    net_type = "wifi"; net_name = "Home Network 5G"; wifi_on = true;
+    notif_count = 3; power = "balanced"; st_total_text = "3h 24m";
+    bt_adapter = "/org/bluez/hci0"; bt_powered = true;
+    bt_devs = {{"/d/1", "Bluetooth Speaker", "audio-headset", true, true, true, true, true, -50, 80},
+               {"/d/2", "Wireless Mouse", "input-mouse", true, false, true, false, false, -60, -1},
+               {"/d/3", "Wireless Earbuds", "audio-headphones", false, false, false, true, false, -70, -1}};
+    aps = {{"/a/1", "Home Network 5G", 90, true, true, true, "c1"}, {"/a/2", "Café Guest", 60, false, false, false, ""},
+           {"/a/3", "Neighbour's very long network name here", 30, true, false, false, ""}};
+    notif_hist = {{1, "Telegram", "Sam", "Are we still on for tonight? I booked the table at eight.", int64_t(time(nullptr)) - 120},
+                  {2, "Firefox", "Download finished", "ubuntu-24.04-desktop-amd64.iso", int64_t(time(nullptr)) - 3600},
+                  {3, "niri-dots", "Battery low", "20 % left", int64_t(time(nullptr)) - 86400}};
+    sinks = {{1, "s1", "Built-in speakers", 45, false, 2}, {2, "s2", "Bluetooth Speaker", 60, false, 2}};
+    sources = {{3, "m1", "Internal microphone", 80, true, 2}};
+    apps = {{4, "a1", "Spotify", 70, false, 2}, {5, "a2", "Firefox", 100, false, 2}};
+    default_sink = "s2"; default_source = "m1";
+    procs = {{"firefox", 12.5, 1'250'000}, {"kitty", 3.1, 180'000}, {"niri", 2.4, 135'000}, {"Discord", 1.2, 640'000}, {"nbar", 0.3, 44'000}};
+    temps = {{"CPU", 54}, {"GPU", 41}};
+    uptime_text = "3h 05m";
+    mounts = {{"/", "182.4 / 476.9 GiB", 0.38}, {"/run/media/drive", "7.2 / 14.6 GiB", 0.49}};
+    disk_rd_now = "12 MB/s"; disk_wr_now = "3 MB/s"; disk_rd_total = "48.2 GB"; disk_wr_total = "21.7 GB";
+    for (int d = 0; d < 7; d++) st_days[d] = {{"Firefox", (60 + 25 * d) * 60000LL}, {"Kitty", 40 * 60000LL}, {"Minecraft", d % 2 ? 90 * 60000LL : 0}};
+    st_sel = 6;
+    st_popup_data();
+    int px = int(cfg.tray_icon * S + 0.5);
+    for (auto [name, icon] : {std::pair{"Telegram", "org.telegram.desktop"}, {"Discord", "discord"}}) {
+        auto t = std::make_unique<TrayApp>();
+        t->key = t->name = name;
+        t->menu = "/MenuBar";
+        std::string f = IconTheme(default_icon_theme(), px).find(icon, true);
+        if (f.ends_with(".png")) t->icon = to_square(load_image(f), px, false);
+        tray.push_back(std::move(t));
+    }
+    tray[0]->entries = {{1, "Open Telegram", true, false}, {2, "Mute notifications", true, true}, {3, "Quit Telegram", true, false}};
+    tray_expanded = tray[0]->key;
+
+    for (int st = 0; st < STYLE_COUNT; st++) {  // the bar, full width, each style
+        style = Style(st);
+        W = sw - 2 * cfg.bar_side[style];
+        H = cfg.bar_h[style];
+        png(std::string("bar-") + style_names[st], W, H, [](cairo_t* cr) { paint_bar(cr); });
+    }
+    style = FIXED;
+    BW = int(sw * S);
+    for (Pop p : {P_MUSIC, P_WIFI, P_NOTIF, P_BT, P_AUDIO, P_CAL, P_SYS, P_TIME, P_DISK, P_TRAY}) {
+        pop = p;
+        PW = popup_width(p);
+        PH = popup_height(p);
+        static const char* names[] = {"", "music", "wifi", "notifications", "bluetooth", "audio", "calendar", "system", "screentime", "disk", "tray"};
+        png(std::string("popup-") + names[p], PW, PH, [](cairo_t* cr) { paint_popup(cr); });
+    }
+    pop = P_NONE;
+    panel_t0 = 0;
+    NW = panel_width();
+    NH = sh - cfg.bar_h[style];
+    png("panel", NW, NH, [](cairo_t* cr) { paint_panel(cr); });
+    for (int rec = 0; rec < 2; rec++) {
+        rec_text = rec ? "00:42" : "";
+        png(rec ? "tools-recording" : "tools", cfg.tools_w, cfg.tools_w * 2.2, [](cairo_t* cr) {
+            cairo_scale(cr, S, S);
+            draw_tools(cr, cfg.tools_w, cfg.tools_w * 2.2);
+        });
+    }
+    OW = cfg.osd_w;
+    OH = cfg.osd_h;
+    for (Osd k : {OSD_VOL, OSD_BRI, OSD_BAT, OSD_GAME}) {
+        osd_kind = k;
+        static const char* names[] = {"osd-volume", "osd-brightness", "osd-battery", "osd-game"};
+        png(names[k], OW, OH, [](cairo_t* cr) { paint_osd(cr); });
+    }
+    ov_lines = {{"CPU", "23% 54°", "100% 100°", 0.23}, {"GPU", "12% 41°", "100% 100°", 0.12}, {"RAM", "6.4 / 15.6 GB", "00.0 / 00.0 GB", 0.41},
+                {"FPS", "144", "000", -1}};
+    OvGeo g = ov_geo();
+    png("overlay", std::ceil(g.w), std::ceil(g.h), [](cairo_t* cr) { paint_overlay(cr); });
+}
+
 int main(int argc, char** argv) {
     buf_released = [] { if (pending_draw) { pending_draw = false; dirty = pdirty = true; } };
     bool style_set = false;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         if (a == "--selftest") { selftest(); return 0; }
-        if (a == "--preview-tools" && i + 1 < argc) {  // the tools panel as a PNG, to look at without the bar
-            load_theme();
-            S = ui_scale("bar");
-            for (int rec = 0; rec < 2; rec++) {
-                rec_text = rec ? "00:42" : "";
-                int w = int(cfg.tools_w * S), h = int(cfg.tools_w * 2.2 * S);
-                cairo_surface_t* cs = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
-                cairo_t* cr = cairo_create(cs);
-                cairo_scale(cr, S, S);
-                draw_tools(cr, w / S, h / S);
-                cairo_destroy(cr);
-                std::string out = std::string(argv[i + 1]) + (rec ? "-recording.png" : ".png");
-                cairo_surface_write_to_png(cs, out.c_str());
-                cairo_surface_destroy(cs);
-            }
-            return 0;
-        }
-        if (a == "--preview-tray" && i + 1 < argc) {  // the background apps popup with sample apps, as a PNG
-            load_theme();
-            S = ui_scale("bar");
-            int px = int(cfg.tray_icon * S + 0.5);
-            for (auto [name, icon] : {std::pair{"Telegram", "org.telegram.desktop"}, {"Discord", "discord"}}) {
-                auto t = std::make_unique<TrayApp>();
-                t->key = t->name = name;
-                t->menu = "/MenuBar";
-                std::string f = IconTheme(default_icon_theme(), px).find(icon, true);
-                if (f.ends_with(".png")) t->icon = to_square(load_image(f), px, false);
-                tray.push_back(std::move(t));
-            }
-            tray[0]->entries = {{1, "Open Telegram", true, false}, {2, "Mute notifications", true, true}, {3, "Quit Telegram", true, false}};
-            tray_expanded = tray[0]->key;
-            PW = cfg.tray_w;
-            PH = popup_height(P_TRAY);
-            cairo_surface_t* cs = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, int(PW * S), int(PH * S));
-            cairo_t* cr = cairo_create(cs);
-            cairo_scale(cr, S, S);
-            round_rect(cr, cfg.line_w / 2.0, cfg.line_w / 2.0, PW - cfg.line_w, PH - cfg.line_w, cfg.popup_radius);
-            rgb(cr, pal.surface);
-            cairo_fill_preserve(cr);
-            rgb(cr, pal.border);
-            cairo_set_line_width(cr, cfg.line_w);
-            cairo_stroke(cr);
-            PangoLayout* L = pango_cairo_create_layout(cr);
-            pango_layout_set_ellipsize(L, PANGO_ELLIPSIZE_END);
-            draw_tray(cr, L);
-            g_object_unref(L);
-            cairo_destroy(cr);
-            cairo_surface_write_to_png(cs, argv[i + 1]);
-            cairo_surface_destroy(cs);
-            return 0;
-        }
+        if (a == "--preview" && i + 1 < argc) { preview(argv[i + 1]); return 0; }
         if (a == "--style" && i + 1 < argc && parse_style(argv[++i])) { style_set = true; continue; }
-        fprintf(stderr, "usage: nbar [--style fixed|floating|minimal] [--selftest] [--preview-tools FILE] [--preview-tray FILE]\n");
+        fprintf(stderr, "usage: nbar [--style fixed|floating|minimal] [--selftest] [--preview DIR]\n");
         return 2;
     }
     load_theme();
+    fit_sizes();
     S = ui_scale("bar");
     std::string old_style = state_home() + "/nbar/style";  // where the style lived before theme.conf
     if (!fs::exists(theme_path()) && fs::exists(old_style)) {
