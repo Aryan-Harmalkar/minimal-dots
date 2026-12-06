@@ -79,6 +79,11 @@ overview {
     backdrop-color "#0e0e10"
 }
 
+// New windows take the whole screen (bar stays visible); Mod+D gives the column back its normal width
+window-rule {
+    open-maximized true
+}
+
 // Wallpaper also shows behind the overview
 layer-rule {
     match namespace="^nwall$"
