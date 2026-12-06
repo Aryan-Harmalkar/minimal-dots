@@ -90,6 +90,7 @@ struct Strings {
     std::string tray = "󰀻", tray_title = "Background apps", tray_none = "No background apps", tray_open = "Open", tray_quit = "Quit";
     std::string tray_more = "󰅂", tray_less = "󰅀", tray_check = "󰄬";
     std::vector<std::string> tray_quit_words = {"quit", "exit"}, tray_open_words = {"open", "show", "restore"};  // menu labels
+    std::vector<std::string> tray_hidden = {"nm-applet"};  // tray item Ids left out of the list (they keep running)
     std::string bell = "󰂚", bell_dnd = "󰂛", notif_title = "Notifications", dnd_label = "Do not disturb";
     std::string no_notifs = "No notifications", clear_all = "󰎟  Clear all", now = "now", minutes = "m", hours = "h", days = "d";
     std::string charging = "󰂄", plugged = "󰚥";  // plugged: on the charger but not charging (held at the limit)
@@ -1714,7 +1715,7 @@ using Pixmaps = std::vector<sdbus::Struct<int32_t, int32_t, std::vector<uint8_t>
 using MenuNode = sdbus::Struct<int32_t, std::map<std::string, sdbus::Variant>, std::vector<sdbus::Variant>>;
 struct TrayEntry { int32_t id; std::string label; bool enabled, checked; };
 struct TrayApp {
-    std::string key, service, path, menu, name;  // key = service + path
+    std::string key, service, path, menu, name, id;  // key = service + path
     pid_t pid = 0;
     cairo_surface_t* icon = nullptr;  // tray_icon * S pixels; nullptr = the glyph
     std::vector<TrayEntry> entries;   // the app's own menu, read when expanded
@@ -1777,7 +1778,8 @@ void tray_read(TrayApp& a) {
             .withArguments(std::string(SNI)).storeResultsTo(p);
     } catch (const sdbus::Error& e) { fprintf(stderr, "nbar: tray item %s: %s\n", a.key.c_str(), e.what()); return; }
     std::string title = prop<std::string>(p, "Title", ""), comm = a.pid > 0 ? read_line("/proc/" + std::to_string(a.pid) + "/comm") : "";
-    a.name = !title.empty() ? title : !comm.empty() ? comm : prop<std::string>(p, "Id", a.service);
+    a.id = prop<std::string>(p, "Id", "");
+    a.name = !title.empty() ? title : !comm.empty() ? comm : !a.id.empty() ? a.id : a.service;
     a.menu = prop<sdbus::ObjectPath>(p, "Menu", sdbus::ObjectPath{"/"});
     int px = int(cfg.tray_icon * S + 0.5);
     cairo_surface_t* icon = pixmap_icon(prop<Pixmaps>(p, "IconPixmap", {}), px);
@@ -1814,6 +1816,7 @@ void tray_add(const std::string& service, const std::string& path) {
             a->proxy->uponSignal(sig).onInterface(SNI).call([raw] { tray_read(*raw); tray_changed(); });
     } catch (const sdbus::Error& e) { fprintf(stderr, "nbar: tray item %s: %s\n", key.c_str(), e.what()); return; }
     tray_read(*a);
+    if (std::find(txt.tray_hidden.begin(), txt.tray_hidden.end(), a->id) != txt.tray_hidden.end()) return;  // hidden, not touched
     tray.push_back(std::move(a));
     tray_watcher->emitSignal("StatusNotifierItemRegistered").onInterface(SNW).withArguments(key);
     tray_changed();
