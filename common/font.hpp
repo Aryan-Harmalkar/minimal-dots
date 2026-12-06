@@ -1,6 +1,8 @@
 // The theme's font for pango layouts: family, text size and weight from theme.conf, for every niri-dots program.
 #pragma once
 #include <pango/pangocairo.h>
+#include <algorithm>
+#include <initializer_list>
 #include <map>
 #include <string>
 #include "theme.hpp"
@@ -46,4 +48,14 @@ inline int text_h(double pt, bool bold = false) {
     cairo_destroy(cr);
     cairo_surface_destroy(s);
     return cache[key] = h;
+}
+
+// Layouts are designed for text at 100 %. Above that, the sizes that hold text grow with it, so a bigger font.scale
+// makes a window bigger instead of squeezing its text into overlaps.
+inline double text_growth() { return std::max(1.0, theme.font_scale); }
+
+// Each size becomes its design value × text_growth(). Call after load_theme(); pass {&cfg.x, design.x} pairs.
+inline void grow_sizes(std::initializer_list<std::pair<int*, int>> sizes) {
+    double k = text_growth();
+    for (auto [v, d] : sizes) *v = int(d * k + 0.5);
 }

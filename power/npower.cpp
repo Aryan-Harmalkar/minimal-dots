@@ -7,6 +7,7 @@
 #include <wayland-client.h>
 #include <xkbcommon/xkbcommon.h>
 #include "shm.hpp"
+#include "preview.hpp"
 #include "font.hpp"
 #include "theme.hpp"
 #include "xdg.hpp"
@@ -61,6 +62,12 @@ struct Config {
     std::vector<std::string> daemons = {"nbar", "nwall", "nidle", "nclip", "nnotify"};
     int stop_wait_ms = 2000;       // then SIGKILL whatever is still running
 } cfg;
+
+// Sizes that hold text grow with font.scale above 100 % (common/font.hpp).
+void fit_sizes() {
+    static const Config d = cfg;
+    grow_sizes({{&cfg.btn, d.btn}, {&cfg.gap, d.gap}, {&cfg.label_space, d.label_space}, {&cfg.label_gap, d.label_gap}, {&cfg.confirm_gap, d.confirm_gap}});
+}
 
 // ── actions ──────────────────────────────────────────────────────────────────
 json niri(const json& req) {
@@ -174,13 +181,8 @@ void centred(cairo_t* cr, PangoLayout* L, double cx, double y, const std::string
     pango_cairo_show_layout(cr, L);
 }
 
-void draw() {
-    dirty = false;
-    if (!configured) return;
-    Buf* b = get_buf(shm, bufs, BW, BH);
-    if (!b) { dirty = true; return; }
-    cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, BW, BH, BW * 4);
-    cairo_t* cr = cairo_create(cs);
+// Everything on the surface into cr: the screen buffer, or a --preview PNG.
+void paint(cairo_t* cr) {
     cairo_scale(cr, S, S);
     cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
     cairo_set_source_rgba(cr, 0, 0, 0, cfg.dim);
@@ -227,6 +229,16 @@ void draw() {
         centred(cr, L, W / 2.0, cy, txt.confirm[armed], pal.warn, cfg.label_pt);
     }
     g_object_unref(L);
+}
+
+void draw() {
+    dirty = false;
+    if (!configured) return;
+    Buf* b = get_buf(shm, bufs, BW, BH);
+    if (!b) { dirty = true; return; }
+    cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, BW, BH, BW * 4);
+    cairo_t* cr = cairo_create(cs);
+    paint(cr);
     cairo_destroy(cr);
     cairo_surface_destroy(cs);
     wl_surface_attach(surf, b->b, 0, 0);
@@ -352,8 +364,21 @@ void selftest() {
     puts("selftest ok");
 }
 
+// `npower --preview DIR`: the menu and an armed shut-down, on a 1920×1080 screen; nothing shown.
+void preview(const std::string& dir) {
+    load_theme();
+    fit_sizes();
+    S = ui_scale("power");
+    W = int(1920 / S);
+    H = int(1080 / S);
+    preview_png(dir + "/menu.png", W, H, S, [](cairo_t* cr) { paint(cr); });
+    sel = armed = POWEROFF;
+    preview_png(dir + "/armed.png", W, H, S, [](cairo_t* cr) { paint(cr); });
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--selftest") { selftest(); return 0; }
+    if (argc > 2 && std::string(argv[1]) == "--preview") { preview(argv[2]); return 0; }
     int lock = open((runtime_dir() + "/npower.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     if (lock >= 0 && flock(lock, LOCK_EX | LOCK_NB) != 0) {  // second Ctrl+Alt+Delete closes the open menu
         char b[16] = {};
@@ -363,6 +388,7 @@ int main(int argc, char** argv) {
     std::string pid = std::to_string(getpid());
     if (lock >= 0 && (ftruncate(lock, 0) != 0 || pwrite(lock, pid.data(), pid.size(), 0) < 0)) perror("npower: lock");
     load_theme();
+    fit_sizes();
     S = ui_scale("power");
 
     dpy = wl_display_connect(nullptr);

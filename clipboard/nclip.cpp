@@ -12,6 +12,7 @@
 #include "image.hpp"
 #include "xdg.hpp"
 #include "shm.hpp"
+#include "preview.hpp"
 #include "wheel.hpp"
 #include "font.hpp"
 #include "theme.hpp"
@@ -67,6 +68,12 @@ struct Config {
     int gap = 12, radius = 14, row_radius = 8, caret_w = 2, line_w = 1;
     size_t preview_bytes = 64 << 10;  // how much of a text entry the picker reads for preview and search
 } cfg;
+
+// Sizes that hold text grow with font.scale above 100 % (common/font.hpp).
+void fit_sizes() {
+    static const Config d = cfg;
+    grow_sizes({{&cfg.width, d.width}, {&cfg.input_h, d.input_h}, {&cfg.row_h, d.row_h}, {&cfg.gap, d.gap}, {&cfg.pad, d.pad}, {&cfg.thumb_w, d.thumb_w}, {&cfg.thumb_h, d.thumb_h}});
+}
 
 // ── history on disk: index lines "<id> <t|i> <hash> <w> <h>", newest first ───
 struct Entry {
@@ -491,13 +498,8 @@ void show(cairo_t* cr, PangoLayout* L, double x, double y, uint32_t c) {
 
 int surface_h() { return 2 * cfg.pad + cfg.input_h + cfg.line_w + cfg.rows * cfg.row_h; }
 
-void draw() {
-    dirty = false;
-    if (!configured) return;
-    Buf* b = get_buf(shm, bufs, BW, BH);
-    if (!b) return;  // both busy: redrawn on release
-    cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, BW, BH, BW * 4);
-    cairo_t* cr = cairo_create(cs);
+// Everything on the surface into cr: the screen buffer, or a --preview PNG.
+void paint(cairo_t* cr) {
     cairo_scale(cr, S, S);
     cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
     cairo_set_source_rgba(cr, 0, 0, 0, 0);
@@ -569,6 +571,16 @@ void draw() {
         show(cr, L, tx, y + (cfg.row_h - nh) / 2.0, pal.text);
     }
     g_object_unref(L);
+}
+
+void draw() {
+    dirty = false;
+    if (!configured) return;
+    Buf* b = get_buf(shm, bufs, BW, BH);
+    if (!b) return;  // both busy: redrawn on release
+    cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, BW, BH, BW * 4);
+    cairo_t* cr = cairo_create(cs);
+    paint(cr);
     cairo_destroy(cr);
     cairo_surface_destroy(cs);
     wl_surface_attach(surf, b->b, 0, 0);
@@ -727,6 +739,8 @@ int picker_main() {
     if (lock >= 0 && (ftruncate(lock, 0) != 0 || pwrite(lock, pid.data(), pid.size(), 0) < 0)) perror("nclip: lock");
 
     load_theme();
+
+    fit_sizes();
     S = ui_scale("clipboard");
     dpy = wl_display_connect(nullptr);
     if (!dpy) { fprintf(stderr, "nclip: cannot connect to wayland\n"); return 1; }
@@ -796,9 +810,36 @@ void selftest() {
     puts("selftest ok");
 }
 
+// `nclip --preview DIR`: the picker with sample entries (never your history), searching, and empty.
+void preview(const std::string& dir) {
+    load_theme();
+    fit_sizes();
+    S = ui_scale("clipboard");
+    W = cfg.width;
+    H = surface_h();
+    for (auto t : {"git commit -m \"Fix wallpaper picker freezes and touchpad scrolling\"", "https://github.com/niri-wm/niri/wiki",
+                   "Meeting notes\n- picker lag fixed\n- tray icons work\n- settings wider", "",
+                   "A very long line of copied text that goes on and on past the width of the clipboard window for sure",
+                   "192.168.1.42", "#7aa2f7"}) {
+        Item it;
+        it.e.image = !*t;
+        it.text = t;
+        it.preview = one_line(it.text);
+        it.lower = it.text;
+        it.lines = std::count(it.text.begin(), it.text.end(), '\n') + 1;
+        items.push_back(it);
+    }
+    for (auto [name, q] : {std::pair{"list", ""}, {"search", "git"}, {"nothing", "zzzzqq"}}) {
+        query = q;
+        refilter();
+        preview_png(dir + "/" + name + ".png", W, H, S, [](cairo_t* cr) { paint(cr); });
+    }
+}
+
 int main(int argc, char** argv) {
     buf_released = [] { dirty = true; };
     std::string cmd = argc > 1 ? argv[1] : "";
+    if (cmd == "--preview" && argc > 2) { preview(argv[2]); return 0; }
     if (cmd.empty()) return daemon_main();
     if (cmd == "pick") return picker_main();
     if (cmd == "clear") return send_command("clear") ? 0 : 1;

@@ -6,6 +6,7 @@
 #include <wayland-client.h>
 #include <xkbcommon/xkbcommon.h>
 #include "shm.hpp"
+#include "preview.hpp"
 #include "wheel.hpp"
 #include "font.hpp"
 #include "theme.hpp"
@@ -75,6 +76,12 @@ struct Config {
     double dim = 0.55;                      // backdrop darkness
     int scroll_step = 60;
 } cfg;
+
+// Sizes that hold text grow with font.scale above 100 % (common/font.hpp).
+void fit_sizes() {
+    static const Config d = cfg;
+    grow_sizes({{&cfg.pad, d.pad}, {&cfg.header_h, d.header_h}, {&cfg.col_gap, d.col_gap}, {&cfg.col_min_w, d.col_min_w}, {&cfg.section_h, d.section_h}, {&cfg.section_gap, d.section_gap}, {&cfg.row_h, d.row_h}, {&cfg.key_h, d.key_h}, {&cfg.key_pad, d.key_pad}, {&cfg.key_gap, d.key_gap}, {&cfg.alt_gap, d.alt_gap}, {&cfg.search_w, d.search_w}, {&cfg.search_h, d.search_h}});
+}
 
 // ── binds from config.kdl ────────────────────────────────────────────────────
 struct Row { std::string desc; std::vector<std::string> keys; };  // keys: alternatives ("Mod+H", "Mod+Left")
@@ -321,13 +328,8 @@ bool row_matches(const Row& r, const std::string& q) {
     return false;
 }
 
-void draw() {
-    dirty = false;
-    if (!configured) return;
-    Buf* b = get_buf(shm, bufs, BW, BH);
-    if (!b) { dirty = true; return; }
-    cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, BW, BH, BW * 4);
-    cr = cairo_create(cs);
+// Everything on the surface into cr: the screen buffer, or a --preview PNG.
+void paint() {
     cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
     cairo_set_source_rgba(cr, 0, 0, 0, cfg.dim);  // dim everything behind
     cairo_paint(cr);
@@ -370,7 +372,7 @@ void draw() {
 
     // header: title, search field, hint
     double hx = card_x0 + cfg.pad, hy = card_y0 + cfg.pad + cfg.header_h / 2 - 8;
-    text(txt.title, cfg.title_pt, true, hx, hy, pal.text);
+    double title_end = hx + text(txt.title, cfg.title_pt, true, hx, hy, pal.text);
     double sx1 = card_x1 - cfg.pad, sx0 = sx1 - cfg.search_w;
     round_rect(cr, sx0, hy - cfg.search_h / 2.0, cfg.search_w, cfg.search_h, cfg.search_h / 2.0);
     rgb(cr, pal.background);
@@ -383,7 +385,8 @@ void draw() {
         rgb(cr, pal.accent);
         cairo_fill(cr);
     }
-    text(txt.hint, cfg.small_pt, false, sx0 - 18 - measure(txt.hint, cfg.small_pt, false).first, hy, pal.muted);
+    double hint_x = sx0 - 18 - measure(txt.hint, cfg.small_pt, false).first;
+    if (hint_x > title_end + 18) text(txt.hint, cfg.small_pt, false, hint_x, hy, pal.muted);  // only where it fits
     double line_y = card_y0 + cfg.pad + cfg.header_h - 4;
     cairo_rectangle(cr, card_x0 + cfg.pad, line_y, cw_total - 2 * cfg.pad, cfg.line_w);
     rgb(cr, pal.border);
@@ -409,6 +412,16 @@ void draw() {
     cairo_restore(cr);
 
     g_object_unref(L);
+}
+
+void draw() {
+    dirty = false;
+    if (!configured) return;
+    Buf* b = get_buf(shm, bufs, BW, BH);
+    if (!b) { dirty = true; return; }
+    cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, BW, BH, BW * 4);
+    cr = cairo_create(cs);
+    paint();
     cairo_destroy(cr);
     cairo_surface_destroy(cs);
     wl_surface_attach(surf, b->b, 0, 0);
@@ -583,10 +596,25 @@ window-rule { }
     puts("selftest ok");
 }
 
+// `nkeys --preview DIR`: the shortcuts window for your niri config on a 1920×1080 screen; nothing shown.
+void preview(const std::string& dir) {
+    load_theme();
+    fit_sizes();
+    S = ui_scale("keys");
+    std::ifstream cf(config_home() + "/niri/config.kdl");
+    sections = parse_binds(cf);
+    sections.push_back(system_section());
+    W = int(1920 / S);
+    H = int(1080 / S);
+    preview_png(dir + "/keys.png", W, H, S, [](cairo_t* c) { cr = c; paint(); });
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--selftest") { selftest(); return 0; }
+    if (argc > 2 && std::string(argv[1]) == "--preview") { preview(argv[2]); return 0; }
     if (!take_lock()) return 0;
     load_theme();
+    fit_sizes();
     S = ui_scale("keys");
     std::ifstream cf(config_home() + "/niri/config.kdl");
     sections = parse_binds(cf);

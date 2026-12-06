@@ -42,6 +42,7 @@ Then, from the repo root:
 
     make            # build everything
     make test       # self-tests
+    make preview    # every screen as PNGs at several font sizes, nothing shown on screen ($XDG_RUNTIME_DIR/niri-dots-preview)
     make install    # binaries to ~/.local/bin (change with PREFIX=... / DESTDIR=...)
     make config     # link niri/config.kdl into ~/.config/niri (an existing file is kept as config.kdl.<date>)
 

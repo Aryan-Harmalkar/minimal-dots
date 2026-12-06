@@ -3328,7 +3328,7 @@ void paint_panel(cairo_t* cr) {
         if (shown == theme.panel_notifs) break;
         card(p, y, w, cfg.notif_card_h, cfg.card_radius - 2, pal.background, cfg.panel_card_alpha);
         double cy = y + cfg.notif_card_h / 2.0;
-        circle(p + 24, cy, cfg.notif_icon_r, pal.border, 1);
+        circle(p + 24 * FK, cy, cfg.notif_icon_r, pal.border, 1);
         std::string initial = n.app.empty() ? "?" : std::string(1, char(toupper(n.app[0])));
         text(esc(initial), cfg.small_pt, true, p + 24 * FK, cy, pal.text, 1);
         int aw = text(fmt_ago(n.time), cfg.small_pt, false, p + w - 12, cy - 9 * FK, pal.muted, 2);

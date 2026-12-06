@@ -136,6 +136,12 @@ struct Config {
     std::vector<std::string> mount_roots = {"/run/media", "/media", "/mnt"};  // drives shown in the sidebar
 } cfg;
 
+// Sizes that hold text grow with font.scale above 100 % (common/font.hpp).
+void fit_sizes() {
+    static const Config d = cfg;
+    grow_sizes({{&cfg.win_w, d.win_w}, {&cfg.win_h, d.win_h}, {&cfg.pad, d.pad}, {&cfg.gap, d.gap}, {&cfg.row_h, d.row_h}, {&cfg.list_row_h, d.list_row_h}, {&cfg.header_h, d.header_h}, {&cfg.btn_h, d.btn_h}, {&cfg.btn_pad, d.btn_pad}, {&cfg.seg_h, d.seg_h}, {&cfg.seg_pad, d.seg_pad}, {&cfg.side_w, d.side_w}, {&cfg.check_w, d.check_w}, {&cfg.icon_w, d.icon_w}, {&cfg.size_w, d.size_w}, {&cfg.stat_h, d.stat_h}});
+}
+
 // ── formatting ───────────────────────────────────────────────────────────────
 std::string fmt(const char* f, auto... a) { char b[512]; snprintf(b, sizeof b, f, a...); return b; }
 
@@ -1474,6 +1480,7 @@ void selftest() {
 
 void preview(const std::string& dir) {  // each screen as a PNG, sample data
     load_theme();
+    fit_sizes();
     S = ui_scale("settings");
     auto shot = [&](const std::string& name) {
         int w = int(cfg.win_w * S), h = int(cfg.win_h * S);
@@ -1529,6 +1536,7 @@ int main(int argc, char** argv) {
     std::string pid = std::to_string(getpid());
     if (lock >= 0 && (ftruncate(lock, 0) != 0 || pwrite(lock, pid.data(), pid.size(), 0) < 0)) perror("ncopy: lock");
     load_theme();
+    fit_sizes();
     S = ui_scale("settings");
     quality = theme.compress_quality;
     if (read_status(status) && !finished(status.phase) && status.pid > 0 && kill(status.pid, 0) == 0) view = PROGRESS;  // reopened while running

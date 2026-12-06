@@ -8,6 +8,7 @@
 #include <xkbcommon/xkbcommon.h>
 #include "icons.hpp"
 #include "shm.hpp"
+#include "preview.hpp"
 #include "wheel.hpp"
 #include "font.hpp"
 #include "theme.hpp"
@@ -70,6 +71,12 @@ struct Config {
     std::string icon_theme = "";             // empty: the GTK icon theme from settings.ini
     std::string state = "nlaunch";           // under $XDG_STATE_HOME
 } cfg;
+
+// Sizes that hold text grow with font.scale above 100 % (common/font.hpp).
+void fit_sizes() {
+    static const Config d = cfg;
+    grow_sizes({{&cfg.width, d.width}, {&cfg.input_h, d.input_h}, {&cfg.row_h, d.row_h}, {&cfg.icon, d.icon}, {&cfg.gap, d.gap}, {&cfg.pad, d.pad}});
+}
 
 // ── small helpers ────────────────────────────────────────────────────────────
 
@@ -390,13 +397,8 @@ void show(cairo_t* cr, PangoLayout* L, double x, double y, uint32_t c) {
 
 int surface_h() { return 2 * cfg.pad + cfg.input_h + cfg.line_w + cfg.rows * cfg.row_h; }
 
-void draw() {
-    dirty = false;
-    if (!configured) return;
-    Buf* b = get_buf(shm, bufs, BW, BH);
-    if (!b) return;  // both busy: redrawn on release
-    cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, BW, BH, BW * 4);
-    cairo_t* cr = cairo_create(cs);
+// Everything on the surface into cr: the screen buffer, or a --preview PNG.
+void paint(cairo_t* cr) {
     cairo_scale(cr, S, S);
     cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
     cairo_set_source_rgba(cr, 0, 0, 0, 0);
@@ -467,6 +469,16 @@ void draw() {
         show(cr, L, tx, y + (cfg.row_h - nh) / 2.0, pal.text);
     }
     g_object_unref(L);
+}
+
+void draw() {
+    dirty = false;
+    if (!configured) return;
+    Buf* b = get_buf(shm, bufs, BW, BH);
+    if (!b) return;  // both busy: redrawn on release
+    cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, BW, BH, BW * 4);
+    cairo_t* cr = cairo_create(cs);
+    paint(cr);
     cairo_destroy(cr);
     cairo_surface_destroy(cs);
 
@@ -671,11 +683,29 @@ void selftest() {
     puts("selftest ok");
 }
 
+// `nlaunch --preview DIR`: empty, searching and calculating, with your installed apps; nothing on screen.
+void preview(const std::string& dir) {
+    load_theme();
+    fit_sizes();
+    S = ui_scale("launcher");
+    load_apps();
+    load_history();
+    W = cfg.width;
+    H = surface_h();
+    for (auto [name, q] : {std::pair{"empty", ""}, {"search", "fi"}, {"calculator", "12*7+3"}, {"nothing", "zzzzqq"}}) {
+        query = q;
+        refilter();
+        preview_png(dir + "/" + name + ".png", W, H, S, [](cairo_t* cr) { paint(cr); });
+    }
+}
+
 int main(int argc, char** argv) {
     buf_released = [] { dirty = true; };
     if (argc > 1 && std::string(argv[1]) == "--selftest") { selftest(); return 0; }
+    if (argc > 2 && std::string(argv[1]) == "--preview") { preview(argv[2]); return 0; }
     if (!take_lock()) return 0;
     load_theme();
+    fit_sizes();
     S = ui_scale("launcher");
 
     dpy = wl_display_connect(nullptr);

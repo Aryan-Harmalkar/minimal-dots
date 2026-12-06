@@ -13,6 +13,7 @@
 #include "image.hpp"
 #include "xdg.hpp"
 #include "shm.hpp"
+#include "preview.hpp"
 #include "wheel.hpp"
 #include "font.hpp"
 #include "theme.hpp"
@@ -88,6 +89,12 @@ struct Config {
     double tab_pt = 10;
     int tab_pad = 12, tab_h = 26, tab_radius = 8;
 } cfg;
+
+// Sizes that hold text grow with font.scale above 100 % (common/font.hpp).
+void fit_sizes() {
+    static const Config d = cfg;
+    grow_sizes({{&cfg.header_h, d.header_h}, {&cfg.footer_h, d.footer_h}, {&cfg.tab_pad, d.tab_pad}, {&cfg.tab_h, d.tab_h}});
+}
 
 // ── shared helpers ───────────────────────────────────────────────────────────
 std::string state_file() { return state_home() + "/" + cfg.state + "/current"; }
@@ -760,8 +767,10 @@ int worker_in = -1, worker_out = -1;  // pipes to and from `nwall thumbs`, start
 std::set<std::string> asked;          // sent to it, no answer yet
 std::string worker_buf;
 
+bool previewing;  // --preview: show what is cached, start no worker
+
 void ask_thumb(const std::string& p) {
-    if (asked.count(p)) return;
+    if (previewing || asked.count(p)) return;
     if (worker_in < 0) {
         int in[2], out[2];
         if (pipe2(in, O_CLOEXEC) < 0) return;
@@ -818,15 +827,8 @@ int panel_h() { return 2 * cfg.pad + cfg.header_h + cfg.rows * cfg.thumb_h + (cf
 
 Buf pbufs[2];
 
-void draw_picker() {
-    dirty = false;
-    Buf* b = nullptr;
-    for (auto& x : pbufs) if (!x.busy) { b = &x; break; }
-    if (!b) { dirty = true; return; }
-    if (b->b && (b->w != BW || b->h != BH)) buf_free(*b);
-    if (!b->b && !buf_alloc(shm, *b, BW, BH)) return;
-    cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, BW, BH, BW * 4);
-    cairo_t* cr = cairo_create(cs);
+// The picker into cr: its buffer, or a --preview PNG.
+void paint_picker(cairo_t* cr) {
     cairo_scale(cr, S, S);
     cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
     cairo_set_source_rgba(cr, 0, 0, 0, 0);
@@ -913,6 +915,18 @@ void draw_picker() {
         pango_cairo_show_layout(cr, L);
     }
     g_object_unref(L);
+}
+
+void draw_picker() {
+    dirty = false;
+    Buf* b = nullptr;
+    for (auto& x : pbufs) if (!x.busy) { b = &x; break; }
+    if (!b) { dirty = true; return; }
+    if (b->b && (b->w != BW || b->h != BH)) buf_free(*b);
+    if (!b->b && !buf_alloc(shm, *b, BW, BH)) return;
+    cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, BW, BH, BW * 4);
+    cairo_t* cr = cairo_create(cs);
+    paint_picker(cr);
     cairo_destroy(cr);
     cairo_surface_destroy(cs);
     wl_surface_attach(surf, b->b, 0, 0);
@@ -1066,6 +1080,7 @@ int picker_main(bool lock, bool scene) {
     }
     picker_input = true;
     load_theme();
+    fit_sizes();
     S = ui_scale("wallpaper");
     if (!connect_wayland()) return 1;
     lists[0] = list_images();
@@ -1182,6 +1197,28 @@ int main(int argc, char** argv) {
     if (cmd == "pick") return picker_main(sub == "lock", sub == "scene");
     if (cmd == "cache" && argc > 3) return cache_main(atoi(argv[2]), atoi(argv[3]));
     if (cmd == "thumbs") { load_theme(); return thumbs_main(); }
+    if (cmd == "--preview" && argc > 2) {  // the picker's three tabs and the lock picker, from the caches; nothing shown
+        previewing = true;
+        load_theme();
+        fit_sizes();
+        S = ui_scale("wallpaper");
+        lists[0] = list_images();
+        lists[1] = list_videos();
+        for (auto n : scene_names) lists[2].push_back(scene_prefix + n);
+        current = read_current();
+        current_live = read_live();
+        W = panel_w();
+        H = panel_h();
+        for (int t = 0; t < 3; t++) {
+            open_tab(t);
+            preview_png(std::string(argv[2]) + "/tab" + std::to_string(t) + ".png", W, H, S, [](cairo_t* cr) { paint_picker(cr); });
+        }
+        lock_pick = true;
+        ntabs = 1;
+        open_tab(0);
+        preview_png(std::string(argv[2]) + "/lock.png", W, H, S, [](cairo_t* cr) { paint_picker(cr); });
+        return 0;
+    }
     if (cmd == "--selftest") { selftest(); return 0; }
     fprintf(stderr, "usage: nwall [set FILE | pick]\n");
     return 2;

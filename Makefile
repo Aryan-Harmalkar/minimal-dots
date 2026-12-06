@@ -1,4 +1,4 @@
-# Every program at once: make, make test, make install [PREFIX=... DESTDIR=...], make clean.
+# Every program at once: make, make test, make preview, make install [PREFIX=... DESTDIR=...], make clean.
 # make config links niri/config.kdl into the niri config dir.
 PROGRAMS := bar launcher keys notify wallpaper lock idle clipboard screenshot power settings fps copy
 # nidle has no self-test
@@ -10,6 +10,10 @@ all:
 
 test:
 	for d in $(TESTED); do $(MAKE) -C $$d test || exit 1; done
+
+# every screen as PNGs at several font sizes, offscreen ($$XDG_RUNTIME_DIR/niri-dots-preview); see preview.sh
+preview: all
+	./preview.sh
 
 install:
 	for d in $(PROGRAMS); do $(MAKE) -C $$d install || exit 1; done
@@ -24,4 +28,4 @@ config:
 		mv "$(NIRI_DIR)/config.kdl" "$(NIRI_DIR)/config.kdl.$$(date +%Y%m%d-%H%M%S)"; fi
 	ln -sfn "$(CURDIR)/niri/config.kdl" "$(NIRI_DIR)/config.kdl"
 
-.PHONY: all test install clean config
+.PHONY: preview all test install clean config

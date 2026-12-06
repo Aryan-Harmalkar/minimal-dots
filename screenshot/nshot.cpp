@@ -14,6 +14,7 @@
 #include <xkbcommon/xkbcommon.h>
 #include "cursor-shape-v1-client-protocol.h"
 #include "shm.hpp"
+#include "preview.hpp"
 #include "font.hpp"
 #include "theme.hpp"
 #include "xdg.hpp"
@@ -83,6 +84,12 @@ struct Config {
     int rec_stop_s = 5;      // after a stop request, kill a recorder that has not finished by then
     int notify_ms = 4000;
 } cfg;
+
+// Sizes that hold text grow with font.scale above 100 % (common/font.hpp).
+void fit_sizes() {
+    static const Config d = cfg;
+    grow_sizes({{&cfg.hint_pad, d.hint_pad}, {&cfg.hint_h, d.hint_h}, {&cfg.label_gap, d.label_gap}, {&cfg.label_pad, d.label_pad}, {&cfg.label_h, d.label_h}});
+}
 
 // ── helpers ──────────────────────────────────────────────────────────────────
 std::string runtime(const std::string& name) { return runtime_dir() + "/" + name; }
@@ -387,13 +394,8 @@ void pill(cairo_t* cr, PangoLayout* L, double cx, double y, double h, double pad
     pango_cairo_show_layout(cr, L);
 }
 
-void draw() {
-    dirty = false;
-    if (!configured) return;
-    Buf* b = get_buf(shm, bufs, W, H);
-    if (!b) { dirty = true; return; }
-    cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_RGB24, W, H, W * 4);
-    cairo_t* cr = cairo_create(cs);
+// Everything on the surface into cr: the screen buffer, or a --preview PNG.
+void paint(cairo_t* cr) {
     cairo_set_source_surface(cr, frozen, 0, 0);
     cairo_paint(cr);
     cairo_set_source_rgba(cr, 0, 0, 0, cfg.dim);
@@ -423,6 +425,16 @@ void draw() {
         pill(cr, L, W / 2.0, cfg.hint_top * S, cfg.hint_h, cfg.hint_pad, h, cfg.hint_pt);
     }
     g_object_unref(L);
+}
+
+void draw() {
+    dirty = false;
+    if (!configured) return;
+    Buf* b = get_buf(shm, bufs, W, H);
+    if (!b) { dirty = true; return; }
+    cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_RGB24, W, H, W * 4);
+    cairo_t* cr = cairo_create(cs);
+    paint(cr);
     cairo_destroy(cr);
     cairo_surface_destroy(cs);
     wl_surface_attach(surf, b->b, 0, 0);
@@ -583,9 +595,39 @@ void selftest() {
     puts("selftest ok");
 }
 
+// `nshot --preview DIR`: the region hint, a selection with its size, and the record / OCR hints, over a sample
+// screen; nothing is captured or shown.
+void preview(const std::string& dir) {
+    load_theme();
+    fit_sizes();
+    S = ui_scale("screenshot");
+    W = 1920;
+    H = 1080;
+    frozen = cairo_image_surface_create(CAIRO_FORMAT_RGB24, W, H);
+    cairo_t* c = cairo_create(frozen);
+    cairo_pattern_t* g = cairo_pattern_create_linear(0, 0, W, H);
+    cairo_pattern_add_color_stop_rgb(g, 0, 0.25, 0.35, 0.6);
+    cairo_pattern_add_color_stop_rgb(g, 1, 0.9, 0.6, 0.4);
+    cairo_set_source(c, g);
+    cairo_paint(c);
+    cairo_pattern_destroy(g);
+    cairo_destroy(c);
+    auto shot = [&](const std::string& n) { preview_png(dir + "/" + n + ".png", W, H, 1, [](cairo_t* cr) { paint(cr); }); };
+    shot("region");
+    mode = RECORD;
+    shot("record");
+    mode = OCR;
+    shot("ocr");
+    mode = SHOT;
+    dragging = true;
+    drag_x = 600; drag_y = 300; px = 1300; py = 760;
+    shot("selecting");
+}
+
 int main(int argc, char** argv) {
     std::string cmd = argc > 1 ? argv[1] : "";
     if (cmd == "--selftest") { selftest(); return 0; }
+    if (cmd == "--preview" && argc > 2) { preview(argv[2]); return 0; }
     if (cmd == "window") { shoot_window(nullptr); return 0; }
     bool now = cmd == "screen";  // no selector: the whole screen
     if (cmd == "record") {
@@ -599,6 +641,7 @@ int main(int argc, char** argv) {
     if (lock >= 0 && flock(lock, LOCK_EX | LOCK_NB) != 0) return 0;  // a selector is already open
     want_input = !now;
     load_theme();
+    fit_sizes();
     S = ui_scale("screenshot");
     dpy = wl_display_connect(nullptr);
     if (!dpy) { fprintf(stderr, "nshot: cannot connect to wayland\n"); return 1; }

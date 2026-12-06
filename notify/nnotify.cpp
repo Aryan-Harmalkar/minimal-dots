@@ -7,6 +7,7 @@
 #include <wayland-client.h>
 #include "icons.hpp"
 #include "shm.hpp"
+#include "preview.hpp"
 #include "font.hpp"
 #include "theme.hpp"
 #include "session.hpp"
@@ -57,6 +58,12 @@ struct Config {
     int history_max = 50;
     std::string icon_theme = "";  // empty: the GTK icon theme from settings.ini
 } cfg;
+
+// Sizes that hold text grow with font.scale above 100 % (common/font.hpp).
+void fit_sizes() {
+    static const Config d = cfg;
+    grow_sizes({{&cfg.width, d.width}, {&cfg.pad, d.pad}, {&cfg.gap, d.gap}, {&cfg.icon, d.icon}, {&cfg.icon_gap, d.icon_gap}, {&cfg.line_gap, d.line_gap}});
+}
 
 constexpr const char* FDO = "org.freedesktop.Notifications";
 constexpr const char* OWN = "org.niridots.Notifications";
@@ -246,30 +253,8 @@ int measure() {
     return y ? y - cfg.gap : 0;
 }
 
-void draw() {
-    dirty = false;
-    int h = measure();
-    if (h == 0) { destroy_surface(); return; }
-    if (!surf) {
-        surf = wl_compositor_create_surface(comp);
-        lsurf = zwlr_layer_shell_v1_get_layer_surface(lsh, surf, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_TOP, "nnotify");
-        zwlr_layer_surface_v1_set_anchor(lsurf, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
-        zwlr_layer_surface_v1_set_margin(lsurf, int(cfg.margin_top * S), int(cfg.margin_right * S), 0, 0);
-        zwlr_layer_surface_v1_add_listener(lsurf, &lsurf_lis, nullptr);
-        want_h = 0;
-    }
-    if (h != want_h) {  // new size: wait for the configure before drawing
-        want_h = h;
-        configured = false;
-        zwlr_layer_surface_v1_set_size(lsurf, int(cfg.width * S), int(h * S));
-        wl_surface_commit(surf);
-        return;
-    }
-    if (!configured) return;
-    Buf* b = get_buf(shm, bufs, BW, BH);
-    if (!b) { dirty = true; return; }
-    cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, BW, BH, BW * 4);
-    cairo_t* cr = cairo_create(cs);
+// Everything on the surface into cr: the screen buffer, or a --preview PNG.
+void paint(cairo_t* cr) {
     cairo_scale(cr, S, S);
     cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
     cairo_set_source_rgba(cr, 0, 0, 0, 0);
@@ -328,6 +313,33 @@ void draw() {
         }
     }
     g_object_unref(L);
+}
+
+void draw() {
+    dirty = false;
+    int h = measure();
+    if (h == 0) { destroy_surface(); return; }
+    if (!surf) {
+        surf = wl_compositor_create_surface(comp);
+        lsurf = zwlr_layer_shell_v1_get_layer_surface(lsh, surf, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_TOP, "nnotify");
+        zwlr_layer_surface_v1_set_anchor(lsurf, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+        zwlr_layer_surface_v1_set_margin(lsurf, int(cfg.margin_top * S), int(cfg.margin_right * S), 0, 0);
+        zwlr_layer_surface_v1_add_listener(lsurf, &lsurf_lis, nullptr);
+        want_h = 0;
+    }
+    if (h != want_h) {  // new size: wait for the configure before drawing
+        want_h = h;
+        configured = false;
+        zwlr_layer_surface_v1_set_size(lsurf, int(cfg.width * S), int(h * S));
+        wl_surface_commit(surf);
+        return;
+    }
+    if (!configured) return;
+    Buf* b = get_buf(shm, bufs, BW, BH);
+    if (!b) { dirty = true; return; }
+    cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, BW, BH, BW * 4);
+    cairo_t* cr = cairo_create(cs);
+    paint(cr);
     cairo_destroy(cr);
     cairo_surface_destroy(cs);
     wl_surface_attach(surf, b->b, 0, 0);
@@ -413,7 +425,22 @@ void selftest() {
     puts("selftest ok");
 }
 
+// `nnotify --preview DIR`: a short, a long and a critical notification stacked; nothing shown, no D-Bus.
+void preview(const std::string& dir) {
+    load_theme();
+    fit_sizes();
+    S = ui_scale("notify");
+    shown.push_back({1, "Telegram", "Sam", "Are we still on for tonight?", nullptr, false, 0});
+    shown.push_back({2, "Firefox", "Download finished — a rather long summary that has to wrap or stop",
+                     "ubuntu-24.04-desktop-amd64.iso was saved to Downloads. Open the folder to see it, or click to open the file now.", nullptr, false, 0});
+    shown.push_back({3, "niri-dots", "Battery low", "5 % left — plug in now", nullptr, true, 0});
+    W = cfg.width;
+    H = measure();
+    preview_png(dir + "/stack.png", W, H, S, [](cairo_t* cr) { paint(cr); });
+}
+
 int main(int argc, char** argv) {
+    if (argc > 2 && std::string(argv[1]) == "--preview") { preview(argv[2]); return 0; }
     if (argc > 1 && std::string(argv[1]) == "--selftest") { selftest(); return 0; }
 
     dpy = wl_display_connect(nullptr);
@@ -423,6 +450,8 @@ int main(int argc, char** argv) {
     if (!comp || !shm || !lsh) { fprintf(stderr, "nnotify: compositor lacks wl_shm or layer-shell\n"); return 1; }
 
     load_theme();
+
+    fit_sizes();
     S = ui_scale("notify");
     dnd = session_get("dnd") == "on";  // kept across reboots
     int theme_fd = watch_theme();
@@ -487,6 +516,7 @@ int main(int argc, char** argv) {
         }
         if ((fds[4].revents & POLLIN) && theme_changed(theme_fd)) {  // new colours / font / size: re-measure and redraw
             load_theme();
+            fit_sizes();
                     S = ui_scale("notify");
             want_h = 0;
             dirty = true;

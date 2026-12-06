@@ -10,6 +10,7 @@
 #include "image.hpp"
 #include "xdg.hpp"
 #include "shm.hpp"
+#include "preview.hpp"
 #include "font.hpp"
 #include "theme.hpp"
 
@@ -74,6 +75,12 @@ struct Config {
     std::vector<std::string> pam_services = {"nlock", "swaylock", "login"};
     std::string pam_dir = "/etc/pam.d";
 } cfg;
+
+// Sizes that hold text grow with font.scale above 100 % (common/font.hpp).
+void fit_sizes() {
+    static const Config d = cfg;
+    grow_sizes({{&cfg.field_w, d.field_w}, {&cfg.field_h, d.field_h}, {&cfg.gap, d.gap}, {&cfg.field_offset, d.field_offset}, {&cfg.music_w, d.music_w}, {&cfg.art, d.art}, {&cfg.music_pad, d.music_pad}, {&cfg.music_gap, d.music_gap}, {&cfg.btn, d.btn}, {&cfg.btn_gap, d.btn_gap}, {&cfg.power_btn, d.power_btn}, {&cfg.power_gap, d.power_gap}, {&cfg.dot, d.dot}, {&cfg.dot_gap, d.dot_gap}});
+}
 
 bool locked, running = true, failed, dirty;
 double S = 1;  // ui scale from the theme
@@ -354,13 +361,8 @@ int centred(cairo_t* cr, PangoLayout* L, int w, double y, const std::string& s, 
     return th;
 }
 
-void draw(Output& o) {
-    if (!o.configured) return;
-    Buf* b = get_buf(shm, o.bufs, o.bw, o.bh);
-    if (!b) { dirty = true; return; }
-    if (!o.bg) o.bg = blurred_wallpaper(o.bw, o.bh);  // full pixel size, painted before the UI scale
-    cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, o.bw, o.bh, o.bw * 4);
-    cairo_t* cr = cairo_create(cs);
+// The lock screen for one output into cr: its buffer, or a --preview PNG.
+void paint(Output& o, cairo_t* cr) {
     cairo_set_source_surface(cr, o.bg, 0, 0);
     cairo_paint(cr);
     uint32_t s = pal.surface;
@@ -548,6 +550,16 @@ void draw(Output& o) {
         }
     }
     g_object_unref(L);
+}
+
+void draw(Output& o) {
+    if (!o.configured) return;
+    Buf* b = get_buf(shm, o.bufs, o.bw, o.bh);
+    if (!b) { dirty = true; return; }
+    if (!o.bg) o.bg = blurred_wallpaper(o.bw, o.bh);  // full pixel size, painted before the UI scale
+    cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, o.bw, o.bh, o.bw * 4);
+    cairo_t* cr = cairo_create(cs);
+    paint(o, cr);
     cairo_destroy(cr);
     cairo_surface_destroy(cs);
     wl_surface_attach(o.surf, b->b, 0, 0);
@@ -737,10 +749,40 @@ void selftest() {
     puts("selftest ok");
 }
 
+// `nlock --preview DIR`: idle, typing, wrong password and caps lock on a 1920×1080 output, over your lock
+// wallpaper. Never locks anything: no Wayland, no PAM.
+void preview(const std::string& dir) {
+    load_theme();
+    fit_sizes();
+    S = ui_scale("lock");
+    std::error_code ec;
+    for (auto& e : std::filesystem::directory_iterator("/sys/class/power_supply", ec))
+        if (e.path().filename().string().starts_with("BAT")) { bat_dir = e.path(); break; }
+    read_battery();
+    Output o{};
+    o.bw = 1920;
+    o.bh = 1080;
+    o.w = int(o.bw / S);
+    o.h = int(o.bh / S);
+    o.bg = blurred_wallpaper(o.bw, o.bh);
+    auto shot = [&](const std::string& n) { preview_png(dir + "/" + n + ".png", o.bw, o.bh, 1, [&](cairo_t* cr) { paint(o, cr); }); };
+    shot("idle");
+    password = "secret12";
+    shot("typing");
+    password.clear();
+    failed = true;
+    shot("wrong");
+    failed = false;
+    caps_on = true;
+    shot("caps");
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--selftest") { selftest(); return 0; }
+    if (argc > 2 && std::string(argv[1]) == "--preview") { preview(argv[2]); return 0; }
     password.reserve(256);
     load_theme();
+    fit_sizes();
     S = ui_scale("lock");
     read_faillock_conf();
     std::error_code ec;
