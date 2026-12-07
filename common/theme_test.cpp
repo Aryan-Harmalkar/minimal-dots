@@ -41,6 +41,10 @@ int main() {
     theme.break_len = 120;
     theme.break_style = "dim";
     theme.app_limits = {{"Minecraft", 120}, {"Kitty", 0}};  // 0 = no limit: not written
+    theme.tray_hidden = {"nm-applet", "blueman"};
+    theme.windows_max = false;
+    theme.disk_write_gb = 5;
+    theme.timer_sound = false;
     theme.saver_on["wifi"] = false;
     theme.saver_dim = 40;
     theme.saver_keep = {"Spotify", "Telegram"};
@@ -70,6 +74,7 @@ int main() {
     assert(wall_fx_on("doors") && !wall_fx_on("clock") && theme.wall_fx_ms == 450 && theme.slideshow_min == 15 && theme.saver == 2 && theme.saver_dim == 40 && theme.break_on && theme.break_every == 45 &&
            theme.break_len == 120 && theme.break_style == "dim" &&
            theme.app_limits == std::map<std::string, int>{{"Minecraft", 120}} &&
+           theme.tray_hidden == std::vector<std::string>{"nm-applet", "blueman"} && !theme.windows_max && theme.disk_write_gb == 5 && !theme.timer_sound &&
            theme.saver_keep.size() == 2 && saver_does("profile") && saver_does("nowall") && !saver_does("wifi") && !theme.live_enabled && theme.live_pause == "any" && theme.live_scaling == "fit" && theme.game_profile == "balanced" && !theme.game_hide_bar && theme.bat_suspend == 0);
     assert(!panel_shows("media") && panel_shows("wifi") && theme.panel_notifs == 5);
     assert(theme.ov_pos == "custom" && theme.ov_x == 40 && theme.ov_style == "pills" && theme.ov_alpha == 60 && overlay_shows("net") && !overlay_shows("cpu") && overlay_shows("gpu") && !overlay_shows("battery"));
@@ -82,11 +87,18 @@ int main() {
     assert(save_theme());
     load_theme();
     assert(wall_fx_on("clock") && theme.wall_fx.empty());  // "all"
+    theme.saver_keep.clear();  // an empty list is written as "key =   # comment": read back empty, not as the comment
+    theme.tray_hidden.clear();
+    assert(save_theme());
+    load_theme();
+    assert(theme.saver_keep.empty() && theme.tray_hidden.empty());
+    theme.windows_max = true;
     bool changed = false;
     assert(write_niri_theme(&changed) && changed);
     assert(write_niri_theme(&changed) && !changed);  // same text: no rewrite, so no niri reload
     std::ifstream n(niri_theme_path()); std::string all((std::istreambuf_iterator<char>(n)), {});
     assert(all.find(hex_colour(pal.background)) != std::string::npos && all.find("output \"HDMI-A-1\"") != std::string::npos && all.find("position x=1920 y=0") != std::string::npos);
+    assert(all.find("open-maximized true") != std::string::npos);
     setenv("XDG_STATE_HOME", d.c_str(), 1);  // battery health history: one line a day
     BatteryInfo b;
     b.health = 968;

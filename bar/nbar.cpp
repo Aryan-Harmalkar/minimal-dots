@@ -95,7 +95,6 @@ struct Strings {
     std::string tray = "󰀻", tray_title = "Background apps", tray_none = "No background apps", tray_open = "Open", tray_quit = "Quit";
     std::string tray_more = "󰅂", tray_less = "󰅀", tray_check = "󰄬";
     std::vector<std::string> tray_quit_words = {"quit", "exit"}, tray_open_words = {"open", "show", "restore"};  // menu labels
-    std::vector<std::string> tray_hidden = {"nm-applet"};  // tray item Ids left out of the list (they keep running)
     std::string bell = "󰂚", bell_dnd = "󰂛", notif_title = "Notifications", dnd_label = "Do not disturb";
     std::string no_notifs = "No notifications", clear_all = "󰎟  Clear all", now = "now", minutes = "m", hours = "h", days = "d";
     std::string charging = "󰂄", plugged = "󰚥";  // plugged: on the charger but not charging (held at the limit)
@@ -103,9 +102,13 @@ struct Strings {
     std::string panel_time_fmt = "%H:%M", panel_date_fmt = "%A, %d %B", panel_settings = "󰒓", panel_power = "󰐥", more = "󰅂";
     std::string kbd = "󰌌";
     // tools panel (left edge, pushed into twice)
-    std::string tools_title = "Tools", tools_shot = "SCREENSHOT", tools_rec = "RECORDING", tools_files = "FILES";
-    std::string tools_names[7] = {"Region", "Screen", "Window", "Full screen", "Select area", "Transfer files", "Compress"},
-                tools_icons[7] = {"󰹑", "󰍹", "󰖯", "󰑋", "󰑋", "󰆏", "󰗄"};
+    std::string tools_title = "Tools", tools_shot = "SCREENSHOT", tools_rec = "RECORDING", tools_files = "FILES", tools_time = "TIME";
+    std::string tools_names[8] = {"Region", "Screen", "Window", "Full screen", "Select area", "Transfer files", "Compress", "Timer"},
+                tools_icons[8] = {"󰹑", "󰍹", "󰖯", "󰑋", "󰑋", "󰆏", "󰗄", "󰔛"};
+    std::string timer_icon = "󰔛", timer_tabs[2] = {"Stopwatch", "Timer"}, timer_start = "Start", timer_pause = "Pause",
+                timer_resume = "Resume", timer_lap = "Lap", timer_reset = "Reset", timer_minus = "−1m", timer_plus = "+1m",
+                timer_lap_fmt = "Lap %d", timer_done = "Time's up", timer_body = "%s timer", timer_more = "+%d min",
+                timer_dismiss = "Dismiss", timer_sound_id = "alarm-clock-elapsed";
     std::string copy = "󰆏", copy_fmt = "%d%%";  // bar item while ncopy transfers
     std::string tools_stop = "Stop", tools_rec_dot = "●";
     std::string ov_cpu = "CPU", ov_igpu = "iGPU", ov_dgpu = "GPU", ov_ram = "RAM", ov_bat = "BAT", ov_time = "TIME", ov_net = "NET", ov_fans = "FANS", ov_rpm_fmt = "%.1fk  %.1fk", ov_fps = "FPS", ov_fps_fmt = "%d";
@@ -196,7 +199,6 @@ struct Config {
     int64_t ssd_check_ms = 3600000;              // drive health re-read (and alert) this often
     int ssd_call_ms = 2000;                      // udisks2 calls wait at most this long
     int disk_burst_s = 600;                      // heavy writing: this window ...
-    uint64_t disk_burst_bytes = 2ULL << 30;      // ... with this much written (normal use is ~0.1 GB) ...
     int disk_burst_quiet_s = 3600;               // ... warns at most this often
     int limit_more_min = 15;                     // app limit alert: "15 more min"
     int slider_value_w = 62;  // room right of a panel slider for "100%"
@@ -205,8 +207,12 @@ struct Config {
     // tools panel: a 1 px strip on the left edge (clear of the bar and niri's top-left corner) counts pushes
     int edge_px = 1, edge_margin = 48, edge_hits = 2, edge_window_ms = 3000;
     int tools_w = 260, tools_row_h = 44, tools_section_h = 30, tools_spawn_ms = 200;  // spawn after the panel is gone
-    const char* tools_cmd[7] = {"nshot", "nshot", "nshot", "nshot", "nshot", "ncopy", "ncopy"};
-    const char* tools_args[7][2] = {{}, {"screen"}, {"window"}, {"record", "screen"}, {"record"}, {}, {"compress"}};
+    const char* tools_cmd[8] = {"nshot", "nshot", "nshot", "nshot", "nshot", "ncopy", "ncopy", ""};  // the timer opens its card
+    const char* tools_args[8][2] = {{}, {"screen"}, {"window"}, {"record", "screen"}, {"record"}, {}, {"compress"}, {}};
+    int timer_w = 300, timer_big_h = 64, timer_laps = 5, timer_default_min = 25, timer_more_min = 5, timer_max_min = 600;
+    int timer_presets[6] = {5, 10, 15, 25, 45, 60};  // minutes
+    int timer_redraw_ms = 100;                        // the open card while running (tenths of a second)
+    double timer_pt = 26;
     std::string copy_status = "ncopy-status";  // in $XDG_RUNTIME_DIR, written by ncopy while it transfers
     int copy_done_phases[3] = {6, 7, 8};        // ncopy's finished phases: done, failed, cancelled
     double panel_time_pt = 22, panel_card_alpha = 0.6, panel_bg_alpha = 0.97;
@@ -249,6 +255,7 @@ struct Config {
     int session_settle_ms = 5000;  // after restoring Bluetooth / power profile, wait this long before tracking changes
     std::string saver_file = "nbar-saver";  // next to the session file while the battery saver is on: what to restore
     std::string breaks_file = "breaks";     // next to the session file: the break clock, kept over restarts and reboots
+    std::string timer_file = "timer";       // next to the session file: stopwatch and countdown, kept over restarts
     std::string limits_file = "limits";     // next to the session file: today's ignored / snoozed app limits
     std::string toggles_file = "nbar-toggles";  // in $XDG_RUNTIME_DIR: Stay awake, overlay, hidden bar, kept over a restart
     int saver_tick_s = 60;                    // max's minimal bar redraws this often
@@ -303,7 +310,8 @@ void fit_sizes() {
                          {&cfg.icon_gap, d.icon_gap}, {&cfg.gap_artist, d.gap_artist}, {&cfg.gap_progress, d.gap_progress},
                          {&cfg.gap_times, d.gap_times}, {&cfg.art_size, d.art_size}, {&cfg.art_gap, d.art_gap},
                          {&cfg.break_w, d.break_w}, {&cfg.break_h, d.break_h}, {&cfg.break_pad, d.break_pad},
-                         {&cfg.break_btn_h, d.break_btn_h}, {&cfg.break_btn_pad, d.break_btn_pad}})
+                         {&cfg.break_btn_h, d.break_btn_h}, {&cfg.break_btn_pad, d.break_btn_pad},
+                         {&cfg.timer_w, d.timer_w}, {&cfg.timer_big_h, d.timer_big_h}})
         grow(*v, dv);
     growd(cfg.panel_min_w, d.panel_min_w);
     growd(cfg.panel_max_w, d.panel_max_w);
@@ -332,7 +340,63 @@ void break_hide();
 void break_show();
 extern wl_surface* bsurf;
 extern std::string alert_app;
+extern bool alert_timer;
+void draw_timer(cairo_t* cr, PangoLayout* L);
+void timer_action(int a, int idx);
+void timer_redraw_start();
+void timer_open(uint32_t serial);
+std::string timer_text();
+int64_t wall_ms();
 std::string break_shown_style;  // the alert's surface is shaped for this style
+
+// Stopwatch and countdown (left panel's Timer, a bar item while running). Wall-clock ms, kept over restarts.
+struct TimerState {
+    int64_t sw_start = 0, sw_acc = 0;  // stopwatch: running since (0: paused / reset), time before that
+    std::vector<int64_t> laps;         // newest first, at most cfg.timer_laps
+    int lap_n = 0;                     // laps taken (numbers them)
+    int64_t cd_total = 0, cd_end = 0, cd_left = 0;  // countdown: its length, end while running, time left while paused
+};
+TimerState tmr;
+int timer_tab;  // card: 0 stopwatch, 1 countdown
+int64_t sw_elapsed(const TimerState& t, int64_t now) { return t.sw_acc + (t.sw_start ? now - t.sw_start : 0); }
+int64_t cd_remaining(const TimerState& t, int64_t now) { return t.cd_end ? std::max<int64_t>(0, t.cd_end - now) : t.cd_left ? t.cd_left : t.cd_total; }
+bool cd_active(const TimerState& t) { return t.cd_end || t.cd_left; }
+bool timer_active(const TimerState& t) { return t.sw_start || t.sw_acc || cd_active(t); }
+void sw_toggle(TimerState& t, int64_t now) {
+    if (t.sw_start) { t.sw_acc += now - t.sw_start; t.sw_start = 0; }
+    else t.sw_start = now;
+}
+void sw_lap(TimerState& t, int64_t now, size_t keep) {
+    if (!t.sw_start && !t.sw_acc) return;
+    t.laps.insert(t.laps.begin(), sw_elapsed(t, now));
+    t.lap_n++;
+    if (t.laps.size() > keep) t.laps.resize(keep);
+}
+void sw_reset(TimerState& t) { t.sw_start = t.sw_acc = 0; t.laps.clear(); t.lap_n = 0; }
+void cd_start(TimerState& t, int64_t ms, int64_t now) { t.cd_total = ms; t.cd_end = now + ms; t.cd_left = 0; }
+void cd_toggle(TimerState& t, int64_t now) {
+    if (t.cd_end) { t.cd_left = std::max<int64_t>(1000, t.cd_end - now); t.cd_end = 0; }
+    else if (int64_t l = t.cd_left ? t.cd_left : t.cd_total; l > 0) { t.cd_end = now + l; t.cd_left = 0; }
+}
+void cd_add(TimerState& t, int64_t ms, int64_t now, int64_t max) {  // while running / paused: that time; else the length
+    if (t.cd_end) t.cd_end = std::clamp(t.cd_end + ms, now + 1000, now + max);
+    else if (t.cd_left) t.cd_left = std::clamp<int64_t>(t.cd_left + ms, 1000, max);
+    else t.cd_total = std::clamp<int64_t>(t.cd_total + ms, 60000, max);
+}
+void cd_reset(TimerState& t) { t.cd_end = t.cd_left = 0; }
+bool cd_done(TimerState& t, int64_t now) {  // ran out: stops, and the caller rings
+    if (!t.cd_end || now < t.cd_end) return false;
+    t.cd_end = t.cd_left = 0;
+    return true;
+}
+std::string fmt_clock(int64_t ms, bool tenths) {  // 4:05:09, 12:34.5 or 12:34
+    int64_t s = ms / 1000;
+    char b[32];
+    if (s >= 3600) snprintf(b, sizeof b, "%lld:%02lld:%02lld", (long long)(s / 3600), (long long)(s / 60 % 60), (long long)(s % 60));
+    else if (tenths) snprintf(b, sizeof b, "%02lld:%02lld.%lld", (long long)(s / 60), (long long)(s % 60), (long long)(ms % 1000 / 100));
+    else snprintf(b, sizeof b, "%02lld:%02lld", (long long)(s / 60), (long long)(s % 60));
+    return b;
+}
 
 // One step of the break clock at `now` (ms): DUE starts a break of `len`, OVER ends it (also when you walked away).
 BreakEvent break_step(BreakState& b, int64_t now, bool away, int64_t every, int64_t len) {
@@ -401,7 +465,7 @@ double S = 1;  // ui scale from the theme (bar, popups, OSD)
 bool configured, hidden, pending_draw;
 Style style = FIXED;
 
-enum Pop { P_NONE, P_MUSIC, P_WIFI, P_NOTIF, P_BT, P_AUDIO, P_CAL, P_SYS, P_TIME, P_DISK, P_TRAY };
+enum Pop { P_NONE, P_MUSIC, P_WIFI, P_NOTIF, P_BT, P_AUDIO, P_CAL, P_SYS, P_TIME, P_DISK, P_TRAY, P_TIMER };
 wl_surface* psurf;
 xdg_surface* pxs;
 xdg_popup* ppop;
@@ -1050,6 +1114,7 @@ std::string disk_sub() {  // the side panel tile
 void notify(const std::string& icon, const std::string& title, const std::string& body);
 
 void ssd_alert() {  // a drive turning unhealthy: one notification per problem set, not again after a restart
+    if (!theme.disk_health_alert) return;  // Settings > Notifications > Disk alerts
     std::string sig, body;
     for (auto& s : ssds) {
         auto p = ssd_problems(s);
@@ -1094,7 +1159,8 @@ void burst_tick() {
     if (burst_at && now - burst_at < cfg.disk_burst_s * 1000LL) return;
     uint64_t wr = disk_counters().wr;
     auto procs = proc_writes();
-    if (burst_at && wr >= burst_wr && wr - burst_wr >= cfg.disk_burst_bytes && now - burst_warned >= cfg.disk_burst_quiet_s * 1000LL) {
+    if (theme.disk_write_alert && burst_at && wr >= burst_wr && wr - burst_wr >= uint64_t(theme.disk_write_gb) << 30 &&
+        now - burst_warned >= cfg.disk_burst_quiet_s * 1000LL) {
         std::map<std::string, uint64_t> by;  // per program, this window
         for (auto& [pid, p] : procs) {
             auto o = burst_procs.find(pid);
@@ -2050,6 +2116,28 @@ void saver_save();
 extern std::set<std::string> saver_paused;
 std::set<std::string> saver_woken;  // paused apps opened from the list: awake until the saver turns off
 
+struct TraySkip { std::string service, path, id; };
+std::vector<TraySkip> tray_skipped;             // hidden in Settings > Bar; never in the list, never paused by the saver
+std::vector<std::string> tray_hidden_applied;   // the hidden list the bar went by last
+bool tray_hides(const std::string& id) { return std::find(theme.tray_hidden.begin(), theme.tray_hidden.end(), id) != theme.tray_hidden.end(); }
+
+void tray_add(const std::string& service, const std::string& path);
+void tray_changed();
+void tray_apply_hidden() {  // Settings changed the hidden list: shown ones come back, newly hidden ones leave
+    tray_hidden_applied = theme.tray_hidden;
+    auto skipped = std::move(tray_skipped);
+    tray_skipped.clear();
+    for (auto& s : skipped) tray_add(s.service, s.path);  // back in the list, or skipped again
+    size_t n = tray.size();
+    std::erase_if(tray, [](auto& a) {
+        if (!tray_hides(a->id)) return false;
+        tray_skipped.push_back({a->service, a->path, a->id});
+        if (a->key == tray_expanded) tray_expanded.clear();
+        return true;
+    });
+    if (tray.size() != n) tray_changed();
+}
+
 void tray_changed() {  // the list or an item changed: redraw the bar, and the popup at its new height
     dirty = true;
     if (theme.saver > 0) saver_apps();
@@ -2073,13 +2161,18 @@ void tray_add(const std::string& service, const std::string& path) {
             a->proxy->uponSignal(sig).onInterface(SNI).call([raw] { tray_read(*raw); tray_changed(); });
     } catch (const sdbus::Error& e) { fprintf(stderr, "nbar: tray item %s: %s\n", key.c_str(), e.what()); return; }
     tray_read(*a);
-    if (std::find(txt.tray_hidden.begin(), txt.tray_hidden.end(), a->id) != txt.tray_hidden.end()) return;  // hidden, not touched
+    if (tray_hides(a->id)) {  // hidden, not touched; kept so showing it again needs no app restart
+        if (std::none_of(tray_skipped.begin(), tray_skipped.end(), [&](auto& s) { return s.service + s.path == key; }))
+            tray_skipped.push_back({service, path, a->id});
+        return;
+    }
     tray.push_back(std::move(a));
     tray_watcher->emitSignal("StatusNotifierItemRegistered").onInterface(SNW).withArguments(key);
     tray_changed();
 }
 
 void tray_remove_service(const std::string& service) {
+    std::erase_if(tray_skipped, [&](auto& s) { return s.service == service; });
     size_t n = tray.size();
     std::erase_if(tray, [&](auto& a) {
         if (a->service != service) return false;
@@ -2327,7 +2420,7 @@ void dbus_init() {
 }
 
 // ── drawing ──────────────────────────────────────────────────────────────────
-enum Act { NONE, WS, MUSIC, VOL, BRI, NET, NOTIF, POWER, REC, BT, CLOCK, SYS, GAME, TIME, COPY, TRAY };
+enum Act { NONE, WS, MUSIC, VOL, BRI, NET, NOTIF, POWER, REC, BT, CLOCK, SYS, GAME, TIME, COPY, TRAY, TIMER };
 struct Seg { std::string text; Act act = NONE; uint64_t arg = 0; bool dot = false, on = false; uint32_t c = 0; int maxw = 0, w = 0;
             int drop = 0;          // > 0: may be hidden when the bar is too narrow, highest first
             std::string compact;   // shorter text used before anything is hidden
@@ -2337,7 +2430,8 @@ struct Hit { int x0, x1; Act act; uint64_t arg; };
 std::vector<Hit> hits;
 
 enum PAct { PA_PREV, PA_PLAY, PA_NEXT, PA_SEEK, PA_WIFI_TOGGLE, PA_CONNECT, PA_FORGET, PA_SETTINGS, PA_DND, PA_CLEAR, PA_BT_POWER, PA_BT_DEV, PA_BT_SETTINGS, PA_SINK, PA_SOURCE, PA_MUTE, PA_VOL, PA_CAL_PREV, PA_CAL_NEXT, PA_CAL_TODAY, PA_ST_DAY,
-            PA_TRAY_EXPAND, PA_TRAY_OPEN, PA_TRAY_QUIT, PA_TRAY_ITEM };
+            PA_TRAY_EXPAND, PA_TRAY_OPEN, PA_TRAY_QUIT, PA_TRAY_ITEM,
+            PA_TM_TAB, PA_SW_TOGGLE, PA_SW_LAP, PA_SW_RESET, PA_CD_PRESET, PA_CD_TOGGLE, PA_CD_MINUS, PA_CD_PLUS, PA_CD_RESET };
 struct PHit { double x0, y0, x1, y1; PAct act; int idx; };
 std::vector<PHit> phits;
 
@@ -2411,6 +2505,12 @@ void build(std::vector<Group>& left, std::vector<Group>& center, std::vector<Gro
     if (!av.empty()) right.push_back(av);
 
     Group sys;
+    if (shows("timer") && timer_active(tmr)) {  // countdown first, else the stopwatch; paused: muted
+        int64_t now = wall_ms();
+        bool run = cd_active(tmr) ? tmr.cd_end != 0 : tmr.sw_start != 0;
+        std::string t = cd_active(tmr) ? fmt_clock(cd_remaining(tmr, now) + 999, false) : fmt_clock(sw_elapsed(tmr, now), false);
+        sys.push_back({.text = col(run ? pal.accent : pal.muted, txt.timer_icon) + " " + t, .act = TIMER});
+    }
     if (!tray.empty() && shows("tray")) sys.push_back({.text = txt.tray + " " + std::to_string(tray.size()), .act = TRAY});
     if (shows("notifications")) {
         std::string b = dnd_on ? txt.bell_dnd : txt.bell;
@@ -2549,6 +2649,7 @@ int popup_height(Pop p) {
         for (auto& a : tray) if (a->key == tray_expanded) menu = std::min<int>(a->entries.size(), cfg.tray_menu_rows);
         return cfg.popup_pad + (1 + std::max<int>(1, tray.size()) + menu) * cfg.row_h + cfg.line_w;
     }
+    if (p == P_TIMER) return cfg.popup_pad + cfg.timer_big_h + cfg.row_h * (2 + (timer_tab ? 1 : int(tmr.laps.size())));  // tabs, time, (presets | laps), buttons
     if (p == P_DISK) return cfg.popup_pad + (5 + int(mounts.size())) * cfg.row_h + 2 * cfg.line_w + int(mounts.size()) * cfg.mount_bar_h +
                             int(ssds.size()) * (cfg.ssd_rows * cfg.row_h + cfg.line_w + cfg.mount_bar_h);  // title, 4 figures, partitions, health
     if (p == P_TIME) return 2 * cfg.popup_pad + (cfg.st_rows + 2 + 1 + cfg.st_top_week) * cfg.row_h + 2 * cfg.line_w + cfg.st_chart_h;  // title, apps, chart, weekdays, week
@@ -3240,6 +3341,7 @@ void paint_popup(cairo_t* cr) {
     else if (pop == P_SYS) draw_sys(cr, L);
     else if (pop == P_TIME) draw_time(cr, L);
     else if (pop == P_DISK) draw_disk(cr, L);
+    else if (pop == P_TIMER) draw_timer(cr, L);
     else if (pop == P_TRAY) draw_tray(cr, L);
     else draw_wifi(cr, L);
     g_object_unref(L);
@@ -3303,7 +3405,7 @@ xdg_positioner* popup_positioner() {
 
 // The audio popup grows / shrinks with its lists (xdg_popup.reposition, xdg-shell v3).
 void popup_resize() {
-    if ((pop != P_AUDIO && pop != P_DISK && pop != P_TRAY) || !ppop || xdg_popup_get_version(ppop) < XDG_POPUP_REPOSITION_SINCE_VERSION) { dirty = true; return; }
+    if ((pop != P_AUDIO && pop != P_DISK && pop != P_TRAY && pop != P_TIMER) || !ppop || xdg_popup_get_version(ppop) < XDG_POPUP_REPOSITION_SINCE_VERSION) { dirty = true; return; }
     int h = popup_height(pop);
     if (h == PH) { dirty = true; return; }
     PH = h;
@@ -3314,7 +3416,7 @@ void popup_resize() {
 }
 
 int popup_width(Pop kind) {
-    return kind == P_MUSIC ? cfg.music_w : kind == P_NOTIF ? cfg.notif_w : kind == P_BT ? cfg.bt_w : kind == P_AUDIO ? cfg.audio_w : kind == P_CAL ? 2 * cfg.popup_pad + 7 * cfg.cal_cell : kind == P_SYS ? cfg.sys_w : kind == P_TIME ? cfg.st_w : kind == P_DISK ? cfg.sys_w : kind == P_TRAY ? cfg.tray_w : cfg.wifi_w;
+    return kind == P_MUSIC ? cfg.music_w : kind == P_NOTIF ? cfg.notif_w : kind == P_BT ? cfg.bt_w : kind == P_AUDIO ? cfg.audio_w : kind == P_CAL ? 2 * cfg.popup_pad + 7 * cfg.cal_cell : kind == P_SYS ? cfg.sys_w : kind == P_TIME ? cfg.st_w : kind == P_DISK ? cfg.sys_w : kind == P_TRAY ? cfg.tray_w : kind == P_TIMER ? cfg.timer_w : cfg.wifi_w;
 }
 
 void open_popup(Pop kind, const Hit& h, uint32_t serial, bool from_panel = false) {
@@ -3328,6 +3430,7 @@ void open_popup(Pop kind, const Hit& h, uint32_t serial, bool from_panel = false
     popup_anchor = h;
     if (kind == P_DISK) { disk_prev_ms = 0; tick_disk(); ssd_read(); }  // partitions and drives decide the height; speeds come a second later
     if (kind == P_TRAY) tray_expanded.clear();
+    if (kind == P_TIMER && timer_active(tmr)) timer_tab = cd_active(tmr) ? 1 : 0;  // opens on what is running
     PH = popup_height(kind);
     PBW = int(PW * S);
     PBH = int(PH * S);
@@ -3347,6 +3450,7 @@ void open_popup(Pop kind, const Hit& h, uint32_t serial, bool from_panel = false
     else if (kind == P_AUDIO) refresh_audio();
     else if (kind == P_CAL) cal_offset = 0;
     else if (kind == P_TRAY) {}
+    else if (kind == P_TIMER) timer_redraw_start();
     else if (kind == P_TIME) {
         for (int d = 0; d < 6; d++) st_days[d] = wb_load(wb_date(6 - d));  // past days from their files once; today is live
         st_sel = 6;
@@ -4191,6 +4295,8 @@ void popup_click() {
         case PA_CONNECT: if (size_t(h.idx) < aps.size()) wifi_connect(aps[h.idx]); close_popup(); break;
         case PA_FORGET: if (size_t(h.idx) < aps.size()) wifi_forget(aps[h.idx]); break;
         case PA_SETTINGS: spawn(cfg.settings_cmd.c_str()); close_popup(); break;
+        case PA_TM_TAB: case PA_SW_TOGGLE: case PA_SW_LAP: case PA_SW_RESET: case PA_CD_PRESET: case PA_CD_TOGGLE:
+        case PA_CD_MINUS: case PA_CD_PLUS: case PA_CD_RESET: timer_action(h.act, h.idx); break;
         case PA_DND: notif_call("SetDnd", !dnd_on); break;
         case PA_CLEAR: notif_call("Clear"); break;
         case PA_BT_POWER: bt_power(!bt_powered); break;
@@ -4241,6 +4347,7 @@ void bar_click(uint32_t button, uint32_t serial) {
     case SYS: open_popup(P_SYS, *h, serial); break;
     case GAME: game_toggle(); break;
     case TIME: open_popup(P_TIME, *h, serial); break;
+    case TIMER: open_popup(P_TIMER, *h, serial); break;
     case VOL: if (button == BTN_RIGHT) volume_mute(); else open_popup(P_AUDIO, *h, serial); break;
     case POWER: power_cycle(); break;
     case REC: if (rec_pid > 0) kill(rec_pid, SIGUSR1); break;  // nshot stops the recorder (and kills it if it hangs)
@@ -4369,6 +4476,7 @@ void draw_tools(cairo_t* cr, double W, double H) {
             text(rec ? txt.tools_rec_dot : txt.tools_icons[i], cfg.title_pt, false, p + 16 * FK, cy, rec ? pal.warn : pal.accent);
             text(rec ? rec_text : txt.tools_names[i], cfg.popup_pt, true, p + 48 * FK, cy, rec ? pal.warn : pal.text);
             if (rec) text(txt.tools_stop, cfg.popup_pt, true, p + w - 16, cy, pal.warn, 2);
+            if (std::string(tools_items[i]) == "timer" && timer_active(tmr)) text(timer_text(), cfg.popup_pt, true, p + w - 16, cy, pal.accent, 2);
             thits.push_back({y, y + cfg.tools_row_h, i});
             y += cfg.tools_row_h;
         }
@@ -4378,6 +4486,7 @@ void draw_tools(cairo_t* cr, double W, double H) {
     if (rec_text.empty()) section(txt.tools_rec, {3, 4});
     else section(txt.tools_rec, {tools_shows(tools_items[3]) ? 3 : 4});  // the stop row, while either is shown
     section(txt.tools_files, {5, 6});
+    section(txt.tools_time, {7});
     g_object_unref(L);
 }
 
@@ -4470,7 +4579,14 @@ const wl_pointer_listener ptr_lis = {
         }
         if (!ptr_surf) return;
         if (ptr_surf == nsurf) panel_click(px, py + panel_scroll, serial);  // hits are in scrolled coordinates
-        else if (ptr_surf == tsurf) { for (auto& h : thits) if (py >= h.y0 && py < h.y1) { tools_run(h.tool); break; } }
+        else if (ptr_surf == tsurf) {
+            for (auto& h : thits) {
+                if (py < h.y0 || py >= h.y1) continue;
+                if (std::string(tools_items[h.tool]) == "timer") timer_open(serial);  // its card, under the bar
+                else tools_run(h.tool);
+                break;
+            }
+        }
         else if (ptr_surf == psurf) popup_click();
         else if (ptr_surf == bsurf) break_click();
         else if (ptr_surf == surf) bar_click(button, serial);
@@ -4586,8 +4702,9 @@ void theme_cb(pa_mainloop_api*, pa_io_event*, int fd, pa_io_event_flags_t, void*
     S = ui_scale("bar");
     parse_style(theme.bar_style);
     sync_niri_theme();  // niri can't read theme.conf: keep its include in step, hand edits included
-    if (!theme.break_on && bsurf && alert_app.empty()) break_hide();
-    if (bsurf && alert_app.empty() && theme.break_style != break_shown_style) { break_hide(); break_show(); }  // reshaped (not inside its timer)
+    if (!theme.break_on && bsurf && alert_app.empty() && !alert_timer) break_hide();
+    if (bsurf && alert_app.empty() && !alert_timer && theme.break_style != break_shown_style) { break_hide(); break_show(); }  // reshaped (not inside its timer)
+    if (theme.tray_hidden != tray_hidden_applied) tray_apply_hidden();  // Settings > Bar > Background apps
     if (!alert_app.empty() && !theme.app_limits.count(alert_app)) break_hide();  // that limit was removed
     if (saver_sig() != saver_applied_sig) saver_apply();  // level, its switches or kept apps changed (nothing else: your
                                                            // brightness etc. changed meanwhile stays)
@@ -4640,6 +4757,7 @@ int BKW, BKH, BKBW, BKBH;  // logical / pixels
 bool bconfigured, bdirty;
 pa_time_event* break_timer;
 std::string alert_app;  // the card shows this app's daily limit instead of a break
+bool alert_timer;       // the card says the countdown ran out
 struct BHit { double x0, y0, x1, y1; bool snooze; };
 std::vector<BHit> bhits;
 
@@ -4649,7 +4767,7 @@ void paint_break(cairo_t* cr) {
     cairo_set_source_rgba(cr, 0, 0, 0, 0);
     cairo_paint(cr);
     cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
-    bool dim = theme.break_style == "dim" && alert_app.empty();
+    bool dim = theme.break_style == "dim" && alert_app.empty() && !alert_timer;
     double k = dim ? cfg.break_dim_k : 1, p = cfg.break_pad;
     int64_t left = std::max<int64_t>(0, breaks.end - wall_ms()) / 1000;
     char count[32], snooze[32];
@@ -4665,6 +4783,13 @@ void paint_break(cairo_t* cr) {
         body = b;
         snprintf(b, sizeof b, txt.limit_more.c_str(), cfg.limit_more_min);
         icon = txt.limit_icon, title = txt.limit_title, big = fmt_dur(used == st_today.end() ? 0 : used->second), plain = txt.limit_ignore, accent = b;
+    }
+    if (alert_timer) {  // the countdown ran out: its length, "+5 min" / "Dismiss"
+        char b[96];
+        snprintf(b, sizeof b, txt.timer_body.c_str(), fmt_dur(tmr.cd_total).c_str());
+        body = b;
+        snprintf(b, sizeof b, txt.timer_more.c_str(), cfg.timer_more_min);
+        icon = txt.timer_icon, title = txt.timer_done, big = fmt_clock(0, false), plain = txt.timer_dismiss, accent = b;
     }
     PangoLayout* L = pango_cairo_create_layout(cr);
     bhits.clear();
@@ -4741,6 +4866,7 @@ void draw_break() {
 
 void break_hide() {
     alert_app.clear();
+    alert_timer = false;
     if (break_timer) { api->time_free(break_timer); break_timer = nullptr; }
     if (!bsurf) return;
     if (ptr_surf == bsurf) ptr_surf = nullptr;
@@ -4765,7 +4891,7 @@ void break_tick();
 void break_show() {
     if (!lsh || bsurf) return;
     break_shown_style = theme.break_style;
-    bool dim = theme.break_style == "dim" && alert_app.empty();
+    bool dim = theme.break_style == "dim" && alert_app.empty() && !alert_timer;
     bsurf = wl_compositor_create_surface(comp);
     blsurf = zwlr_layer_shell_v1_get_layer_surface(lsh, bsurf, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "nbar-break");
     if (dim) {
@@ -4816,7 +4942,7 @@ void break_restore() {  // missing file: all zero, a fresh count
 
 // Called every bar tick and, while the alert shows, every second.
 void break_tick() {
-    bool limit = !alert_app.empty();  // the card shows an app limit: breaks leave it alone and wait their turn
+    bool limit = !alert_app.empty() || alert_timer;  // the card shows an app limit / timer: breaks leave it alone and wait their turn
     if (!theme.break_on) { if (bsurf && !limit) break_hide(); breaks = {}; return; }
     if (bsurf && process_running(cfg.locker)) { if (!limit) break_rest(breaks); break_hide(); break_save(); return; }  // locked meanwhile: you're away
     int64_t now = wall_ms();
@@ -4863,6 +4989,154 @@ void limits_restore() {  // another day's file: nothing to restore
     }
 }
 
+std::string timer_text() {  // the bar item and the tools row: countdown first
+    int64_t now = wall_ms();
+    return cd_active(tmr) ? fmt_clock(cd_remaining(tmr, now) + 999, false) : fmt_clock(sw_elapsed(tmr, now), false);
+}
+
+std::string timer_path() { return fs::path(session_path()).parent_path() / cfg.timer_file; }
+
+void timer_save() {
+    std::error_code ec;
+    fs::create_directories(fs::path(timer_path()).parent_path(), ec);
+    std::ofstream o(timer_path());
+    o << tmr.sw_start << " " << tmr.sw_acc << " " << tmr.cd_total << " " << tmr.cd_end << " " << tmr.cd_left << " " << tmr.lap_n;
+    for (auto l : tmr.laps) o << " " << l;
+    o << "\n";
+}
+
+pa_time_event *cd_ev, *tm_redraw_ev;  // the countdown's end; the open card's redraw
+void timer_ring();
+void timer_tick() {
+    if (cd_done(tmr, wall_ms())) { timer_save(); timer_ring(); }
+    if (tmr.sw_start || tmr.cd_end) { dirty = true; if (tools_open) tdirty = true; }  // the bar item / tools row, each second
+}
+
+void timer_arm() {  // a one-shot at the countdown's end, so it rings on time even when the bar ticks once a minute
+    if (cd_ev) { api->time_free(cd_ev); cd_ev = nullptr; }
+    if (!tmr.cd_end) return;
+    timeval tv{time_t(tmr.cd_end / 1000), suseconds_t(tmr.cd_end % 1000 * 1000)};  // wall clock, as gettimeofday
+    cd_ev = api->time_new(api, &tv, [](pa_mainloop_api* a, pa_time_event* e, const timeval*, void*) {
+        a->time_free(e);
+        cd_ev = nullptr;
+        timer_tick();
+    }, nullptr);
+}
+
+void timer_redraw_start() {  // the open card redraws (tenths) while something runs
+    if (tm_redraw_ev || pop != P_TIMER || !(tmr.sw_start || tmr.cd_end)) return;
+    timeval tv;
+    gettimeofday(&tv, nullptr);
+    tm_redraw_ev = api->time_new(api, &tv, [](pa_mainloop_api* a, pa_time_event* e, const timeval*, void*) {
+        if (pop != P_TIMER || !(tmr.sw_start || tmr.cd_end)) { a->time_free(e); tm_redraw_ev = nullptr; return; }
+        pdirty = true;
+        timeval t;
+        gettimeofday(&t, nullptr);
+        t.tv_usec += cfg.timer_redraw_ms * 1000;
+        if (t.tv_usec >= 1000000) { t.tv_sec++; t.tv_usec -= 1000000; }
+        a->time_restart(e, &t);
+    }, nullptr);
+}
+
+void timer_restore() {
+    std::ifstream f(timer_path());
+    f >> tmr.sw_start >> tmr.sw_acc >> tmr.cd_total >> tmr.cd_end >> tmr.cd_left >> tmr.lap_n;
+    for (int64_t l; f >> l && tmr.laps.size() < size_t(cfg.timer_laps);) tmr.laps.push_back(l);
+    timer_arm();
+}
+
+void timer_changed() {
+    timer_save();
+    timer_arm();
+    dirty = pdirty = true;
+    if (tools_open) tdirty = true;
+    if (pop == P_TIMER) { popup_resize(); timer_redraw_start(); }
+}
+
+void timer_action(int a, int idx) {
+    int64_t now = wall_ms(), max = cfg.timer_max_min * 60000LL;
+    switch (a) {
+    case PA_TM_TAB: timer_tab = idx; break;
+    case PA_SW_TOGGLE: sw_toggle(tmr, now); break;
+    case PA_SW_LAP: sw_lap(tmr, now, cfg.timer_laps); break;
+    case PA_SW_RESET: sw_reset(tmr); break;
+    case PA_CD_PRESET: cd_start(tmr, idx * 60000LL, now); break;
+    case PA_CD_TOGGLE: if (!tmr.cd_total) tmr.cd_total = cfg.timer_default_min * 60000LL; cd_toggle(tmr, now); break;
+    case PA_CD_MINUS: cd_add(tmr, -60000, now, max); break;
+    case PA_CD_PLUS: cd_add(tmr, 60000, now, max); break;
+    case PA_CD_RESET: cd_reset(tmr); break;
+    }
+    timer_changed();
+}
+
+void timer_ring() {  // ahead of a break or limit card (those come back by themselves)
+    if (bsurf) break_hide();
+    alert_timer = true;
+    break_show();
+    if (theme.timer_sound) spawn(txt.break_sound_cmd.c_str(), "--id", txt.timer_sound_id.c_str());
+    dirty = pdirty = true;
+}
+
+void timer_open(uint32_t serial) {  // from the tools panel: the card under the bar's middle
+    tools_close();
+    open_popup(P_TIMER, Hit{W / 2 - 1, W / 2 + 1, TIMER, 0}, serial);
+}
+
+void draw_timer(cairo_t* cr, PangoLayout* L) {
+    int p = cfg.popup_pad, rh = cfg.row_h;
+    double y = p / 2.0, w = PW - 2 * p;
+    int64_t now = wall_ms();
+    auto pill = [&](double x, double pw, const std::string& t, bool on, PAct act, int idx) {  // a button: label centred
+        double ph = rh - 8;
+        round_rect(cr, x + 2, y + 4, pw - 4, ph, ph / 2);
+        rgb(cr, on ? pal.accent : pal.border);
+        cairo_fill(cr);
+        set_font(L, cfg.popup_pt, true);
+        auto [tw, th] = layout(L, esc(t), int(pw - 8));
+        show(cr, L, x + (pw - tw) / 2.0, y + (rh - th) / 2.0, on ? pal.surface : pal.text);
+        phits.push_back({x, y, x + pw, y + rh, act, idx});
+    };
+    for (int i = 0; i < 2; i++) pill(p + i * w / 2, w / 2, txt.timer_tabs[i], timer_tab == i, PA_TM_TAB, i);
+    y += rh;
+    bool sw = timer_tab == 0;
+    std::string big = sw ? fmt_clock(sw_elapsed(tmr, now), true) : fmt_clock(cd_remaining(tmr, now) + (tmr.cd_end ? 999 : 0), false);
+    if (!sw && !cd_active(tmr) && !tmr.cd_total) big = fmt_clock(cfg.timer_default_min * 60000LL, false);
+    set_font(L, cfg.timer_pt, true);
+    auto [bw, bh] = layout(L, big);
+    bool running = sw ? tmr.sw_start != 0 : tmr.cd_end != 0;
+    show(cr, L, (PW - bw) / 2.0, y + (cfg.timer_big_h - bh) / 2.0, running ? pal.text : pal.muted);
+    y += cfg.timer_big_h;
+    if (!sw) {  // presets start at once
+        double pw = w / 6;
+        for (int i = 0; i < 6; i++) pill(p + i * pw, pw, std::to_string(cfg.timer_presets[i]), false, PA_CD_PRESET, cfg.timer_presets[i]);
+        y += rh;
+    }
+    const std::string& go = running ? txt.timer_pause : (sw ? tmr.sw_acc : tmr.cd_left) ? txt.timer_resume : txt.timer_start;
+    if (sw) {
+        double bw3 = w / 3;
+        pill(p, bw3, txt.timer_lap, false, PA_SW_LAP, 0);
+        pill(p + bw3, bw3, go, true, PA_SW_TOGGLE, 0);
+        pill(p + 2 * bw3, bw3, txt.timer_reset, false, PA_SW_RESET, 0);
+    } else {
+        double bw4 = w / 4;
+        pill(p, bw4, txt.timer_minus, false, PA_CD_MINUS, 0);
+        pill(p + bw4, bw4, go, true, PA_CD_TOGGLE, 0);
+        pill(p + 2 * bw4, bw4, txt.timer_plus, false, PA_CD_PLUS, 0);
+        pill(p + 3 * bw4, bw4, txt.timer_reset, false, PA_CD_RESET, 0);
+    }
+    y += rh;
+    if (!sw) return;
+    set_font(L, cfg.popup_pt);
+    for (size_t i = 0; i < tmr.laps.size(); i++, y += rh) {  // newest first
+        char b[32];
+        snprintf(b, sizeof b, txt.timer_lap_fmt.c_str(), tmr.lap_n - int(i));
+        auto [lw, lh] = layout(L, b);
+        show(cr, L, p, y + (rh - lh) / 2.0, pal.muted);
+        auto [tw, th] = layout(L, fmt_clock(tmr.laps[i], true));
+        show(cr, L, PW - p - tw, y + (rh - th) / 2.0, pal.text);
+    }
+}
+
 void limit_tick() {
     if (std::string d = wb_date(0); d != limit_day) { limit_day = d; limit_ignored.clear(); limit_snooze.clear(); }
     if (st_app.empty() || st_idle || bsurf) return;  // only the app in use, one card at a time
@@ -4880,6 +5154,11 @@ void limit_tick() {
 void break_click() {
     for (auto& h : bhits) {
         if (px < h.x0 || px > h.x1 || py < h.y0 || py > h.y1) continue;
+        if (alert_timer) {
+            if (h.snooze) { cd_start(tmr, cfg.timer_more_min * 60000LL, wall_ms()); timer_changed(); }
+            break_hide();
+            return;
+        }
         if (!alert_app.empty()) {
             if (h.snooze) limit_snooze[alert_app] = wall_ms() + cfg.limit_more_min * 60000LL;
             else limit_ignored.insert(alert_app);
@@ -5228,6 +5507,7 @@ void tick_cb(pa_mainloop_api* a, pa_time_event* e, const timeval*, void*) {
     tick_misc();
     break_tick();
     limit_tick();
+    timer_tick();
     burst_tick();
     if (wall_ms() - ssd_read_at >= cfg.ssd_check_ms) { ssd_read(); ssd_alert(); }
     if (!saver_hides("speed") || pop != P_NONE || panel_open) tick_net();
@@ -5309,6 +5589,29 @@ void selftest() {
         b.last = t;  // a break running across a long gap is over
         b.end = t + m;
         assert(break_step(b, t + 10 * m, false, 30 * m, m) == BREAK_OVER && b.end == 0);
+    }
+    {  // timer: stopwatch with laps, countdown pause / resume / +-, running out
+        TimerState t;
+        int64_t s = 1000, now = 1'000'000'000;
+        sw_toggle(t, now);
+        assert(sw_elapsed(t, now + 5 * s) == 5 * s && timer_active(t));
+        sw_lap(t, now + 5 * s, 2);
+        sw_toggle(t, now + 7 * s);  // pause at 7 s
+        assert(sw_elapsed(t, now + 60 * s) == 7 * s && t.laps == std::vector<int64_t>{5 * s} && t.lap_n == 1);
+        sw_lap(t, now + 60 * s, 2);
+        sw_lap(t, now + 60 * s, 2);
+        assert(t.laps.size() == 2 && t.lap_n == 3);
+        sw_reset(t);
+        assert(!timer_active(t));
+        cd_start(t, 60 * s, now);
+        assert(cd_remaining(t, now + 20 * s) == 40 * s);
+        cd_toggle(t, now + 20 * s);  // pause: 40 s left
+        assert(t.cd_left == 40 * s && cd_remaining(t, now + 99 * s) == 40 * s && !cd_done(t, now + 99 * s));
+        cd_add(t, 60 * s, now, 600 * 60 * s);
+        cd_toggle(t, now + 100 * s);  // resume: 100 s left
+        assert(cd_remaining(t, now + 150 * s) == 50 * s && !cd_done(t, now + 150 * s));
+        assert(cd_done(t, now + 200 * s) && !cd_active(t) && cd_remaining(t, now + 200 * s) == 60 * s);  // back to its length
+        assert(fmt_clock(754300, true) == "12:34.3" && fmt_clock(3725000, false) == "1:02:05");
     }
     {  // app limits: reached, under, ignored today, snoozed, no limit
         int64_t m = 60000, now = 1'000'000'000;
@@ -5432,13 +5735,22 @@ void preview(const std::string& dir) {
     }
     style = FIXED;
     BW = int(sw * S);
-    for (Pop p : {P_MUSIC, P_WIFI, P_NOTIF, P_BT, P_AUDIO, P_CAL, P_SYS, P_TIME, P_DISK, P_TRAY}) {
+    tmr.sw_acc = 754300;  // 12:34.3, paused, three laps
+    tmr.laps = {612000, 301500, 62300};
+    tmr.lap_n = 3;
+    tmr.cd_total = 25 * 60000LL;
+    timer_tab = 0;
+    for (Pop p : {P_MUSIC, P_WIFI, P_NOTIF, P_BT, P_AUDIO, P_CAL, P_SYS, P_TIME, P_DISK, P_TRAY, P_TIMER}) {
         pop = p;
         PW = popup_width(p);
         PH = popup_height(p);
-        static const char* names[] = {"", "music", "wifi", "notifications", "bluetooth", "audio", "calendar", "system", "screentime", "disk", "tray"};
+        static const char* names[] = {"", "music", "wifi", "notifications", "bluetooth", "audio", "calendar", "system", "screentime", "disk", "tray", "timer"};
         png(std::string("popup-") + names[p], PW, PH, [](cairo_t* cr) { paint_popup(cr); });
     }
+    timer_tab = 1;
+    tmr.cd_left = 24 * 60000LL + 59000;  // paused countdown
+    PH = popup_height(P_TIMER);
+    png("popup-timer-countdown", PW, PH, [](cairo_t* cr) { paint_popup(cr); });
     pop = P_NONE;
     panel_t0 = 0;
     NW = panel_width();
@@ -5477,6 +5789,9 @@ void preview(const std::string& dir) {
     BKH = cfg.break_h;
     png("limit-card", BKW, BKH, [](cairo_t* cr) { paint_break(cr); });
     alert_app.clear();
+    alert_timer = true;
+    png("timer-card", BKW, BKH, [](cairo_t* cr) { paint_break(cr); });
+    alert_timer = false;
 }
 
 int main(int argc, char** argv) {
@@ -5548,6 +5863,8 @@ int main(int argc, char** argv) {
     unlink(idle_pause_path().c_str());
     break_restore();
     limits_restore();
+    timer_restore();
+    tray_hidden_applied = theme.tray_hidden;
     ssd_read();
     ssd_alert();
     if (idle_notifier && seat)

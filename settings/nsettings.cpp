@@ -67,7 +67,8 @@ struct Strings {
     std::string tools_card = "Tools panel", tools_edge = "Open from the left edge", tools_edge_desc = "Push the mouse into the left edge twice within 3 s";
     std::string panel_which = "Panel", panel_sides[2] = {"Right · side panel", "Left · tools"}, tools_rows_card = "Tools shown";
     std::string tools_names[TOOLS_ITEMS] = {"Screenshot region", "Screenshot screen", "Screenshot window", "Record full screen",
-                                           "Record an area", "Transfer files", "Compress"};
+                                           "Record an area", "Transfer files", "Compress", "Timer"};
+    std::string timer_card = "Timer", timer_sound = "Ring when a countdown ends", timer_sound_desc = "Also shows a card, over fullscreen apps too";
     std::string compress_card = "Compress", compress_q = "Starts on", compress_q_desc = "Quality picked when Compress opens";
     std::string compress_qs[3] = {"Lossless", "Visually lossless", "Small"};
     std::string panel_width = "Width", panel_open = "Open now", panel_show = "Show", width_fmt = "%d %%";
@@ -163,7 +164,11 @@ struct Strings {
     std::string styles[3] = {"Fixed", "Floating", "Minimal"};
     const char* style_keys[3] = {"fixed", "floating", "minimal"};
     std::string modules[MODULE_COUNT] = {"Workspaces", "Music", "Clock", "Network speed", "Data usage", "System monitor", "Volume",
-                                         "Brightness", "Network", "Bluetooth", "Background apps", "Notifications", "Digital wellbeing", "Game mode", "Power mode", "Battery"};
+                                         "Brightness", "Network", "Bluetooth", "Background apps", "Timer (while running)", "Notifications", "Digital wellbeing", "Game mode", "Power mode", "Battery"};
+    std::string tray_card = "Background apps in the bar", tray_none = "No background apps running";
+    std::string windows_card = "Windows", windows_max = "Open new windows maximized", windows_max_desc = "Mod+D gives a column its normal width back";
+    std::string disk_card = "Disk alerts", disk_health = "Drive problems", disk_health_desc = "Wear, errors or the drive's own warning";
+    std::string disk_write = "Heavy writing", disk_write_desc = "Names the app that wrote the most", disk_write_at = "Warn at", disk_write_fmt = "%d GB in 10 min";
     // wallpaper
     std::string wall_card = "Current wallpaper", change_wall = "Change…", no_wall = "No wallpaper set";
     std::string slideshow = "Slideshow", slideshow_desc = "A new still wallpaper this often; rests while a live one plays";
@@ -212,6 +217,7 @@ struct Config {
     int saver_dim_max = 90, saver_idle_top = 30, saver_step = 5;  // battery saver sliders
     int break_every_min = 5, break_every_max = 120, break_len_min = 20, break_len_max = 900, break_len_step = 10;
     int break_snooze_min[3] = {5, 10, 15};
+    int disk_write_max = 20;  // heavy writing slider, GB
     int app_limit_rows = 6, app_limit_max = 480, app_limit_step = 15;  // app limits: the week's top apps (and any with a limit), minutes
     int tray_call_ms = 500;  // D-Bus calls to a background app wait at most this long
     int slide_min[5] = {0, 5, 15, 30, 60};  // slideshow choices, minutes (txt.slide_opts)
@@ -785,6 +791,10 @@ void page_display() {
     r = label(y, txt.position, "", !pos_ok);
     std::vector<std::string> ps(txt.positions, txt.positions + 4);
     segmented(r, y, ps, pos_ok ? external_position() : -1, [](int i) { place_external(i); apply_display(); }, std::vector<bool>(4, !pos_ok));
+
+    t = card(txt.windows_card, 1);
+    r = label(t, txt.windows_max, txt.windows_max_desc);
+    toggle(r, t, theme.windows_max, [](bool on) { theme.windows_max = on; commit(); });  // commit writes the niri include
 }
 
 // Two switches per row: n items with their theme keys, names and show map (missing key = shown)
@@ -811,6 +821,9 @@ void page_tools() {
     r = label(t, txt.compress_q, txt.compress_q_desc);
     segmented(r, t, {txt.compress_qs[0], txt.compress_qs[1], txt.compress_qs[2]}, theme.compress_quality,
               [](int i) { theme.compress_quality = i; commit(); });
+    t = card(txt.timer_card, 1);
+    r = label(t, txt.timer_sound, txt.timer_sound_desc);
+    toggle(r, t, theme.timer_sound, [](bool on) { theme.timer_sound = on; commit(); });
 }
 
 void page_panel() {
@@ -837,6 +850,8 @@ void page_panel() {
                 PANEL_ITEMS - PANEL_TILES, theme.panel_show);
 }
 
+extern std::vector<std::pair<std::string, std::string>> tray_ids;  // read_tray_apps(), below
+
 void page_bar() {
     double t = card(txt.bar_card, 1);
     double r = label(t, txt.bar_style);
@@ -849,6 +864,24 @@ void page_bar() {
         r = label(y, txt.modules[i]);
         std::string key = bar_modules[i];
         toggle(r, y, bar_shows(key), [key](bool on) { theme.bar_show[key] = on; commit(); });
+    }
+
+    // background apps (the bar's tray): running ones, and hidden ones even when not running; switched off = hidden
+    std::vector<std::pair<std::string, std::string>> apps = tray_ids;
+    for (auto& id : theme.tray_hidden)
+        if (std::none_of(apps.begin(), apps.end(), [&](auto& x) { return x.first == id; })) apps.push_back({id, ""});
+    t = card(txt.tray_card, std::max<int>(1, apps.size()));
+    if (apps.empty()) label(t, txt.tray_none);
+    for (size_t i = 0; i < apps.size(); i++) {
+        const std::string id = apps[i].first;
+        double y = t + i * cfg.row_h;
+        bool hidden = std::find(theme.tray_hidden.begin(), theme.tray_hidden.end(), id) != theme.tray_hidden.end();
+        r = label(y, apps[i].second.empty() ? id : apps[i].second, apps[i].second.empty() || apps[i].second == id ? "" : id);
+        toggle(r, y, !hidden, [id](bool on) {
+            std::erase(theme.tray_hidden, id);
+            if (!on) theme.tray_hidden.push_back(id);
+            commit();
+        });
     }
 }
 
@@ -1465,9 +1498,11 @@ void page_game() {
 }
 
 std::vector<std::string> tray_names;  // background apps running now (the bar's tray), for Max's never-pause list
+std::vector<std::pair<std::string, std::string>> tray_ids;  // the same apps' Ids and titles, for the bar's hide list
 
 void read_tray_apps() {
     tray_names.clear();
+    tray_ids.clear();
     try {
         if (!sbus) sbus = sdbus::createSessionBusConnection();
         auto w = sdbus::createProxy(*sbus, sdbus::ServiceName{"org.kde.StatusNotifierWatcher"}, sdbus::ObjectPath{"/StatusNotifierWatcher"});
@@ -1480,6 +1515,9 @@ void read_tray_apps() {
                 .withArguments(std::string("org.kde.StatusNotifierItem"), std::string("Title")).storeResultsTo(v);
             std::string title = v.containsValueOfType<std::string>() ? v.get<std::string>() : "";
             if (!title.empty() && std::find(tray_names.begin(), tray_names.end(), title) == tray_names.end()) tray_names.push_back(title);
+            p->callMethod("Get").onInterface("org.freedesktop.DBus.Properties").withTimeout(std::chrono::milliseconds(cfg.tray_call_ms))
+                .withArguments(std::string("org.kde.StatusNotifierItem"), std::string("Id")).storeResultsTo(v);
+            if (v.containsValueOfType<std::string>() && !v.get<std::string>().empty()) tray_ids.push_back({v.get<std::string>(), title});
         }
     } catch (const sdbus::Error&) {}  // no bar running (no watcher), or an app gone meanwhile
     for (auto& k : theme.saver_keep)  // kept apps stay listed even when not running
@@ -1554,6 +1592,19 @@ void page_notifications() {
     snprintf(b, sizeof b, txt.history_fmt.c_str(), notif_count);
     r = label(y, txt.history, b);
     button(r, y, txt.clear, [] { notif_call("Clear"); });
+
+    // nbar's disk alerts (the Disk tile shows the drive's health)
+    bool off = !theme.disk_write_alert;
+    t = card(txt.disk_card, 3);
+    r = label(t, txt.disk_health, txt.disk_health_desc);
+    toggle(r, t, theme.disk_health_alert, [](bool on) { theme.disk_health_alert = on; commit(); });
+    y = t + cfg.row_h;
+    r = label(y, txt.disk_write, txt.disk_write_desc);
+    toggle(r, y, theme.disk_write_alert, [](bool on) { theme.disk_write_alert = on; commit(); });
+    y += cfg.row_h;
+    r = label(y, txt.disk_write_at, "", off);
+    snprintf(b, sizeof b, txt.disk_write_fmt.c_str(), theme.disk_write_gb);
+    slider(r, y, theme.disk_write_gb, 1, cfg.disk_write_max, 1, b, [](double v) { theme.disk_write_gb = int(v); dirty = true; }, off);
 }
 
 void page_lock() {
@@ -1699,7 +1750,7 @@ void draw_sidebar() {
                      page = Page(i); scroll = 0; focus_id = -1; content_focus = false;
                      if (page == DISPLAY) read_outputs();
                      if (page == NOTIFICATIONS) read_notifications();
-                     if (page == BATTERY) read_tray_apps();
+                     if (page == BATTERY || page == BAR) read_tray_apps();
                  }, nullptr, nullptr, nullptr}, false);
         y += nav_h + cfg.nav_gap;
     }

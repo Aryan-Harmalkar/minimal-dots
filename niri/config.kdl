@@ -79,10 +79,8 @@ overview {
     backdrop-color "#0e0e10"
 }
 
-// New windows take the whole screen (bar stays visible); Mod+D gives the column back its normal width
-window-rule {
-    open-maximized true
-}
+// New windows take the whole screen (Settings > Display > Windows, written into niri-dots-theme.kdl);
+// Mod+D gives the column back its normal width
 
 // Wallpaper also shows behind the overview
 layer-rule {

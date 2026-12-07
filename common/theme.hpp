@@ -68,6 +68,11 @@ struct Theme {
     int break_every = 30, break_len = 60, break_snooze = 5;
     std::string break_style = "card";         // card | dim
     std::map<std::string, int> app_limits;    // Digital wellbeing: app -> minutes a day before nbar's alert
+    std::vector<std::string> tray_hidden = {"nm-applet"};  // background apps (item Ids) left out of the bar; they keep running
+    bool windows_max = true;                  // new windows open maximized (niri include)
+    bool disk_health_alert = true, disk_write_alert = true;  // nbar: drive problems, heavy writing
+    int disk_write_gb = 2;                    // heavy writing: this much in 10 minutes
+    bool timer_sound = true;                  // the timer rings when a countdown ends
     // live (video) wallpaper, played by nlive
     bool live_enabled = true;
     std::string live_pause = "maximized";  // never | maximized | any: pause while a window covers the screen / any is open
@@ -112,7 +117,7 @@ inline bool wall_fx_on(const std::string& k) {
 }
 
 inline const char* bar_modules[] = {"workspaces", "music", "clock", "speed", "data", "sysmon", "volume", "brightness",
-                                    "network", "bluetooth", "tray", "notifications", "screentime", "game", "power", "battery"};
+                                    "network", "bluetooth", "tray", "timer", "notifications", "screentime", "game", "power", "battery"};
 // side panel: tiles first (PANEL_TILES of them), then sections
 inline const char* panel_items[] = {"wifi", "bluetooth", "dnd", "awake", "game", "power", "saver", "breaks", "sound", "calendar",
                                     "system", "screentime", "disk", "network", "sliders", "media", "notifications", "stats"};
@@ -133,7 +138,7 @@ inline bool saver_does(const std::string& action) {
     return false;
 }
 // tools panel (left edge), in its order: screenshot region / screen / window, record full / area, transfer, compress
-inline const char* tools_items[] = {"region", "screen", "window", "record_full", "record_area", "transfer", "compress"};
+inline const char* tools_items[] = {"region", "screen", "window", "record_full", "record_area", "transfer", "compress", "timer"};
 inline constexpr int TOOLS_ITEMS = sizeof(tools_items) / sizeof(*tools_items);
 inline bool tools_shows(const std::string& m) { auto it = theme.tools_show.find(m); return it == theme.tools_show.end() || it->second; }
 
@@ -199,7 +204,8 @@ inline void load_theme() {
         };
         std::string k = trim(line.substr(0, eq)), v = trim(line.substr(eq + 1));
         bool path = k == "lock.wallpaper" || k == "scene.image";  // a file name may contain " #": keep it when it exists
-        if (size_t c = v.find(" #"); c != std::string::npos && !(path && std::filesystem::exists(v)))
+        if ((v == "#" || v.rfind("# ", 0) == 0) && !(path && std::filesystem::exists(v))) v.clear();  // an empty value, then a comment (colours are "#rrggbb")
+        else if (size_t c = v.find(" #"); c != std::string::npos && !(path && std::filesystem::exists(v)))
             v = trim(v.substr(0, c));  // trailing comment
         auto yes = [](const std::string& x) { return x == "true" || x == "yes" || x == "1" || x == "on"; };
         if (k == "font" && !v.empty()) theme.font = v;
@@ -226,6 +232,16 @@ inline void load_theme() {
         else if (k == "break.style") theme.break_style = v == "dim" ? "dim" : "card";
         else if (k == "break.sound") theme.break_sound = yes(v);
         else if (k == "break.snooze") theme.break_snooze = std::clamp(atoi(v.c_str()), 1, 60);
+        else if (k == "tray.hidden") {
+            theme.tray_hidden.clear();
+            std::istringstream l(v);
+            for (std::string t; std::getline(l, t, ',');) if (!t.empty()) theme.tray_hidden.push_back(t);
+        }
+        else if (k == "windows.open_maximized") theme.windows_max = yes(v);
+        else if (k == "disk.health_alert") theme.disk_health_alert = yes(v);
+        else if (k == "disk.write_alert") theme.disk_write_alert = yes(v);
+        else if (k == "disk.write_gb") theme.disk_write_gb = std::clamp(atoi(v.c_str()), 1, 50);
+        else if (k == "timer.sound") theme.timer_sound = yes(v);
         else if (k.rfind("limit.", 0) == 0) { if (int m = std::clamp(atoi(v.c_str()), 0, 1440)) theme.app_limits[k.substr(6)] = m; }
         else if (k.rfind("saver.do.", 0) == 0) theme.saver_on[k.substr(9)] = yes(v);
         else if (k == "saver.dim") theme.saver_dim = std::clamp(atoi(v.c_str()), 0, 90);
@@ -364,6 +380,14 @@ inline bool save_theme() {
     for (auto a : saver_medium_actions) o << "saver.do." << a << " = " << (saver_skips(a) ? "false" : "true") << "\n";
     for (auto a : saver_max_actions) o << "saver.do." << a << " = " << (saver_skips(a) ? "false" : "true") << "\n";
     for (auto& [a, m] : theme.app_limits) if (m > 0) o << "limit." << a << " = " << m << "   # minutes a day\n";
+    o << "tray.hidden = ";
+    for (size_t i = 0; i < theme.tray_hidden.size(); i++) o << (i ? "," : "") << theme.tray_hidden[i];
+    o << "   # background apps left out of the bar (item Ids)\n"
+      << "windows.open_maximized = " << (theme.windows_max ? "true" : "false") << "\n"
+      << "disk.health_alert = " << (theme.disk_health_alert ? "true" : "false") << "\n"
+      << "disk.write_alert = " << (theme.disk_write_alert ? "true" : "false") << "\n"
+      << "disk.write_gb = " << theme.disk_write_gb << "   # heavy writing: GB in 10 minutes\n"
+      << "timer.sound = " << (theme.timer_sound ? "true" : "false") << "\n";
     o << "\n"
       << "live.enabled = " << (theme.live_enabled ? "true" : "false") << "\n"
       << "live.pause = " << theme.live_pause << "   # never | maximized | any\n"
@@ -473,6 +497,7 @@ inline bool write_niri_theme(bool* changed = nullptr) {
           << "overview {\n"
           << "    backdrop-color \"" << hex_colour(pal.background) << "\"\n"
           << "}\n";
+        if (theme.windows_max) o << "window-rule {\n    open-maximized true\n}\n";  // Settings > Display > Windows
         if (saver_does("animations")) o << "animations {\n    off\n}\n";  // battery saver max
         auto low = saver_does("refresh") ? saver_modes() : std::map<std::string, std::string>{};
         for (auto& [name, mode] : low)  // saver on a screen never set in Display: its own block
