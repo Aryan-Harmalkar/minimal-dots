@@ -56,6 +56,7 @@ struct Config {
     int max_visible = 4;
     int timeout_ms = 5000;    // when the app asks for the default
     int history_max = 50;
+    std::string history_file = "nnotify-history.json";  // in $XDG_RUNTIME_DIR: kept over a restart, gone at logout (texts can be private)
     std::string icon_theme = "";  // empty: the GTK icon theme from settings.ini
 } cfg;
 
@@ -137,7 +138,29 @@ cairo_surface_t* pick_icon(const std::string& app_icon, const std::map<std::stri
     return nullptr;
 }
 
-void emit_changed() {
+std::string history_path() { return runtime_dir() + "/" + cfg.history_file; }
+
+void history_save() {
+    nlohmann::json j = nlohmann::json::array();
+    for (auto& p : history) j.push_back({p.id, p.app, p.summary, p.body, p.time});
+    std::string tmp = history_path() + ".tmp";
+    std::ofstream(tmp) << j.dump();
+    rename(tmp.c_str(), history_path().c_str());
+}
+
+void history_load() {  // our own file; anything unreadable in it is skipped
+    std::ifstream f(history_path());
+    nlohmann::json j = nlohmann::json::parse(f, nullptr, false);
+    if (!j.is_array()) return;
+    for (auto& e : j) {
+        try { history.push_back({e.at(0).get<uint32_t>(), e.at(1), e.at(2), e.at(3), e.at(4).get<int64_t>()}); }
+        catch (const nlohmann::json::exception&) { continue; }
+        last_id = std::max(last_id, history.back().id);  // new ids go on from there
+    }
+}
+
+void emit_changed() {  // every history change ends here
+    history_save();
     obj->emitSignal("Changed").onInterface(OWN).withArguments(dnd, uint32_t(history.size()));
 }
 
@@ -454,6 +477,7 @@ int main(int argc, char** argv) {
     fit_sizes();
     S = ui_scale("notify");
     dnd = session_get("dnd") == "on";  // kept across reboots
+    history_load();
     int theme_fd = watch_theme();
 
     std::unique_ptr<sdbus::IConnection> bus;

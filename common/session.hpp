@@ -9,6 +9,10 @@
 
 inline std::string session_path() { return state_home() + "/niri-dots/session"; }
 
+// nbar keeps nidle's lock / screen-off paused (Stay awake, game mode) while this file exists, so a restarted nidle
+// stays paused too. In $XDG_RUNTIME_DIR: a reboot never starts with the idle lock off.
+inline std::string idle_pause_path() { return runtime_dir() + "/nidle-paused"; }
+
 inline std::map<std::string, std::string> session_read() {
     std::map<std::string, std::string> m;
     std::ifstream f(session_path());

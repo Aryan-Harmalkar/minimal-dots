@@ -231,12 +231,15 @@ struct Config {
     std::string idle_daemon = "nidle";  // paused (SIGUSR1) / resumed (SIGUSR2) by game mode
     int session_settle_ms = 5000;  // after restoring Bluetooth / power profile, wait this long before tracking changes
     std::string saver_file = "nbar-saver";  // next to the session file while the battery saver is on: what to restore
+    std::string breaks_file = "breaks";     // next to the session file: the break clock, kept over restarts and reboots
+    std::string toggles_file = "nbar-toggles";  // in $XDG_RUNTIME_DIR: Stay awake, overlay, hidden bar, kept over a restart
     int saver_tick_s = 60;                    // max's minimal bar redraws this often
     // break reminders: card size and gap under the bar; a break this long or longer says "stand up"
     int break_w = 440, break_h = 104, break_gap = 12, break_pad = 16, break_btn_h = 30, break_btn_pad = 14, break_radius = 16;
     int break_move_s = 120;
     std::string locker = "nlock";  // no break alert while it runs (the overlay layer would cover the lock screen)
-    int64_t break_max_step_ms = 120000;  // a longer gap between steps (a stalled loop) counts as this much
+    int64_t break_max_step_ms = 120000;  // a longer gap between steps (suspend, shutdown, no bar) is time away, not use
+    int64_t break_save_ms = 60000;       // the break clock goes to disk this often (and at every break, skip, snooze, exit)
     double break_count_pt = 20, break_dim_alpha = 0.88, break_dim_k = 2.2;  // countdown size; dim screen: shade, text scale
     std::string wall_daemon = "nwall";       // told (SIGUSR2) when the battery saver changes
     std::string game_file = "nbar-game";  // in $XDG_RUNTIME_DIR while game mode is on: what to restore
@@ -300,6 +303,11 @@ struct BreakState {
 };
 BreakState breaks;
 void break_rest(BreakState& b) { b.active = b.end = b.snooze_until = 0; }  // a break taken: count from zero
+int64_t wall_ms() {  // the break clock: wall time, so a suspend or a stopped bar shows up as the gap it was
+    timespec t;
+    clock_gettime(CLOCK_REALTIME, &t);
+    return t.tv_sec * 1000LL + t.tv_nsec / 1000000;
+}
 void break_tick();
 void break_click();
 void break_hide();
@@ -309,8 +317,13 @@ std::string break_shown_style;  // the alert's surface is shaped for this style
 
 // One step of the break clock at `now` (ms): DUE starts a break of `len`, OVER ends it (also when you walked away).
 BreakEvent break_step(BreakState& b, int64_t now, bool away, int64_t every, int64_t len) {
-    int64_t dt = b.last ? std::clamp<int64_t>(now - b.last, 0, cfg.break_max_step_ms) : 0;
+    int64_t dt = b.last ? std::max<int64_t>(0, now - b.last) : 0;
     b.last = now;
+    if (dt > cfg.break_max_step_ms) {  // suspended, shut down or no bar meanwhile: you were away that long
+        bool running = b.end;
+        if (dt >= len) { break_rest(b); return running ? BREAK_OVER : BREAK_NONE; }
+        dt = 0;
+    }
     if (b.end) {
         if (now < b.end && !away) return BREAK_NONE;
         break_rest(b);
@@ -3130,13 +3143,14 @@ int64_t panel_t0;               // open time, for the slide-in
 double panel_scroll, panel_max_scroll;  // how far the part above the footer is scrolled, and can be
 pa_time_event* panel_timer;     // close after the pointer left
 void idle_pause_sync();
+void toggles_save();
 void signal_named(const std::string& name, int sig);
 
 std::string break_sub() {  // the tile: minutes to the next break, "Now" during one, "Off"
     if (!theme.break_on) return txt.s_off;
     if (breaks.end) return txt.break_now;
     char b[32];
-    int64_t left = std::max<int64_t>(theme.break_every * 60000LL - breaks.active, breaks.snooze_until - mono_ms());  // snoozed: its end
+    int64_t left = std::max<int64_t>(theme.break_every * 60000LL - breaks.active, breaks.snooze_until - wall_ms());  // snoozed: its end
     snprintf(b, sizeof b, txt.break_soon.c_str(), int(std::max<int64_t>(1, (left + 59999) / 60000)));
     return b;
 }
@@ -3527,7 +3541,7 @@ void panel_click(double x, double y, uint32_t serial) {
             open_popup(h.act == NA_WIFI_MORE ? P_WIFI : P_BT, anchor, serial, true);
             break;
         case NA_DND: notif_call("SetDnd", !dnd_on); break;
-        case NA_AWAKE: awake = !awake; idle_pause_sync(); dirty = true; break;
+        case NA_AWAKE: awake = !awake; idle_pause_sync(); toggles_save(); dirty = true; break;
         case NA_GAME: game_toggle(); break;
         case NA_POWER: power_cycle(); break;
         case NA_SAVER: theme.saver = (theme.saver + 1) % 3; save_theme(); ndirty = true; break;  // Off, Medium, Max; theme_cb applies it
@@ -3833,6 +3847,7 @@ void ov_show() {  // (re)create where theme.conf says
 void ov_toggle() {
     ov_on = !ov_on;
     if (ov_on) ov_show(); else ov_hide();
+    toggles_save();
 }
 
 void paint_overlay(cairo_t* cr) {
@@ -4407,7 +4422,7 @@ void paint_break(cairo_t* cr) {
     cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
     bool dim = theme.break_style == "dim";
     double k = dim ? cfg.break_dim_k : 1, p = cfg.break_pad;
-    int64_t left = std::max<int64_t>(0, breaks.end - mono_ms()) / 1000;
+    int64_t left = std::max<int64_t>(0, breaks.end - wall_ms()) / 1000;
     char count[32], snooze[32];
     snprintf(count, sizeof count, "%lld:%02lld", (long long)(left / 60), (long long)(left % 60));
     snprintf(snooze, sizeof snooze, txt.break_snooze.c_str(), theme.break_snooze);
@@ -4545,27 +4560,45 @@ bool process_running(const std::string& name) {
     return false;
 }
 
+std::string breaks_path() { return fs::path(session_path()).parent_path() / cfg.breaks_file; }
+int64_t break_saved;  // wall ms
+
+void break_save() {
+    std::error_code ec;
+    fs::create_directories(fs::path(breaks_path()).parent_path(), ec);
+    std::ofstream(breaks_path()) << breaks.active << " " << breaks.end << " " << breaks.snooze_until << " " << breaks.last << "\n";
+    break_saved = wall_ms();
+}
+
+void break_restore() {  // missing file: all zero, a fresh count
+    std::ifstream(breaks_path()) >> breaks.active >> breaks.end >> breaks.snooze_until >> breaks.last;
+}
+
 // Called every bar tick and, while the alert shows, every second.
 void break_tick() {
     if (!theme.break_on) { if (bsurf) break_hide(); breaks = {}; return; }
-    if (bsurf && process_running(cfg.locker)) { break_rest(breaks); break_hide(); return; }  // locked meanwhile: you're away
-    BreakEvent e = break_step(breaks, mono_ms(), st_idle, theme.break_every * 60000LL, theme.break_len * 1000LL);
+    if (bsurf && process_running(cfg.locker)) { break_rest(breaks); break_hide(); break_save(); return; }  // locked meanwhile: you're away
+    int64_t now = wall_ms();
+    BreakEvent e = break_step(breaks, now, st_idle, theme.break_every * 60000LL, theme.break_len * 1000LL);
     if (e == BREAK_DUE && process_running(cfg.locker)) { breaks.end = 0; return; }  // locked: not over the lock screen; due again later
     if (e == BREAK_DUE) {
         break_show();
         if (theme.break_sound) spawn(txt.break_sound_cmd.c_str(), "--id", txt.break_sound_id.c_str());
     }
     else if (e == BREAK_OVER) break_hide();
+    else if (breaks.end && !bsurf && !process_running(cfg.locker)) break_show();  // running when the bar restarted
     else if (bsurf) bdirty = true;  // the countdown
+    if (e != BREAK_NONE || now - break_saved >= cfg.break_save_ms) break_save();
     if (panel_open) ndirty = true;   // the tile's "in …"
 }
 
 void break_click() {
     for (auto& h : bhits) {
         if (px < h.x0 || px > h.x1 || py < h.y0 || py > h.y1) continue;
-        if (h.snooze) { breaks.end = 0; breaks.snooze_until = mono_ms() + theme.break_snooze * 60000LL; }
+        if (h.snooze) { breaks.end = 0; breaks.snooze_until = wall_ms() + theme.break_snooze * 60000LL; }
         else break_rest(breaks);
         break_hide();
+        break_save();
         return;
     }
 }
@@ -4686,7 +4719,21 @@ void idle_pause_sync() {
     bool want = awake || (game && did_pause);
     if (want == nidle_paused) return;
     nidle_paused = want;
+    if (want) std::ofstream{idle_pause_path()};  // a restarted nidle reads it
+    else unlink(idle_pause_path().c_str());
     signal_named(cfg.idle_daemon, want ? SIGUSR1 : SIGUSR2);
+}
+
+std::string toggles_path() { return runtime_dir() + "/" + cfg.toggles_file; }
+void toggles_save() { std::ofstream(toggles_path()) << awake << " " << ov_on << " " << hidden << "\n"; }
+
+void toggles_restore() {  // a restarted bar picks up Stay awake, the overlay and a hidden bar for this login
+    bool a = false, o = false, h = false;
+    if (!(std::ifstream(toggles_path()) >> a >> o >> h)) return;
+    awake = a;
+    idle_pause_sync();
+    if (o != ov_on) ov_toggle();
+    if (h && !hidden) { hidden = true; destroy_surface(); }
 }
 
 void set_profile(const std::string& p) {
@@ -4708,11 +4755,11 @@ void game_toggle() {
         if (did_dnd) notif_call("SetDnd", true);
         if (did_profile) set_profile(theme.game_profile);
         idle_pause_sync();
-        if (did_hide) { hidden = true; destroy_surface(); }
+        if (did_hide) { hidden = true; destroy_surface(); toggles_save(); }
     } else {
         if (did_dnd && dnd_on) notif_call("SetDnd", false);
         if (did_profile) set_profile(game_prev_power);
-        if (did_hide && hidden) { hidden = false; create_surface(); }
+        if (did_hide && hidden) { hidden = false; create_surface(); toggles_save(); }
         did_dnd = did_hide = did_pause = did_profile = false;
         idle_pause_sync();
         unlink(file.c_str());
@@ -4722,18 +4769,18 @@ void game_toggle() {
 }
 
 // A bar that died in game mode left things as game mode set them: undo them now.
-void game_recover() {
+void game_recover() {  // a restarted bar carries on in game mode (DND, profile, hidden bar stay as they are)
     std::ifstream f(runtime_dir() + "/" + cfg.game_file);
     if (!(f >> did_dnd >> did_hide >> did_pause >> did_profile >> game_prev_power)) return;
-    did_hide = false;  // the new bar is already showing
     game = true;
-    game_toggle();  // the "off" half
+    idle_pause_sync();
+    dirty = true;
 }
 
 // ── battery saver (theme saver.*, Settings > Battery, side panel tile) ────────
 // Turning it on keeps what it is about to change: power profile, brightness, keyboard light, Wi-Fi, Bluetooth, the
 // game overlay. Each level is applied from that snapshot (an action switched off gets the snapshot's value), and off
-// puts all of it back. The snapshot lives in $XDG_RUNTIME_DIR, so a bar that died meanwhile still undoes it at start.
+// puts all of it back. The snapshot lives next to the session file, so a restart or reboot meanwhile still undoes it.
 // Refresh rate and animations (niri include), wallpaper (nwall) and idle (nidle) follow theme.conf themselves.
 struct SaverSnap {
     bool on = false;
@@ -4865,6 +4912,7 @@ void signal_cb(pa_mainloop_api*, pa_io_event*, int fd, pa_io_event_flags_t, void
     case SIGUSR1:
         hidden = !hidden;
         if (hidden) destroy_surface(); else create_surface();
+        toggles_save();
         break;
     case SIGUSR2:
         style = Style((style + 1) % STYLE_COUNT);
@@ -4945,15 +4993,27 @@ void selftest() {
         int64_t m = 60000, t = 1'000'000;
         assert(break_step(b, t, false, 30 * m, m) == BREAK_NONE);
         for (int i = 1; i <= 29; i++) assert(break_step(b, t + i * m, false, 30 * m, m) == BREAK_NONE);
-        assert(break_step(b, t + 40 * m, true, 30 * m, m) == BREAK_NONE && b.active == 29 * m);  // away: not counted
-        assert(break_step(b, t + 41 * m, false, 30 * m, m) == BREAK_DUE && b.end == t + 42 * m);  // the step after is capped
-        assert(break_step(b, t + 41 * m + 30000, false, 30 * m, m) == BREAK_NONE);
-        assert(break_step(b, t + 42 * m, false, 30 * m, m) == BREAK_OVER && b.active == 0);
+        assert(break_step(b, t + 29 * m + 30000, true, 30 * m, m) == BREAK_NONE && b.active == 29 * m);  // away: not counted
+        assert(break_step(b, t + 31 * m, false, 30 * m, m) == BREAK_DUE && b.end == t + 32 * m);
+        assert(break_step(b, t + 31 * m + 30000, false, 30 * m, m) == BREAK_NONE);
+        assert(break_step(b, t + 32 * m, false, 30 * m, m) == BREAK_OVER && b.active == 0);
         b.active = 30 * m;
-        b.snooze_until = t + 50 * m;  // snoozed: due only after it
-        assert(break_step(b, t + 43 * m, false, 30 * m, m) == BREAK_NONE);
-        assert(break_step(b, t + 50 * m, false, 30 * m, m) == BREAK_DUE);
-        assert(break_step(b, t + 50 * m + 1000, true, 30 * m, m) == BREAK_OVER);  // walked away during it: done
+        b.snooze_until = t + 33 * m;  // snoozed: due only after it
+        assert(break_step(b, t + 32 * m + 30000, false, 30 * m, m) == BREAK_NONE);
+        assert(break_step(b, t + 33 * m, false, 30 * m, m) == BREAK_DUE);
+        assert(break_step(b, t + 33 * m + 1000, true, 30 * m, m) == BREAK_OVER);  // walked away during it: done
+        b = {};  // a suspend / shutdown / stopped bar at least as long as the break is one
+        b.last = t;
+        b.active = 20 * m;
+        assert(break_step(b, t + 10 * m, false, 30 * m, m) == BREAK_NONE && b.active == 0);
+        b.last = t;  // shorter than the break: neither use nor a break
+        b.active = 20 * m;
+        assert(break_step(b, t + 3 * m, false, 30 * m, 5 * m) == BREAK_NONE && b.active == 20 * m);
+        b.last = t;  // a quick bar restart: the count carries on
+        assert(break_step(b, t + 2000, false, 30 * m, m) == BREAK_NONE && b.active == 20 * m + 2000);
+        b.last = t;  // a break running across a long gap is over
+        b.end = t + m;
+        assert(break_step(b, t + 10 * m, false, 30 * m, m) == BREAK_OVER && b.end == 0);
     }
     {  // battery saver: medium, max, a switched-off action, and off giving the snapshot back
         SaverSnap s{true, "balanced", 80, 2, true, true, true};
@@ -5083,7 +5143,7 @@ void preview(const std::string& dir) {
                 {"FPS", "144", "000", -1}};
     OvGeo g = ov_geo();
     png("overlay", std::ceil(g.w), std::ceil(g.h), [](cairo_t* cr) { paint_overlay(cr); });
-    breaks.end = mono_ms() + 42000;  // a break alert, 0:42 left
+    breaks.end = wall_ms() + 42000;  // a break alert, 0:42 left
     theme.break_style = "card";
     BKW = cfg.break_w;
     BKH = cfg.break_h;
@@ -5159,7 +5219,9 @@ int main(int argc, char** argv) {
     api->io_new(api, art_efd, PA_IO_EVENT_INPUT, art_done_cb, nullptr);
     load_usage();
     dbus_init();
-    signal_named(cfg.idle_daemon, SIGUSR2);  // a bar that died in game mode must not leave the idle lock paused
+    signal_named(cfg.idle_daemon, SIGUSR2);  // nothing paused until toggles_restore / game_recover say so
+    unlink(idle_pause_path().c_str());
+    break_restore();
     if (idle_notifier && seat)
         ext_idle_notification_v1_add_listener(ext_idle_notifier_v1_get_idle_notification(idle_notifier, cfg.st_idle_s * 1000, seat), &st_idle_lis, nullptr);
     pulse_connect();
@@ -5171,6 +5233,7 @@ int main(int argc, char** argv) {
     tick_ev = api->time_new(api, &tv, tick_cb, nullptr);
 
     create_surface();
+    toggles_restore();
     game_recover();
     saver_recover();
     session_restore();
@@ -5181,6 +5244,7 @@ int main(int argc, char** argv) {
     int ret = 0;
     pa_mainloop_run(ml, &ret);
     save_usage();
+    break_save();
     st_flush(st_now());
     st_save();
     return ret;

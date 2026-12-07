@@ -5,6 +5,7 @@
 #include <wayland-client.h>
 #include "ext-idle-notify-v1-client-protocol.h"
 #include "theme.hpp"
+#include "session.hpp"
 
 #include <cerrno>
 #include <csignal>
@@ -100,7 +101,7 @@ int main() {
     // idle.lock_minutes / idle.lock_on_sleep come from theme.conf (nsettings > Lock & idle) and follow it live
     load_theme();
     ext_idle_notification_v1 *idle = nullptr, *screen = nullptr;
-    bool paused = false;  // game mode (nbar): SIGUSR1 pauses lock / screen-off, SIGUSR2 resumes
+    bool paused = std::filesystem::exists(idle_pause_path());  // nbar (Stay awake, game mode): SIGUSR1 pauses lock / screen-off, SIGUSR2 resumes
     auto arm = [&](ext_idle_notification_v1*& n, int minutes, const ext_idle_notification_v1_listener* lis) {
         if (n) ext_idle_notification_v1_destroy(n);
         n = nullptr;
