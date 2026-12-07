@@ -81,7 +81,6 @@ struct Config {
     // wallpaper change transitions: a different one each time
     // length and the random pool come from theme.conf (wallpaper.*, Settings > Wallpaper)
     int anim_fallback_ms = 33;  // frames follow the compositor's frame callbacks; a covered wallpaper gets none, so a timer
-    int anim_frame_ms = 16;     // but no faster than ~60 fps: each frame is a full-screen redraw niri uploads again
     std::string screen_cache = "nwall/screen";  // under $XDG_CACHE_HOME: screen-sized JPEGs, decode in ms instead of 150-1000
     int cache_quality = 92;
     int checker = 16, dissolve_cols = 32, dissolve_rows = 18;  // cell grids of those transitions
@@ -372,7 +371,8 @@ cairo_surface_t *anim_from, *anim_to;  // old and new picture at screen size, on
 Buf anim_buf[3];
 std::vector<int> dissolve_rank;  // dissolve: the order cells appear in, new per transition
 int anim_fx = -1;
-int64_t anim_t0, anim_next;  // start, earliest next frame
+int64_t anim_t0, anim_next;  // start; the next frame when no frame callback comes first
+bool anim_cb;                // the compositor wants the next frame
 std::mt19937 anim_rng(std::random_device{}());
 
 bool animating() { return anim_to != nullptr; }
@@ -482,7 +482,7 @@ void commit_buf(Buf& b, bool want_frame) {
     wl_region_destroy(r);
     if (want_frame) {  // next transition frame at the display's refresh rate
         // only while it runs: a hidden wallpaper's callbacks come late, and one after the end would start it again
-        static const wl_callback_listener frame_lis = {.done = [](void*, wl_callback* cb, uint32_t) { wl_callback_destroy(cb); dirty = dirty || animating(); }};
+        static const wl_callback_listener frame_lis = {.done = [](void*, wl_callback* cb, uint32_t) { wl_callback_destroy(cb); anim_cb = animating(); dirty = dirty || anim_cb; }};
         wl_callback_add_listener(wl_surface_frame(surf), &frame_lis, nullptr);
     }
     wl_surface_attach(surf, b.b, 0, 0);
@@ -500,7 +500,7 @@ void keep_as_wall(Buf& b) {  // b becomes the shown wallpaper buffer
 
 void anim_step() {
     int64_t now = now_ms();
-    if (now < anim_next) return;  // too soon: anim_timeout() brings us back
+    if (now < anim_next && !anim_cb) return;  // no frame callback yet: anim_timeout() brings us back
     double t = std::clamp((now - anim_t0) / double(theme.wall_fx_ms), 0.0, 1.0);
     Buf* b = nullptr;
     for (auto& ab : anim_buf) {
@@ -511,11 +511,12 @@ void anim_step() {
     if (!b) return;  // both on screen: the release brings us back
     cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, W, H, W * 4);
     cairo_t* cr = cairo_create(cs);
+    anim_cb = false;
     compose(cr, anim_fx, ease(t));
     cairo_destroy(cr);
     cairo_surface_destroy(cs);
     commit_buf(*b, t < 1);
-    anim_next = now + cfg.anim_frame_ms;
+    anim_next = now + cfg.anim_fallback_ms;
     if (t < 1) return;
     keep_as_wall(*b);  // done: one buffer stays, the rest goes
     for (auto& ab : anim_buf) buf_free(ab);

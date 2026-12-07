@@ -230,7 +230,7 @@ struct Config {
     int bat_sticky_from = 10;        // notifications at or below this stay until dismissed
     std::string idle_daemon = "nidle";  // paused (SIGUSR1) / resumed (SIGUSR2) by game mode
     int session_settle_ms = 5000;  // after restoring Bluetooth / power profile, wait this long before tracking changes
-    std::string saver_file = "nbar-saver";  // in $XDG_RUNTIME_DIR while the battery saver is on: what to restore
+    std::string saver_file = "nbar-saver";  // next to the session file while the battery saver is on: what to restore
     int saver_tick_s = 60;                    // max's minimal bar redraws this often
     // break reminders: card size and gap under the bar; a break this long or longer says "stand up"
     int break_w = 440, break_h = 104, break_gap = 12, break_pad = 16, break_btn_h = 30, break_btn_pad = 14, break_radius = 16;
@@ -1714,15 +1714,20 @@ void bt_register_agent() {
 int64_t session_save_after;  // ms; give the restore time to land before the current state counts as yours
 void set_profile(const std::string& p);
 
+struct SaverSnap;
+extern SaverSnap snap;
+bool saver_on();
+
 void session_restore() {
+    session_save_after = mono_ms() + cfg.session_settle_ms;
+    if (saver_on()) return;  // the saver holds them; turning it off gives yours back
     std::string b = session_get("bluetooth"), p = session_get("power_profile");
     if (!bt_adapter.empty() && !b.empty() && (b == "on") != bt_powered) bt_power(b == "on");
     if (!p.empty() && !power.empty() && p != power) set_profile(p);
-    session_save_after = mono_ms() + cfg.session_settle_ms;
 }
 
 void session_track() {  // every second: remember what you changed (not what game mode set)
-    if (game || session_save_after == 0 || mono_ms() < session_save_after) return;
+    if (game || saver_on() || session_save_after == 0 || mono_ms() < session_save_after) return;
     if (!bt_adapter.empty()) session_set("bluetooth", bt_powered ? "on" : "off");
     if (!power.empty()) session_set("power_profile", power);
 }
@@ -4737,12 +4742,15 @@ struct SaverSnap {
     bool wifi = false, bt = false, overlay = false;
 };
 SaverSnap snap;
+bool saver_on() { return snap.on; }
 std::set<std::string> saver_slowed, saver_paused;  // app scopes given idle CPU weight / frozen by us
 void ov_toggle();
 
 void saver_save() {
-    std::string file = runtime_dir() + "/" + cfg.saver_file;
+    std::string file = fs::path(session_path()).parent_path() / cfg.saver_file;  // kept over a reboot
     if (!snap.on) { unlink(file.c_str()); return; }
+    std::error_code ec;
+    fs::create_directories(fs::path(file).parent_path(), ec);
     json j = {{"power", snap.power}, {"bri", snap.bri}, {"kbd", snap.kbd}, {"wifi", snap.wifi}, {"bt", snap.bt},
               {"overlay", snap.overlay}, {"slowed", saver_slowed}, {"paused", saver_paused}};
     std::ofstream(file) << j.dump();
@@ -4835,7 +4843,7 @@ void saver_apply() {
 
 // A bar that died with the saver on left its snapshot: take it back, then apply the level theme.conf has now.
 void saver_recover() {
-    std::ifstream f(runtime_dir() + "/" + cfg.saver_file);
+    std::ifstream f(fs::path(session_path()).parent_path() / cfg.saver_file);
     json j = json::parse(f, nullptr, false);
     if (j.is_object()) {
         snap = {true, j.value("power", ""), j.value("bri", -1), j.value("kbd", -1), j.value("wifi", false), j.value("bt", false), j.value("overlay", false)};
@@ -5087,7 +5095,7 @@ void preview(const std::string& dir) {
 }
 
 int main(int argc, char** argv) {
-    buf_released = [] { if (pending_draw) { pending_draw = false; dirty = pdirty = true; } };
+    buf_released = [] { if (pending_draw) { pending_draw = false; dirty = pdirty = vdirty = ndirty = tdirty = odirty = bdirty = true; } };
     bool style_set = false;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];

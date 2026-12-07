@@ -408,7 +408,7 @@ const wl_pointer_listener ptr_lis = {
 void* get_proc(void*, const char* name) { return (void*)eglGetProcAddress(name); }
 
 std::string video;
-double resume_at;  // seconds into the video when the player was freed
+double resume_at = -1;  // seconds into the video when the player was freed; -1: from the poster's frame
 
 bool player_start() {
     want_start = false;
@@ -423,7 +423,7 @@ bool player_start() {
     }
     mpv = load_mpv() ? mpv_create_p() : nullptr;
     if (!mpv) return false;
-    std::string start = std::to_string(resume_at);
+    std::string start = resume_at >= 0 ? std::to_string(resume_at) : cfg.poster_at;  // nwall showed that frame until now
     for (auto [k, v] : {std::pair{"vo", "libmpv"}, {"loop-file", "inf"}, {"aid", "no"}, {"sid", "no"}, {"profile", "fast"},
                         {"demuxer-max-bytes", cfg.demux_bytes.c_str()}, {"demuxer-max-back-bytes", "0"}, {"cache", "no"},
                         {"terminal", "no"}, {"load-scripts", "no"}, {"input-default-bindings", "no"}, {"ytdl", "no"},

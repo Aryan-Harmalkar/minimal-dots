@@ -189,7 +189,7 @@ Build: `cd wallpaper && make && make test && make install`.
 - `nwall pick lock`: the same picker with still images only; the choice becomes the lock / login screen wallpaper.
 - Every wallpaper change animates with a random transition from the pool chosen in Settings > Wallpaper (19: fade,
   slides, covers, circle, diamond, clock, doors, wipes, blinds, checker, dissolve, zoom in / out), never the same twice;
-  length there too. Frames follow the display's refresh, up to ~60 fps. Screen-size JPEGs in `$XDG_CACHE_HOME/nwall/screen`
+  length there too. Frames follow the display's refresh rate. Screen-size JPEGs in `$XDG_CACHE_HOME/nwall/screen`
   make the switch start at once; a low-priority `nwall cache` process fills them after start and each time the picker opens.
 - `nwall` (started by niri) draws `~/.local/state/nwall/current` on the background layer, then idles; also shown
   behind the overview. First run picks a random image.
