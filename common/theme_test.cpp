@@ -40,6 +40,7 @@ int main() {
     theme.break_every = 45;
     theme.break_len = 120;
     theme.break_style = "dim";
+    theme.app_limits = {{"Minecraft", 120}, {"Kitty", 0}};  // 0 = no limit: not written
     theme.saver_on["wifi"] = false;
     theme.saver_dim = 40;
     theme.saver_keep = {"Spotify", "Telegram"};
@@ -68,6 +69,7 @@ int main() {
     assert(!bar_shows("data") && bar_shows("clock") && theme.idle_lock_min == 10 && theme.idle_screen_off_min == 3 && theme.accent_auto);
     assert(wall_fx_on("doors") && !wall_fx_on("clock") && theme.wall_fx_ms == 450 && theme.slideshow_min == 15 && theme.saver == 2 && theme.saver_dim == 40 && theme.break_on && theme.break_every == 45 &&
            theme.break_len == 120 && theme.break_style == "dim" &&
+           theme.app_limits == std::map<std::string, int>{{"Minecraft", 120}} &&
            theme.saver_keep.size() == 2 && saver_does("profile") && saver_does("nowall") && !saver_does("wifi") && !theme.live_enabled && theme.live_pause == "any" && theme.live_scaling == "fit" && theme.game_profile == "balanced" && !theme.game_hide_bar && theme.bat_suspend == 0);
     assert(!panel_shows("media") && panel_shows("wifi") && theme.panel_notifs == 5);
     assert(theme.ov_pos == "custom" && theme.ov_x == 40 && theme.ov_style == "pills" && theme.ov_alpha == 60 && overlay_shows("net") && !overlay_shows("cpu") && overlay_shows("gpu") && !overlay_shows("battery"));

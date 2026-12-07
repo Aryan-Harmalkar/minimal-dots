@@ -67,6 +67,7 @@ struct Theme {
     bool break_on = false, break_sound = true;
     int break_every = 30, break_len = 60, break_snooze = 5;
     std::string break_style = "card";         // card | dim
+    std::map<std::string, int> app_limits;    // Digital wellbeing: app -> minutes a day before nbar's alert
     // live (video) wallpaper, played by nlive
     bool live_enabled = true;
     std::string live_pause = "maximized";  // never | maximized | any: pause while a window covers the screen / any is open
@@ -225,6 +226,7 @@ inline void load_theme() {
         else if (k == "break.style") theme.break_style = v == "dim" ? "dim" : "card";
         else if (k == "break.sound") theme.break_sound = yes(v);
         else if (k == "break.snooze") theme.break_snooze = std::clamp(atoi(v.c_str()), 1, 60);
+        else if (k.rfind("limit.", 0) == 0) { if (int m = std::clamp(atoi(v.c_str()), 0, 1440)) theme.app_limits[k.substr(6)] = m; }
         else if (k.rfind("saver.do.", 0) == 0) theme.saver_on[k.substr(9)] = yes(v);
         else if (k == "saver.dim") theme.saver_dim = std::clamp(atoi(v.c_str()), 0, 90);
         else if (k == "saver.cap") theme.saver_cap = std::clamp(atoi(v.c_str()), 5, 100);
@@ -361,6 +363,7 @@ inline bool save_theme() {
     o << "   # background apps max never pauses\n";
     for (auto a : saver_medium_actions) o << "saver.do." << a << " = " << (saver_skips(a) ? "false" : "true") << "\n";
     for (auto a : saver_max_actions) o << "saver.do." << a << " = " << (saver_skips(a) ? "false" : "true") << "\n";
+    for (auto& [a, m] : theme.app_limits) if (m > 0) o << "limit." << a << " = " << m << "   # minutes a day\n";
     o << "\n"
       << "live.enabled = " << (theme.live_enabled ? "true" : "false") << "\n"
       << "live.pause = " << theme.live_pause << "   # never | maximized | any\n"

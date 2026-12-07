@@ -113,6 +113,15 @@ struct Strings {
     std::string i_disk = "󰋊", t_disk = "Disk", s_disk = "Read & write", d_title = "Disk activity", d_read_now = "Reading",
                 d_write_now = "Writing", d_read_total = "Read since boot", d_write_total = "Written since boot",
                 d_mount_fmt = "%.1f of %.1f GB";
+    std::string d_ok = "Healthy", d_bad = "Check drive", d_tile_fmt = "Health %d%%", d_wear = "Wear", d_wear_fmt = "%d%% used",
+                d_written = "Written in total", d_read = "Read in total", d_temp = "Temperature", d_temp_fmt = "%d °C",
+                d_hours = "Powered on", d_hours_fmt = "%llu h", d_unsafe = "Unsafe shutdowns", d_errors = "Media errors",
+                d_alert_title = "Drive needs attention", d_alert_fmt = "%s: %s", d_spare_low = "spare blocks low",
+                d_worn_fmt = "%d%% worn", d_errors_fmt = "%llu media errors", d_burst_title = "Heavy disk writing",
+                d_burst_fmt = "%s written in %d min, mostly by %s (%s)", d_burst_system = "system processes",
+                d_icon = "drive-harddisk";
+    std::string limit_icon = "󰔟", limit_title = "Daily limit reached", limit_body = "%s · %s a day",
+                limit_more = "%d more min", limit_ignore = "Ignore today", limit_of = "%s / %s";
     std::string t_sound = "Sound", s_sound = "Outputs & apps", t_cal = "Calendar", cal_fmt = "%a, %d %b", t_sys = "System",
                 sys_fmt = "CPU %d%% · RAM %d%%", t_time = "Digital wellbeing", i_cal = "󰃭", p_net = "Network";
     std::string t_wifi = "Wi-Fi", t_bt = "Bluetooth", t_dnd = "Do Not Disturb", t_awake = "Stay awake", t_game = "Game mode", t_power = "Power";
@@ -182,6 +191,14 @@ struct Config {
     int nv_idle_ms = 10000, nv_cooldown_ms = 30000;  // let the NVIDIA GPU sleep: drop NVML after this long at 0 %, retry after
     int panel_scroll_step = 60, scrollbar_w = 3;  // side panel: everything above the footer scrolls
     int disk_mounts = 5, mount_bar_h = 4;        // disk popup: partitions listed
+    int ssd_rows = 8;                            // disk popup: health rows per drive (title, wear, ..., errors)
+    int ssd_wear_warn = 80, ssd_temp_margin = 10;  // %: worn this much is a warning; °C under the drive's own warning
+    int64_t ssd_check_ms = 3600000;              // drive health re-read (and alert) this often
+    int ssd_call_ms = 2000;                      // udisks2 calls wait at most this long
+    int disk_burst_s = 600;                      // heavy writing: this window ...
+    uint64_t disk_burst_bytes = 2ULL << 30;      // ... with this much written (normal use is ~0.1 GB) ...
+    int disk_burst_quiet_s = 3600;               // ... warns at most this often
+    int limit_more_min = 15;                     // app limit alert: "15 more min"
     int slider_value_w = 62;  // room right of a panel slider for "100%"
     int slider_row_h = 44, slider_knob = 8, media_h = 76, panel_art = 52, notif_card_h = 62, notif_icon_r = 13, footer_h = 54;
     int panel_anim_ms = 180, panel_leave_ms = 350, corner_px = 2;
@@ -232,6 +249,7 @@ struct Config {
     int session_settle_ms = 5000;  // after restoring Bluetooth / power profile, wait this long before tracking changes
     std::string saver_file = "nbar-saver";  // next to the session file while the battery saver is on: what to restore
     std::string breaks_file = "breaks";     // next to the session file: the break clock, kept over restarts and reboots
+    std::string limits_file = "limits";     // next to the session file: today's ignored / snoozed app limits
     std::string toggles_file = "nbar-toggles";  // in $XDG_RUNTIME_DIR: Stay awake, overlay, hidden bar, kept over a restart
     int saver_tick_s = 60;                    // max's minimal bar redraws this often
     // break reminders: card size and gap under the bar; a break this long or longer says "stand up"
@@ -313,6 +331,7 @@ void break_click();
 void break_hide();
 void break_show();
 extern wl_surface* bsurf;
+extern std::string alert_app;
 std::string break_shown_style;  // the alert's surface is shaped for this style
 
 // One step of the break clock at `now` (ms): DUE starts a break of `len`, OVER ends it (also when you walked away).
@@ -505,7 +524,8 @@ void spawn(const char* prog, const char* arg = nullptr, const char* arg2 = nullp
 std::string fmt_bytes(uint64_t b) {
     char s[32];
     double f = b;
-    if (f >= 1073741824.0) snprintf(s, sizeof s, "%.3f GB", f / 1073741824.0);
+    if (f >= 1099511627776.0) snprintf(s, sizeof s, "%.2f TB", f / 1099511627776.0);  // SSD lifetime totals
+    else if (f >= 1073741824.0) snprintf(s, sizeof s, "%.3f GB", f / 1073741824.0);
     else if (f >= 1048576.0) snprintf(s, sizeof s, "%.1f MB", f / 1048576.0);
     else if (f >= 1024.0) snprintf(s, sizeof s, "%.0f KB", f / 1024.0);
     else snprintf(s, sizeof s, "%llu B", (unsigned long long)b);
@@ -952,6 +972,148 @@ void tick_disk() {
     disk_prev_ms = t;
 }
 
+// Drive health from udisks2 (NVMe SMART, no root needed): at start, when the Disk popup opens, and hourly.
+// shortcut: NVMe drives only (udisks2's NVMe.Controller); SATA SSDs (its Drive.Ata) would need their own attribute names.
+struct Ssd {
+    std::string model;
+    int used = 0, spare = 100, spare_min = 0, temp = 0, temp_warn = 0;  // %, °C (0: unknown)
+    uint64_t written = 0, read = 0, hours = 0, unsafe = 0, media_errors = 0;
+    std::vector<std::string> critical;  // the drive's own warnings
+};
+std::vector<Ssd> ssds;
+int64_t wall_ms();
+int64_t ssd_read_at;  // wall ms
+
+std::vector<std::string> ssd_problems(const Ssd& s) {  // empty: healthy
+    std::vector<std::string> p = s.critical;
+    char b[64];
+    if (s.used >= cfg.ssd_wear_warn) { snprintf(b, sizeof b, txt.d_worn_fmt.c_str(), s.used); p.push_back(b); }
+    if (s.spare <= s.spare_min) p.push_back(txt.d_spare_low);
+    if (s.media_errors) { snprintf(b, sizeof b, txt.d_errors_fmt.c_str(), (unsigned long long)s.media_errors); p.push_back(b); }
+    return p;
+}
+
+extern std::unique_ptr<sdbus::IConnection> ybus;
+int64_t as_int(const sdbus::Variant& v);
+void ssd_read() {
+    ssd_read_at = wall_ms();
+    if (!ybus) return;
+    constexpr const char* UD = "org.freedesktop.UDisks2", *NVME = "org.freedesktop.UDisks2.NVMe.Controller";
+    std::vector<Ssd> out;
+    try {
+        auto om = sdbus::createProxy(*ybus, sdbus::ServiceName{UD}, sdbus::ObjectPath{"/org/freedesktop/UDisks2"});
+        std::map<sdbus::ObjectPath, std::map<std::string, std::map<std::string, sdbus::Variant>>> objs;
+        om->callMethod("GetManagedObjects").onInterface("org.freedesktop.DBus.ObjectManager")
+            .withTimeout(std::chrono::milliseconds(cfg.ssd_call_ms)).storeResultsTo(objs);
+        for (auto& [path, ifs] : objs) {
+            auto nv = ifs.find(NVME);
+            if (nv == ifs.end()) continue;
+            Ssd s;
+            if (auto d = ifs.find("org.freedesktop.UDisks2.Drive"); d != ifs.end() && d->second.count("Model"))
+                s.model = d->second.at("Model").get<std::string>();
+            auto& np = nv->second;
+            if (int k = np.count("SmartTemperature") ? int(as_int(np.at("SmartTemperature"))) : 0; k > 0) s.temp = k - 273;  // kelvin
+            if (np.count("SmartPowerOnHours")) s.hours = as_int(np.at("SmartPowerOnHours"));
+            if (np.count("SmartCriticalWarning")) s.critical = np.at("SmartCriticalWarning").get<std::vector<std::string>>();
+            std::map<std::string, sdbus::Variant> a;
+            sdbus::createProxy(*ybus, sdbus::ServiceName{UD}, path)->callMethod("SmartGetAttributes").onInterface(NVME)
+                .withTimeout(std::chrono::milliseconds(cfg.ssd_call_ms)).withArguments(std::map<std::string, sdbus::Variant>{}).storeResultsTo(a);
+            auto num = [&](const char* k) { return a.count(k) ? as_int(a.at(k)) : 0; };
+            s.used = int(num("percent_used"));
+            s.spare = int(num("avail_spare"));
+            s.spare_min = int(num("spare_thresh"));
+            s.written = num("total_data_written");
+            s.read = num("total_data_read");
+            s.unsafe = num("unsafe_shutdowns");
+            s.media_errors = num("media_errors");
+            if (int w = int(num("wctemp")); w > 0) s.temp_warn = w - 273;
+            out.push_back(s);
+        }
+    } catch (const sdbus::Error& e) { fprintf(stderr, "nbar: drive health: %s\n", e.what()); }
+    if (out.size() != ssds.size() && pop == P_DISK) { ssds = out; popup_resize(); }
+    ssds = out;
+    if (pop == P_DISK) dirty = true;
+}
+
+std::string disk_sub() {  // the side panel tile
+    if (ssds.empty()) return txt.s_disk;
+    int worn = 0;
+    for (auto& s : ssds) {
+        if (!ssd_problems(s).empty()) return txt.d_bad;
+        worn = std::max(worn, s.used);
+    }
+    char b[64];
+    snprintf(b, sizeof b, txt.d_tile_fmt.c_str(), 100 - worn);
+    return b;
+}
+
+void notify(const std::string& icon, const std::string& title, const std::string& body);
+
+void ssd_alert() {  // a drive turning unhealthy: one notification per problem set, not again after a restart
+    std::string sig, body;
+    for (auto& s : ssds) {
+        auto p = ssd_problems(s);
+        if (p.empty()) continue;
+        std::string list;
+        for (auto& x : p) list += (list.empty() ? "" : ", ") + x;
+        char b[256];
+        snprintf(b, sizeof b, txt.d_alert_fmt.c_str(), s.model.c_str(), list.c_str());
+        body += (body.empty() ? "" : "\n") + std::string(b);
+        sig += s.model + ":" + list + ";";
+    }
+    if (sig == session_get("ssd_alert", "")) return;
+    session_set("ssd_alert", sig);
+    if (!sig.empty()) notify(txt.d_icon, txt.d_alert_title, body);
+}
+
+// Heavy writing: every disk_burst_s, how much the disks took; over disk_burst_bytes, say so and who wrote most.
+// Only your own processes can be read (/proc/PID/io); the rest is "system processes".
+struct ProcWrite { std::string name; uint64_t bytes; };
+std::map<int, ProcWrite> proc_writes() {
+    std::map<int, ProcWrite> m;
+    std::error_code ec;
+    for (auto& e : fs::directory_iterator("/proc", ec)) {
+        int pid = atoi(e.path().filename().c_str());
+        if (pid <= 0) continue;
+        std::ifstream f(e.path() / "io");
+        for (std::string k; f >> k;) {
+            uint64_t v;
+            f >> v;
+            if (k == "write_bytes:") { m[pid] = {read_line(e.path() / "comm"), v}; break; }
+        }
+    }
+    return m;
+}
+
+uint64_t burst_wr;
+int64_t burst_at, burst_warned;  // wall ms
+std::map<int, ProcWrite> burst_procs;
+
+void burst_tick() {
+    int64_t now = wall_ms();
+    if (burst_at && now - burst_at < cfg.disk_burst_s * 1000LL) return;
+    uint64_t wr = disk_counters().wr;
+    auto procs = proc_writes();
+    if (burst_at && wr >= burst_wr && wr - burst_wr >= cfg.disk_burst_bytes && now - burst_warned >= cfg.disk_burst_quiet_s * 1000LL) {
+        std::map<std::string, uint64_t> by;  // per program, this window
+        for (auto& [pid, p] : procs) {
+            auto o = burst_procs.find(pid);
+            uint64_t before = o != burst_procs.end() && o->second.name == p.name ? o->second.bytes : 0;
+            if (p.bytes > before) by[p.name] += p.bytes - before;
+        }
+        auto top = std::max_element(by.begin(), by.end(), [](auto& a, auto& b) { return a.second < b.second; });
+        bool mine = top != by.end() && top->second >= (wr - burst_wr) / 4;  // else mostly processes we can't read
+        char b[256];
+        snprintf(b, sizeof b, txt.d_burst_fmt.c_str(), fmt_bytes(wr - burst_wr).c_str(), int((now - burst_at) / 60000),
+                 mine ? top->first.c_str() : txt.d_burst_system.c_str(), fmt_bytes(mine ? top->second : wr - burst_wr).c_str());
+        notify(txt.d_icon, txt.d_burst_title, b);
+        burst_warned = now;
+    }
+    burst_wr = wr;
+    burst_procs = std::move(procs);
+    burst_at = now;
+}
+
 void tick_misc() {
     char b[64];
     time_t t = time(nullptr);
@@ -1253,6 +1415,8 @@ int64_t as_int(const sdbus::Variant& v) {  // players disagree on the integer ty
     if (v.containsValueOfType<uint64_t>()) return v.get<uint64_t>();
     if (v.containsValueOfType<int32_t>()) return v.get<int32_t>();
     if (v.containsValueOfType<uint32_t>()) return v.get<uint32_t>();
+    if (v.containsValueOfType<uint16_t>()) return v.get<uint16_t>();
+    if (v.containsValueOfType<uint8_t>()) return v.get<uint8_t>();
     return 0;
 }
 
@@ -2065,6 +2229,15 @@ void bat_notify(int pct) {
     } catch (const sdbus::Error& e) { fprintf(stderr, "nbar: battery notify: %s\n", e.what()); }
 }
 
+void notify(const std::string& icon, const std::string& title, const std::string& body) {  // a plain one, through nnotify
+    if (!notifd) return;
+    try {
+        notifd->callMethodAsync("Notify").onInterface("org.freedesktop.Notifications")
+            .withArguments(std::string("nbar"), uint32_t(0), icon, title, body, std::vector<std::string>{}, std::map<std::string, sdbus::Variant>{}, int32_t(-1))
+            .uponReplyInvoke([](std::optional<sdbus::Error>, uint32_t) {});
+    } catch (const sdbus::Error& e) { fprintf(stderr, "nbar: notify: %s\n", e.what()); }
+}
+
 // Once a week (first bar start of an ISO week): last 7 days as a notification (theme wellbeing.weekly_report).
 void wb_weekly_report() {
     std::string week = wb_date(0, "%G-W%V");
@@ -2376,7 +2549,8 @@ int popup_height(Pop p) {
         for (auto& a : tray) if (a->key == tray_expanded) menu = std::min<int>(a->entries.size(), cfg.tray_menu_rows);
         return cfg.popup_pad + (1 + std::max<int>(1, tray.size()) + menu) * cfg.row_h + cfg.line_w;
     }
-    if (p == P_DISK) return cfg.popup_pad + (5 + int(mounts.size())) * cfg.row_h + 2 * cfg.line_w + int(mounts.size()) * cfg.mount_bar_h;  // title, 4 figures, partitions
+    if (p == P_DISK) return cfg.popup_pad + (5 + int(mounts.size())) * cfg.row_h + 2 * cfg.line_w + int(mounts.size()) * cfg.mount_bar_h +
+                            int(ssds.size()) * (cfg.ssd_rows * cfg.row_h + cfg.line_w + cfg.mount_bar_h);  // title, 4 figures, partitions, health
     if (p == P_TIME) return 2 * cfg.popup_pad + (cfg.st_rows + 2 + 1 + cfg.st_top_week) * cfg.row_h + 2 * cfg.line_w + cfg.st_chart_h;  // title, apps, chart, weekdays, week
     if (p == P_SYS) return cfg.popup_pad + (5 + cfg.sys_procs) * cfg.row_h + cfg.line_w;  // title, cpu, ram, temps, header, processes
     if (p == P_CAL) return 2 * cfg.popup_pad + 2 * cfg.row_h + 6 * cfg.cal_cell;  // title, weekdays, 6 weeks
@@ -2712,6 +2886,42 @@ void draw_disk(cairo_t* cr, PangoLayout* L) {
         cairo_fill(cr);
         y += rh + cfg.mount_bar_h;
     }
+    for (auto& s : ssds) {  // drive health: name and verdict, wear with a bar, lifetime figures
+        rgb(cr, pal.border);
+        cairo_rectangle(cr, p, y, PW - 2 * p, cfg.line_w);
+        cairo_fill(cr);
+        y += cfg.line_w;
+        bool bad = !ssd_problems(s).empty();
+        auto row = [&](const std::string& k, const std::string& v, uint32_t c, bool bold = false) {
+            set_font(L, cfg.popup_pt, bold);
+            auto [vw, vh] = layout(L, esc(v));
+            show(cr, L, PW - p - vw, y + (rh - vh) / 2.0, c);
+            set_font(L, cfg.popup_pt, bold);
+            auto [kw, kh] = layout(L, esc(k), int(PW - 3 * p - vw));
+            show(cr, L, p, y + (rh - kh) / 2.0, bold ? pal.text : pal.muted);
+            y += rh;
+        };
+        char b[64];
+        row(s.model, bad ? txt.d_bad : txt.d_ok, bad ? pal.warn : pal.accent, true);
+        snprintf(b, sizeof b, txt.d_wear_fmt.c_str(), s.used);
+        row(txt.d_wear, b, s.used >= cfg.ssd_wear_warn ? pal.warn : pal.text);
+        double by = y - 2, r = cfg.mount_bar_h / 2.0;
+        round_rect(cr, p, by, PW - 2 * p, cfg.mount_bar_h, r);
+        rgb(cr, pal.border);
+        cairo_fill(cr);
+        round_rect(cr, p, by, std::max(2 * r, (PW - 2 * p) * std::clamp(s.used / 100.0, 0.0, 1.0)), cfg.mount_bar_h, r);
+        rgb(cr, s.used >= cfg.ssd_wear_warn ? pal.warn : pal.accent);
+        cairo_fill(cr);
+        y += cfg.mount_bar_h;
+        row(txt.d_written, fmt_bytes(s.written), pal.text);
+        row(txt.d_read, fmt_bytes(s.read), pal.text);
+        snprintf(b, sizeof b, txt.d_temp_fmt.c_str(), s.temp);
+        row(txt.d_temp, s.temp ? b : "…", s.temp_warn && s.temp >= s.temp_warn - cfg.ssd_temp_margin ? pal.warn : pal.text);
+        snprintf(b, sizeof b, txt.d_hours_fmt.c_str(), (unsigned long long)s.hours);
+        row(txt.d_hours, b, pal.text);
+        row(txt.d_unsafe, std::to_string(s.unsafe), pal.text);
+        row(txt.d_errors, std::to_string(s.media_errors), s.media_errors ? pal.warn : pal.text);
+    }
 }
 
 void draw_time(cairo_t* cr, PangoLayout* L) {
@@ -2733,14 +2943,31 @@ void draw_time(cairo_t* cr, PangoLayout* L) {
         show(cr, L, p, y + (rh - eh) / 2.0, pal.muted);
     }
     int64_t most = st_top.empty() ? 1 : std::max<int64_t>(1, st_top[0].second);
+    std::vector<std::string> vals;  // today: "used / limit" for apps with one; the bars end before the widest
+    double val_w = cfg.st_dur_w;
+    for (size_t i = 0; i < st_top.size() && i < size_t(cfg.st_rows); i++) {
+        auto& [app, ms] = st_top[i];
+        auto lim = st_sel == 6 ? theme.app_limits.find(app) : theme.app_limits.end();
+        std::string v = fmt_dur(ms);
+        if (lim != theme.app_limits.end()) {
+            char b[64];
+            snprintf(b, sizeof b, txt.limit_of.c_str(), v.c_str(), fmt_dur(lim->second * 60000LL).c_str());
+            v = b;
+        }
+        val_w = std::max<double>(val_w, layout(L, esc(v)).first + cfg.icon_gap);
+        vals.push_back(v);
+    }
     for (size_t i = 0; i < size_t(cfg.st_rows); i++, y += rh) {
         if (i >= st_top.size()) continue;
         auto& [app, ms] = st_top[i];
-        auto [nw, nh] = layout(L, esc(app), cfg.st_name_w);
+        auto lim = st_sel == 6 ? theme.app_limits.find(app) : theme.app_limits.end();
+        const std::string& v = vals[i];
+        auto [dw, dh] = layout(L, esc(v));
+        show(cr, L, PW - p - dw, y + (rh - dh) / 2.0, lim != theme.app_limits.end() && ms >= lim->second * 60000LL ? pal.warn : pal.muted);
+        double name_w = std::min<double>(cfg.st_name_w, PW - 2 * p - val_w - cfg.icon_gap);  // the name gives way
+        auto [nw, nh] = layout(L, esc(app), int(name_w));
         show(cr, L, p, y + (rh - nh) / 2.0, pal.text);
-        auto [dw, dh] = layout(L, fmt_dur(ms));
-        show(cr, L, PW - p - dw, y + (rh - dh) / 2.0, pal.muted);
-        double x0 = p + cfg.st_name_w + cfg.icon_gap, x1 = PW - p - cfg.st_dur_w, r = cfg.vol_track_h / 2.0, cy = y + rh / 2.0;
+        double x0 = p + name_w + cfg.icon_gap, x1 = std::max(x0, PW - p - val_w), r = cfg.vol_track_h / 2.0, cy = y + rh / 2.0;
         round_rect(cr, x0, cy - r, std::max(2 * r, (x1 - x0) * double(ms) / most), cfg.vol_track_h, r);
         rgb(cr, pal.accent);
         cairo_fill(cr);
@@ -3099,7 +3326,7 @@ void open_popup(Pop kind, const Hit& h, uint32_t serial, bool from_panel = false
     pop = kind;
     PW = popup_width(kind);
     popup_anchor = h;
-    if (kind == P_DISK) { disk_prev_ms = 0; tick_disk(); }  // partitions decide the height; speeds come a second later
+    if (kind == P_DISK) { disk_prev_ms = 0; tick_disk(); ssd_read(); }  // partitions and drives decide the height; speeds come a second later
     if (kind == P_TRAY) tray_expanded.clear();
     PH = popup_height(kind);
     PBW = int(PW * S);
@@ -3348,7 +3575,7 @@ void paint_panel(cairo_t* cr) {
         {txt.i_cal, txt.t_cal, calb, false, NA_CAL, NA_CAL, true},
         {txt.cpu, txt.t_sys, sysb, false, NA_SYS, NA_SYS, true},
         {txt.st_icon, txt.t_time, st_total_text.empty() ? "0m" : st_total_text, false, NA_TIME, NA_TIME, true},
-        {txt.i_disk, txt.t_disk, txt.s_disk, false, NA_DISK, NA_DISK, true},
+        {txt.i_disk, txt.t_disk, disk_sub(), false, NA_DISK, NA_DISK, true},
     };
     std::vector<Tile> tiles;  // the ones switched on in Settings > Side panel
     for (size_t i = 0; i < all.size(); i++) if (panel_shows(panel_items[i])) tiles.push_back(all[i]);
@@ -4359,8 +4586,9 @@ void theme_cb(pa_mainloop_api*, pa_io_event*, int fd, pa_io_event_flags_t, void*
     S = ui_scale("bar");
     parse_style(theme.bar_style);
     sync_niri_theme();  // niri can't read theme.conf: keep its include in step, hand edits included
-    if (!theme.break_on && bsurf) break_hide();
-    if (bsurf && theme.break_style != break_shown_style) { break_hide(); break_show(); }  // reshaped (not inside its timer)
+    if (!theme.break_on && bsurf && alert_app.empty()) break_hide();
+    if (bsurf && alert_app.empty() && theme.break_style != break_shown_style) { break_hide(); break_show(); }  // reshaped (not inside its timer)
+    if (!alert_app.empty() && !theme.app_limits.count(alert_app)) break_hide();  // that limit was removed
     if (saver_sig() != saver_applied_sig) saver_apply();  // level, its switches or kept apps changed (nothing else: your
                                                            // brightness etc. changed meanwhile stays)
     bool resized = S != old_s || theme.font_scale != old_text;  // the bar's height follows both
@@ -4411,6 +4639,7 @@ Buf bbufs[2];
 int BKW, BKH, BKBW, BKBH;  // logical / pixels
 bool bconfigured, bdirty;
 pa_time_event* break_timer;
+std::string alert_app;  // the card shows this app's daily limit instead of a break
 struct BHit { double x0, y0, x1, y1; bool snooze; };
 std::vector<BHit> bhits;
 
@@ -4420,13 +4649,23 @@ void paint_break(cairo_t* cr) {
     cairo_set_source_rgba(cr, 0, 0, 0, 0);
     cairo_paint(cr);
     cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
-    bool dim = theme.break_style == "dim";
+    bool dim = theme.break_style == "dim" && alert_app.empty();
     double k = dim ? cfg.break_dim_k : 1, p = cfg.break_pad;
     int64_t left = std::max<int64_t>(0, breaks.end - wall_ms()) / 1000;
     char count[32], snooze[32];
     snprintf(count, sizeof count, "%lld:%02lld", (long long)(left / 60), (long long)(left % 60));
     snprintf(snooze, sizeof snooze, txt.break_snooze.c_str(), theme.break_snooze);
-    const std::string& body = theme.break_len >= cfg.break_move_s ? txt.break_move : txt.break_look;
+    std::string body = theme.break_len >= cfg.break_move_s ? txt.break_move : txt.break_look;
+    std::string icon = txt.break_icon, title = txt.break_title, big = count, plain = txt.break_skip, accent = snooze;
+    if (!alert_app.empty()) {  // an app limit: its name and limit, today's time, "15 more min" / "Ignore today"
+        auto lim = theme.app_limits.find(alert_app);
+        auto used = st_today.find(alert_app);
+        char b[160];
+        snprintf(b, sizeof b, txt.limit_body.c_str(), alert_app.c_str(), fmt_dur(lim == theme.app_limits.end() ? 0 : lim->second * 60000LL).c_str());
+        body = b;
+        snprintf(b, sizeof b, txt.limit_more.c_str(), cfg.limit_more_min);
+        icon = txt.limit_icon, title = txt.limit_title, big = fmt_dur(used == st_today.end() ? 0 : used->second), plain = txt.limit_ignore, accent = b;
+    }
     PangoLayout* L = pango_cairo_create_layout(cr);
     bhits.clear();
     auto button = [&](const std::string& t, double x_right, double y, bool snz, bool accent) {  // returns its left edge
@@ -4465,21 +4704,21 @@ void paint_break(cairo_t* cr) {
         cairo_set_line_width(cr, lw);
         cairo_stroke(cr);
         set_font(L, cfg.title_pt);
-        auto [iw, ih] = layout(L, txt.break_icon);
+        auto [iw, ih] = layout(L, icon);
         show(cr, L, p, p, pal.accent);
         double tx = p + iw + cfg.icon_gap;
         set_font(L, cfg.break_count_pt, true);
-        auto [cw, ch] = layout(L, count);
+        auto [cw, ch] = layout(L, esc(big));
         show(cr, L, BKW - p - cw, p - 2, pal.text);
         set_font(L, cfg.popup_pt, true);
-        auto [tw, th] = layout(L, esc(txt.break_title), int(BKW - p - cw - cfg.icon_gap - tx));
+        auto [tw, th] = layout(L, esc(title), int(BKW - p - cw - cfg.icon_gap - tx));
         show(cr, L, tx, p, pal.text);
         set_font(L, cfg.small_pt);
         layout(L, esc(body), int(BKW - p - cw - cfg.icon_gap - tx));
         show(cr, L, tx, p + th + 2, pal.muted);
         double by = BKH - p - cfg.break_btn_h;
-        double x = button(txt.break_skip, BKW - p, by, false, false);
-        button(snooze, x - cfg.icon_gap, by, true, true);
+        double x = button(plain, BKW - p, by, false, false);
+        button(accent, x - cfg.icon_gap, by, true, true);
     }
     g_object_unref(L);
 }
@@ -4501,6 +4740,7 @@ void draw_break() {
 }
 
 void break_hide() {
+    alert_app.clear();
     if (break_timer) { api->time_free(break_timer); break_timer = nullptr; }
     if (!bsurf) return;
     if (ptr_surf == bsurf) ptr_surf = nullptr;
@@ -4525,7 +4765,7 @@ void break_tick();
 void break_show() {
     if (!lsh || bsurf) return;
     break_shown_style = theme.break_style;
-    bool dim = theme.break_style == "dim";
+    bool dim = theme.break_style == "dim" && alert_app.empty();
     bsurf = wl_compositor_create_surface(comp);
     blsurf = zwlr_layer_shell_v1_get_layer_surface(lsh, bsurf, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "nbar-break");
     if (dim) {
@@ -4576,25 +4816,77 @@ void break_restore() {  // missing file: all zero, a fresh count
 
 // Called every bar tick and, while the alert shows, every second.
 void break_tick() {
-    if (!theme.break_on) { if (bsurf) break_hide(); breaks = {}; return; }
-    if (bsurf && process_running(cfg.locker)) { break_rest(breaks); break_hide(); break_save(); return; }  // locked meanwhile: you're away
+    bool limit = !alert_app.empty();  // the card shows an app limit: breaks leave it alone and wait their turn
+    if (!theme.break_on) { if (bsurf && !limit) break_hide(); breaks = {}; return; }
+    if (bsurf && process_running(cfg.locker)) { if (!limit) break_rest(breaks); break_hide(); break_save(); return; }  // locked meanwhile: you're away
     int64_t now = wall_ms();
     BreakEvent e = break_step(breaks, now, st_idle, theme.break_every * 60000LL, theme.break_len * 1000LL);
-    if (e == BREAK_DUE && process_running(cfg.locker)) { breaks.end = 0; return; }  // locked: not over the lock screen; due again later
+    if (e == BREAK_DUE && (limit || process_running(cfg.locker))) { breaks.end = 0; return; }  // locked / card busy: due again later
     if (e == BREAK_DUE) {
         break_show();
         if (theme.break_sound) spawn(txt.break_sound_cmd.c_str(), "--id", txt.break_sound_id.c_str());
     }
-    else if (e == BREAK_OVER) break_hide();
+    else if (e == BREAK_OVER) { if (!limit) break_hide(); }
     else if (breaks.end && !bsurf && !process_running(cfg.locker)) break_show();  // running when the bar restarted
     else if (bsurf) bdirty = true;  // the countdown
     if (e != BREAK_NONE || now - break_saved >= cfg.break_save_ms) break_save();
     if (panel_open) ndirty = true;   // the tile's "in …"
 }
 
+// ── daily app limits (theme limit.<app>, Settings > Digital wellbeing) ──────
+// The app in use reaching its time today brings the card: "15 more min" or "Ignore today". Both are kept for the day
+// (next to the session file), so a bar restart doesn't ask again.
+std::map<std::string, int64_t> limit_snooze;  // app -> wall ms: quiet until then
+std::set<std::string> limit_ignored;          // apps left alone for the rest of today
+std::string limit_day;                        // the day those are for
+
+bool limit_due(int64_t used_ms, int limit_min, bool ignored, int64_t snooze_until, int64_t now) {
+    return limit_min > 0 && used_ms >= limit_min * 60000LL && !ignored && now >= snooze_until;
+}
+
+std::string limits_path() { return fs::path(session_path()).parent_path() / cfg.limits_file; }
+
+void limits_save() {
+    std::ofstream o(limits_path());
+    o << limit_day << "\n";
+    for (auto& a : limit_ignored) o << "0 " << a << "\n";
+    for (auto& [a, t] : limit_snooze) o << t << " " << a << "\n";
+}
+
+void limits_restore() {  // another day's file: nothing to restore
+    std::ifstream f(limits_path());
+    if (!std::getline(f, limit_day) || limit_day != wb_date(0)) { limit_day.clear(); return; }
+    std::string a;
+    for (int64_t t; f >> t && std::getline(f >> std::ws, a);) {
+        if (t) limit_snooze[a] = t;
+        else limit_ignored.insert(a);
+    }
+}
+
+void limit_tick() {
+    if (std::string d = wb_date(0); d != limit_day) { limit_day = d; limit_ignored.clear(); limit_snooze.clear(); }
+    if (st_app.empty() || st_idle || bsurf) return;  // only the app in use, one card at a time
+    auto lim = theme.app_limits.find(st_app);
+    auto used = st_today.find(st_app);
+    if (lim == theme.app_limits.end() || used == st_today.end()) return;
+    auto sn = limit_snooze.find(st_app);
+    if (!limit_due(used->second, lim->second, limit_ignored.count(st_app), sn == limit_snooze.end() ? 0 : sn->second, wall_ms())) return;
+    if (process_running(cfg.locker)) return;
+    alert_app = st_app;
+    break_show();
+    if (theme.break_sound) spawn(txt.break_sound_cmd.c_str(), "--id", txt.break_sound_id.c_str());
+}
+
 void break_click() {
     for (auto& h : bhits) {
         if (px < h.x0 || px > h.x1 || py < h.y0 || py > h.y1) continue;
+        if (!alert_app.empty()) {
+            if (h.snooze) limit_snooze[alert_app] = wall_ms() + cfg.limit_more_min * 60000LL;
+            else limit_ignored.insert(alert_app);
+            break_hide();
+            limits_save();
+            return;
+        }
         if (h.snooze) { breaks.end = 0; breaks.snooze_until = wall_ms() + theme.break_snooze * 60000LL; }
         else break_rest(breaks);
         break_hide();
@@ -4935,6 +5227,9 @@ void break_tick();
 void tick_cb(pa_mainloop_api* a, pa_time_event* e, const timeval*, void*) {
     tick_misc();
     break_tick();
+    limit_tick();
+    burst_tick();
+    if (wall_ms() - ssd_read_at >= cfg.ssd_check_ms) { ssd_read(); ssd_alert(); }
     if (!saver_hides("speed") || pop != P_NONE || panel_open) tick_net();
     if (shows("sysmon") || pop == P_SYS || panel_open || ov_on) tick_sys();
     if (ov_on) ov_tick();
@@ -5015,6 +5310,27 @@ void selftest() {
         b.end = t + m;
         assert(break_step(b, t + 10 * m, false, 30 * m, m) == BREAK_OVER && b.end == 0);
     }
+    {  // app limits: reached, under, ignored today, snoozed, no limit
+        int64_t m = 60000, now = 1'000'000'000;
+        assert(limit_due(120 * m, 120, false, 0, now));
+        assert(!limit_due(119 * m, 120, false, 0, now));
+        assert(!limit_due(200 * m, 120, true, 0, now));
+        assert(!limit_due(200 * m, 120, false, now + m, now) && limit_due(200 * m, 120, false, now, now));
+        assert(!limit_due(200 * m, 0, false, 0, now));
+    }
+    {  // drive health: healthy, worn, spare low, media errors, the drive's own warning
+        Ssd s;
+        s.used = 1, s.spare = 100, s.spare_min = 5;
+        assert(ssd_problems(s).empty());
+        s.used = 85;
+        assert(ssd_problems(s).size() == 1);
+        s.used = 1, s.spare = 5;
+        assert(ssd_problems(s).size() == 1);
+        s.spare = 100, s.media_errors = 3;
+        assert(ssd_problems(s).size() == 1);
+        s.media_errors = 0, s.critical = {"temperature"};
+        assert(ssd_problems(s) == std::vector<std::string>{"temperature"});
+    }
     {  // battery saver: medium, max, a switched-off action, and off giving the snapshot back
         SaverSnap s{true, "balanced", 80, 2, true, true, true};
         theme.saver = 1;
@@ -5090,6 +5406,9 @@ void preview(const std::string& dir) {
     uptime_text = "3h 05m";
     mounts = {{"/", "182.4 / 476.9 GiB", 0.38}, {"/run/media/drive", "7.2 / 14.6 GiB", 0.49}};
     disk_rd_now = "12 MB/s"; disk_wr_now = "3 MB/s"; disk_rd_total = "48.2 GB"; disk_wr_total = "21.7 GB";
+    ssds = {{"Sample NVMe 512GB", 1, 100, 5, 41, 86, 5807213056000ULL, 6418194432000ULL, 672, 24, 0, {}}};
+    st_today = {{"Firefox", 210 * 60000LL}, {"Kitty", 40 * 60000LL}, {"Minecraft", 125 * 60000LL}};
+    theme.app_limits = {{"Minecraft", 120}, {"Firefox", 240}};
     for (int d = 0; d < 7; d++) st_days[d] = {{"Firefox", (60 + 25 * d) * 60000LL}, {"Kitty", 40 * 60000LL}, {"Minecraft", d % 2 ? 90 * 60000LL : 0}};
     st_sel = 6;
     st_popup_data();
@@ -5152,6 +5471,12 @@ void preview(const std::string& dir) {
     BKW = int(sw / S);
     BKH = int(sh / S);
     png("break-dim", BKW, BKH, [](cairo_t* cr) { paint_break(cr); });
+    theme.break_style = "card";
+    alert_app = "Minecraft";
+    BKW = cfg.break_w;
+    BKH = cfg.break_h;
+    png("limit-card", BKW, BKH, [](cairo_t* cr) { paint_break(cr); });
+    alert_app.clear();
 }
 
 int main(int argc, char** argv) {
@@ -5222,6 +5547,9 @@ int main(int argc, char** argv) {
     signal_named(cfg.idle_daemon, SIGUSR2);  // nothing paused until toggles_restore / game_recover say so
     unlink(idle_pause_path().c_str());
     break_restore();
+    limits_restore();
+    ssd_read();
+    ssd_alert();
     if (idle_notifier && seat)
         ext_idle_notification_v1_add_listener(ext_idle_notifier_v1_get_idle_notification(idle_notifier, cfg.st_idle_s * 1000, seat), &st_idle_lis, nullptr);
     pulse_connect();

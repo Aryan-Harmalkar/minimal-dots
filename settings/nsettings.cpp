@@ -85,6 +85,7 @@ struct Strings {
     std::string game_toggle = "Game mode now", game_toggle_desc = "Mod+Shift+G, or the 󰊴 bar item", game_switch = "Switch";
     std::string profiles[3] = {"Saver", "Balanced", "Turbo"};
     const char* profile_keys[3] = {"power-saver", "balanced", "performance"};
+    std::string limit_card = "Daily app limits", limit_off = "Off";
     std::string break_card = "Break reminders", break_on = "Remind me", break_on_desc = "Shows over fullscreen apps and games";
     std::string break_every = "Every", break_len = "Break length", break_style = "Alert", break_sound = "Sound", break_snooze = "Snooze for";
     std::string break_styles[2] = {"Card", "Dim screen"}, break_style_keys[2] = {"card", "dim"};
@@ -211,6 +212,7 @@ struct Config {
     int saver_dim_max = 90, saver_idle_top = 30, saver_step = 5;  // battery saver sliders
     int break_every_min = 5, break_every_max = 120, break_len_min = 20, break_len_max = 900, break_len_step = 10;
     int break_snooze_min[3] = {5, 10, 15};
+    int app_limit_rows = 6, app_limit_max = 480, app_limit_step = 15;  // app limits: the week's top apps (and any with a limit), minutes
     int tray_call_ms = 500;  // D-Bus calls to a background app wait at most this long
     int slide_min[5] = {0, 5, 15, 30, 60};  // slideshow choices, minutes (txt.slide_opts)
     int ring_w = 2;                      // keyboard focus ring
@@ -1361,6 +1363,24 @@ void page_wellbeing() {
     for (int i = 0; i < 3; i++) if (theme.break_snooze == cfg.break_snooze_min[i]) sn = i;
     segmented(r, y, {txt.break_snoozes[0], txt.break_snoozes[1], txt.break_snoozes[2]}, sn,
               [](int i) { theme.break_snooze = cfg.break_snooze_min[i]; commit(); }, {off, off, off});
+
+    // daily app limits: nbar shows an alert when the app in use reaches its time today (theme limit.<app>)
+    std::vector<std::string> limit_list;
+    for (auto& [a, ms] : wb_top(w.apps, cfg.app_limit_rows)) limit_list.push_back(a);
+    for (auto& [a, m] : theme.app_limits) if (std::find(limit_list.begin(), limit_list.end(), a) == limit_list.end()) limit_list.push_back(a);
+    if (limit_list.empty()) return;
+    t = card(txt.limit_card, int(limit_list.size()));
+    for (size_t i = 0; i < limit_list.size(); i++) {
+        const std::string app = limit_list[i];
+        double ry = t + i * cfg.row_h;
+        auto it = theme.app_limits.find(app);
+        int m = it == theme.app_limits.end() ? 0 : it->second;
+        r = label(ry, app);
+        slider(r, ry, m, 0, cfg.app_limit_max, cfg.app_limit_step, m ? dur(m * 60000LL) : txt.limit_off, [app](double v) {
+            if (v > 0) theme.app_limits[app] = int(v); else theme.app_limits.erase(app);
+            dirty = true;
+        });
+    }
 }
 
 void page_game() {
