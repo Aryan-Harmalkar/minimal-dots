@@ -40,6 +40,7 @@ int main() {
     theme.break_every = 45;
     theme.break_len = 120;
     theme.break_wait = 5;
+    theme.picker = "fan";
     theme.break_waits = 1;
     theme.app_limits = {{"Minecraft", 120}, {"Kitty", 0}};  // 0 = no limit: not written
     theme.tray_hidden = {"nm-applet", "blueman"};
@@ -73,7 +74,7 @@ int main() {
     assert(!theme.tools_edge && !tools_shows("compress") && tools_shows("region") && theme.compress_quality == 2 && theme.lock_wallpaper == "/no/such dir/lock.png" && lock_wallpaper_path() != theme.lock_wallpaper);  // missing file: the desktop's
     assert(!bar_shows("data") && bar_shows("clock") && theme.idle_lock_min == 10 && theme.idle_screen_off_min == 3 && theme.accent_auto);
     assert(wall_fx_on("doors") && !wall_fx_on("clock") && theme.wall_fx_ms == 450 && theme.slideshow_min == 15 && theme.saver == 2 && theme.saver_dim == 40 && theme.break_on && theme.break_every == 45 &&
-           theme.break_len == 120 && theme.break_wait == 5 && theme.break_waits == 1 &&
+           theme.break_len == 120 && theme.break_wait == 5 && theme.break_waits == 1 && theme.picker == "fan" &&
            theme.app_limits == std::map<std::string, int>{{"Minecraft", 120}} &&
            theme.tray_hidden == std::vector<std::string>{"nm-applet", "blueman"} && !theme.windows_max && theme.disk_write_gb == 5 && !theme.timer_sound &&
            theme.saver_keep.size() == 2 && saver_does("profile") && saver_does("nowall") && !saver_does("wifi") && !theme.live_enabled && theme.live_pause == "any" && theme.live_scaling == "fit" && theme.game_profile == "balanced" && !theme.game_hide_bar && theme.bat_suspend == 0);

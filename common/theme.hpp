@@ -57,6 +57,7 @@ struct Theme {
     bool wall_fx_none = false;             // the user switched every transition off: change instantly
     int wall_fx_ms = 700;                  // transition length
     int slideshow_min = 0;                 // a new still wallpaper every this many minutes; 0 = off (nwall)
+    std::string picker = "grid";           // Mod+T's look: grid | strip | fan
     // battery saver: 0 off, 1 medium, 2 max (nbar applies it; your own settings are never rewritten)
     int saver = 0;
     std::map<std::string, bool> saver_on;     // saver actions, switched in Settings; missing = on
@@ -110,7 +111,7 @@ inline Theme theme;
 // Wallpaper transitions by key (nwall draws them in this order, nsettings lists them).
 inline const char* wall_transitions[] = {"fade", "slide-left", "slide-right", "slide-up", "slide-down", "circle", "zoom-in",
                                          "blinds", "blinds-h", "wipe-right", "wipe-down", "doors", "diamond", "clock",
-                                         "checker", "dissolve", "zoom-out", "cover-left", "cover-up"};
+                                         "checker", "dissolve", "zoom-out", "cover-left", "cover-up", "dust", "tilt", "slices"};
 inline constexpr int WALL_FX_COUNT = sizeof(wall_transitions) / sizeof(*wall_transitions);
 inline bool wall_fx_on(const std::string& k) {
     return !theme.wall_fx_none && (theme.wall_fx.empty() || std::find(theme.wall_fx.begin(), theme.wall_fx.end(), k) != theme.wall_fx.end());
@@ -225,6 +226,7 @@ inline void load_theme() {
         }
         else if (k == "wallpaper.transition_ms") theme.wall_fx_ms = std::clamp(atoi(v.c_str()), 100, 3000);
         else if (k == "wallpaper.slideshow") theme.slideshow_min = std::clamp(atoi(v.c_str()), 0, 24 * 60);
+        else if (k == "wallpaper.picker") theme.picker = v == "strip" || v == "fan" ? v : "grid";
         else if (k == "saver.level") theme.saver = v == "max" ? 2 : v == "medium" ? 1 : 0;
         else if (k == "break.on") theme.break_on = yes(v);
         else if (k == "break.every") theme.break_every = std::clamp(atoi(v.c_str()), 5, 240);
@@ -362,7 +364,8 @@ inline bool save_theme() {
     else for (size_t i = 0; i < theme.wall_fx.size(); i++) o << (i ? "," : "") << theme.wall_fx[i];
     o << "   # all | none | comma list\n"
       << "wallpaper.transition_ms = " << theme.wall_fx_ms << "\n"
-      << "wallpaper.slideshow = " << theme.slideshow_min << "   # minutes between still wallpapers, 0 = off\n\n"
+      << "wallpaper.slideshow = " << theme.slideshow_min << "   # minutes between still wallpapers, 0 = off\n"
+      << "wallpaper.picker = " << theme.picker << "   # Mod+T: grid | strip | fan\n\n"
       << "break.on = " << (theme.break_on ? "true" : "false") << "   # break reminders\n"
       << "break.every = " << theme.break_every << "   # minutes of screen time between breaks\n"
       << "break.length = " << theme.break_len << "   # seconds\n"

@@ -80,7 +80,9 @@ struct Strings {
     std::string fx_all = "All", fx_none = "None", fx_pick = "Use", ms_fmt = "%.1f s";
     std::string fx_names[WALL_FX_COUNT] = {"Fade", "Slide left", "Slide right", "Slide up", "Slide down", "Circle", "Zoom in", "Blinds",
                                            "Blinds across", "Wipe right", "Wipe down", "Doors", "Diamond", "Clock", "Checker", "Dissolve",
-                                           "Zoom out", "Cover left", "Cover up"};
+                                           "Zoom out", "Cover left", "Cover up", "Dust", "Tilt away", "Slices"};
+    std::string picker = "Picker (Mod+T)", picker_desc = "Grid, a strip of cards, or a fan of slices";
+    std::string picker_opts[3] = {"Grid", "Strip", "Fan"}, picker_keys[3] = {"grid", "strip", "fan"};
     std::string game_card = "Game mode", game_profile = "Power profile", game_dnd = "Do Not Disturb", game_dnd_desc = "Silence notifications";
     std::string game_hide = "Hide the bar", game_pause = "Pause idle lock", game_pause_desc = "No lock or screen-off while playing";
     std::string game_toggle = "Game mode now", game_toggle_desc = "Mod+Shift+G, or the 󰊴 bar item", game_switch = "Switch";
@@ -913,7 +915,7 @@ double preview(double y, cairo_surface_t* img) {
 
 void page_wallpaper() {
     double pw = cx1 - cx0 - 2 * cfg.row_pad;
-    double t = card(txt.wall_card, 2, 0, cfg.preview_h + cfg.row_pad);
+    double t = card(txt.wall_card, 3, 0, cfg.preview_h + cfg.row_pad);
     if (!wall_preview || cairo_image_surface_get_width(wall_preview) != int(pw * S)) read_wallpaper(int(pw * S), int(cfg.preview_h * S));
     double y = preview(t, wall_preview);
     double r = label(y, wall_path.empty() ? txt.no_wall : fs::path(wall_live.empty() ? wall_path : wall_live.substr(wall_live.find(':') + 1)).filename().string());
@@ -927,6 +929,11 @@ void page_wallpaper() {
         commit();
         niri_spawn({"pkill", "-USR2", "-x", "nwall"});  // nwall starts, changes or stops its timer
     });
+    y += cfg.row_h;  // the picker's look (wallpaper.picker)
+    r = label(y, txt.picker, txt.picker_desc);
+    int pk = 0;
+    for (int i = 0; i < 3; i++) if (theme.picker == txt.picker_keys[i]) pk = i;
+    segmented(r, y, std::vector<std::string>(txt.picker_opts, txt.picker_opts + 3), pk, [](int i) { theme.picker = txt.picker_keys[i]; commit(); });
 
     // lock screen: the desktop's still, or an own image picked in `nwall pick lock`
     t = card(txt.lock_wall_card, 2, 0, cfg.preview_h + cfg.row_pad);

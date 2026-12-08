@@ -56,6 +56,7 @@ struct Strings {
     std::string empty_scenes = "No interactive wallpapers yet";
     std::string tabs[3] = {"Static", "Live", "Interactive"}, live_off = "Live wallpapers are off in Settings > Wallpaper", sep = "  ·  ";
     std::string slideshow = "󰒝 Slideshow", slide_opts[5] = {"Off", "5m", "15m", "30m", "1h"};  // picker footer, Static tab
+    std::string of_fmt = "of %d";  // fan: under the position on its hub
 } txt;
 
 struct Config {
@@ -67,6 +68,9 @@ struct Config {
     std::string posters = "nwall/posters";  // under $XDG_CACHE_HOME: one still frame per video
     std::string state = "nwall";         // under $XDG_STATE_HOME, holds "current" (nlock reads it)
     std::string thumbs = "nwall/thumbs"; // under $XDG_CACHE_HOME
+    std::string mids = "nwall/mid";      // under $XDG_CACHE_HOME: mid-size copies for the strip's cards and the fan's slices
+    std::string colours = "nwall/colours";  // under $XDG_CACHE_HOME: each wallpaper's main colour (thumbnail name, bucket)
+    int mid_w = 800, mid_h = 450;
     double title_pt = 12, name_pt = 9;
     int cols = 4, rows = 3;
     int thumb_w = 240, thumb_h = 135;
@@ -86,17 +90,41 @@ struct Config {
     int checker = 16, dissolve_cols = 32, dissolve_rows = 18;  // cell grids of those transitions
     double zoom_from = 0.08;  // zoom transition: the new picture starts this much bigger
     int blinds = 12;          // blinds transition: strip count
+    // dust: the old picture breaks into blocks that blow up and away in a left-to-right sweep
+    int dust_block = 8;                 // block size, px
+    double dust_sweep = 0.55, dust_life = 0.45;  // a block starts within the first `sweep` of the time, then flies for `life`
+    double dust_rise = 0.45, dust_drift = 0.22, dust_jitter = 0.12;  // how far (of the screen) up / right, start spread
+    // tilt: the old picture swings away round its left edge
+    double tilt_focal = 1.4, tilt_shade = 0.45;  // perspective depth (of the width); how much it darkens as it turns
+    // slices: angled strips of the new picture slide in one after another
+    int slices = 6;
+    double slice_slant = 0.3, slice_stagger = 0.08;  // lean (of the height); each strip starts this much later
     int sel_w = 2, line_w = 1, mark = 8;  // selection border, panel border, current-wallpaper dot
     double tab_pt = 10;
     int slide_min[5] = {0, 5, 15, 30, 60};  // minutes behind txt.slide_opts
     int slide_gap = 10;                      // between the slideshow label and its choices
     int tab_pad = 12, tab_h = 26, tab_radius = 8;
+    // strip and fan (theme wallpaper.picker): full screen, the choice eases into place
+    int move_ms = 260;                   // the strip / fan following the choice
+    double strip_card = 0.36, strip_sliver = 0.16;  // card width of the screen, sliver width of the card
+    int strip_gap = 10, strip_radius = 16, strip_bar_gap = 18, strip_name_gap = 14;
+    double strip_edge = 1.5, strip_edge_alpha = 0.85;  // the chosen card's light edge
+    double fan_main = 36, fan_side = 12, fan_decay = 0.82;  // degrees: the chosen slice, its neighbours, shrinking outwards
+    int fan_counter_r = 34, fan_hub_in = 46;  // the hub's counter, its centre this far in from the right edge
+    double fan_dim = 0.35, fan_line = 2;      // slices away from the chosen one darken; the lines between them
+    int scroll_px = 60;                       // touchpad travel per step
+    int wrap_min = 12;                        // this many or more: the strip / fan go round (no end)
+    // colour filter: dots in the bar, a wallpaper shows when its main colour's dot is on (none on: all show)
+    int dot_r = 6, dot_gap = 8;
+    uint32_t dot_colours[9] = {0xf7768e, 0xff9e64, 0xe0af68, 0x9ece6a, 0x7dcfff, 0x7aa2f7, 0xbb9af7, 0xff79c6, 0x8a8a8a};
+    double hue_edges[8] = {15, 45, 70, 160, 200, 255, 290, 345};  // red | orange | yellow | green | cyan | blue | purple | pink
 } cfg;
 
 // Sizes that hold text grow with font.scale above 100 % (common/font.hpp).
 void fit_sizes() {
     static const Config d = cfg;
-    grow_sizes({{&cfg.header_h, d.header_h}, {&cfg.footer_h, d.footer_h}, {&cfg.tab_pad, d.tab_pad}, {&cfg.tab_h, d.tab_h}});
+    grow_sizes({{&cfg.header_h, d.header_h}, {&cfg.footer_h, d.footer_h}, {&cfg.tab_pad, d.tab_pad}, {&cfg.tab_h, d.tab_h},
+                {&cfg.fan_counter_r, d.fan_counter_r}, {&cfg.fan_hub_in, d.fan_hub_in}});
 }
 
 // ── shared helpers ───────────────────────────────────────────────────────────
@@ -365,7 +393,7 @@ uint32_t vivid_accent(cairo_surface_t* img, bool light) {
 
 // same order as wall_transitions[] in theme.hpp
 enum Fx { FX_FADE, FX_SLIDE_L, FX_SLIDE_R, FX_SLIDE_U, FX_SLIDE_D, FX_CIRCLE, FX_ZOOM, FX_BLINDS, FX_BLINDS_H, FX_WIPE_R, FX_WIPE_D,
-          FX_DOORS, FX_DIAMOND, FX_CLOCK, FX_CHECKER, FX_DISSOLVE, FX_ZOOM_OUT, FX_COVER_L, FX_COVER_U, FX_COUNT };
+          FX_DOORS, FX_DIAMOND, FX_CLOCK, FX_CHECKER, FX_DISSOLVE, FX_ZOOM_OUT, FX_COVER_L, FX_COVER_U, FX_DUST, FX_TILT, FX_SLICES, FX_COUNT };
 static_assert(FX_COUNT == WALL_FX_COUNT);
 cairo_surface_t *anim_from, *anim_to;  // old and new picture at screen size, only while a transition runs
 Buf anim_buf[3];
@@ -395,6 +423,74 @@ int next_fx(int last) {
     for (int i = 0; i < FX_COUNT; i++) if (wall_fx_on(wall_transitions[i]) && (i != last || pool.empty())) pool.push_back(i);
     std::erase_if(pool, [&](int i) { return i == last && pool.size() > 1; });
     return pool.empty() ? -1 : pool[anim_rng() % pool.size()];
+}
+
+uint32_t mix(uint32_t a, uint32_t b, int t) {  // a over b at t / 256, opaque pixels
+    uint32_t rb = ((a & 0xff00ff) * t + (b & 0xff00ff) * (256 - t)) >> 8 & 0xff00ff;
+    uint32_t g = ((a & 0x00ff00) * t + (b & 0x00ff00) * (256 - t)) >> 8 & 0x00ff00;
+    return 0xff000000 | rb | g;
+}
+
+uint32_t hash32(uint32_t x) {  // a block's own random numbers, the same every frame
+    x ^= x >> 16; x *= 0x7feb352d; x ^= x >> 15; x *= 0x846ca68b; x ^= x >> 16;
+    return x;
+}
+
+// dust: every block of the old picture starts in a left-to-right sweep (a little random), then rises, drifts right
+// and fades over the new picture already painted underneath.
+void dust(cairo_t* cr, double e) {
+    cairo_surface_t* dst = cairo_get_target(cr);
+    cairo_surface_flush(dst);
+    cairo_surface_flush(anim_from);
+    uint32_t* d = (uint32_t*)cairo_image_surface_get_data(dst);
+    const uint32_t* s = (const uint32_t*)cairo_image_surface_get_data(anim_from);
+    int ds = cairo_image_surface_get_stride(dst) / 4, ss = cairo_image_surface_get_stride(anim_from) / 4, b = cfg.dust_block;
+    int dw = cairo_image_surface_get_width(dst), dh = cairo_image_surface_get_height(dst);
+    for (int by = 0; by < H; by += b)
+        for (int bx = 0; bx < W; bx += b) {
+            uint32_t h = hash32(uint32_t(by / b) * 65537u + uint32_t(bx / b));
+            double r1 = (h & 1023) / 1023.0, r2 = (h >> 10 & 1023) / 1023.0, r3 = (h >> 20 & 1023) / 1023.0;
+            double start = (double(bx) / W) * cfg.dust_sweep + r1 * cfg.dust_jitter;
+            double p = std::clamp((e - start) / cfg.dust_life, 0.0, 1.0);
+            if (p >= 1) continue;  // gone
+            int ox = int(p * p * W * cfg.dust_drift * (0.5 + r2)), oy = -int(p * p * H * cfg.dust_rise * (0.5 + r3));
+            int a = int((1 - p) * 256);
+            for (int y = by; y < std::min(by + b, H); y++) {
+                int ty = y + oy;
+                if (ty < 0 || ty >= dh) continue;
+                for (int x = bx; x < std::min(bx + b, W); x++) {
+                    int tx = x + ox;
+                    if (tx < dw) d[size_t(ty) * ds + tx] = a >= 256 ? s[size_t(y) * ss + x] : mix(s[size_t(y) * ss + x], d[size_t(ty) * ds + tx], a);
+                }
+            }
+        }
+    cairo_surface_mark_dirty(dst);
+}
+
+// tilt: the old picture turns away round its left edge, in perspective, darkening and fading over the new one.
+void tilt(cairo_t* cr, double e) {
+    cairo_surface_t* dst = cairo_get_target(cr);
+    cairo_surface_flush(dst);
+    cairo_surface_flush(anim_from);
+    uint32_t* d = (uint32_t*)cairo_image_surface_get_data(dst);
+    const uint32_t* s = (const uint32_t*)cairo_image_surface_get_data(anim_from);
+    int ds = cairo_image_surface_get_stride(dst) / 4, ss = cairo_image_surface_get_stride(anim_from) / 4;
+    double th = e * M_PI / 2, f = cfg.tilt_focal * W, cs = std::cos(th), sn = std::sin(th);
+    int fade = int((1 - e) * 256), shade = int((1 - cfg.tilt_shade * sn) * 256);
+    int last = -1;
+    for (int x = 0; x < W; x++) {  // source column x lands at X, its height scaled by k
+        double k = f / (f + x * sn);
+        int X = int(x * cs * k);
+        if (X == last || X >= W) continue;  // columns squeezed together: the first one shows
+        last = X;
+        int hh = int(H * k), y0 = (H - hh) / 2;
+        for (int y = std::max(0, y0); y < std::min(H, y0 + hh); y++) {
+            uint32_t px = s[size_t((y - y0) * H / std::max(1, hh)) * ss + x];
+            px = mix(px, 0xff000000, shade);
+            d[size_t(y) * ds + X] = mix(px, d[size_t(y) * ds + X], fade);
+        }
+    }
+    cairo_surface_mark_dirty(dst);
 }
 
 // The transition at progress e (0 = old picture, 1 = new one).
@@ -432,6 +528,26 @@ void compose(cairo_t* cr, int fx, double e) {
         break;
     }
     case FX_COVER_L: paint(anim_from, 0, 0, 1); paint(anim_to, (1 - e) * W, 0, 1); break;  // slides in over the old one
+    case FX_DUST: paint(anim_to, 0, 0, 1); dust(cr, e); break;
+    case FX_TILT: paint(anim_to, 0, 0, 1); tilt(cr, e); break;
+    case FX_SLICES: {
+        paint(anim_from, 0, 0, 1);
+        double sw = double(W) / cfg.slices, lean = cfg.slice_slant * H, span = 1 - (cfg.slices - 1) * cfg.slice_stagger;
+        for (int i = 0; i < cfg.slices; i++) {
+            double p = std::clamp((e - i * cfg.slice_stagger) / span, 0.0, 1.0);
+            if (p <= 0) continue;
+            double q = 1 - std::pow(1 - p, 3), x0 = i * sw - lean / 2, x1 = x0 + sw + 1;  // a parallelogram, a pixel of overlap
+            cairo_move_to(cr, x0 + lean, 0);
+            cairo_line_to(cr, x1 + lean, 0);
+            cairo_line_to(cr, x1, H);
+            cairo_line_to(cr, x0, H);
+            cairo_close_path(cr);
+            cairo_clip(cr);
+            paint(anim_to, (1 - q) * W * 0.5, 0, std::min(1.0, p * 2));
+            cairo_reset_clip(cr);
+        }
+        break;
+    }
     case FX_COVER_U: paint(anim_from, 0, 0, 1); paint(anim_to, 0, (1 - e) * H, 1); break;
     default: {  // the rest reveal the new picture through a growing shape
         paint(anim_from, 0, 0, 1);
@@ -755,6 +871,13 @@ int daemon_main() {
 std::vector<std::string> imgs, lists[3];  // imgs: the open tab's list (0 static, 1 live, 2 interactive)
 std::map<std::string, cairo_surface_t*> thumbs;  // by item, kept across tabs; nullptr = unreadable
 int sel, scroll, grid_y0, tab;
+int style;  // 0 grid, 1 strip, 2 fan (theme wallpaper.picker); the lock picker is always the grid
+double pos, pos_from;  // strip / fan: where they show the choice (glides to sel)
+int64_t now_ms();
+void move_sel(int d);
+double shown_pos();
+bool gliding();
+void open_tab(int t);
 double tab_x[4], tab_y0;  // tab edges in the header, for clicks
 double slide_x[6], slide_y0 = -1;  // slideshow choices in the footer (Static tab), for clicks
 bool lock_pick;           // `nwall pick lock` / `nwall pick scene`: still images only, the choice goes to theme.conf
@@ -779,6 +902,21 @@ std::string thumb_file(const std::string& p) {
 // `nwall thumbs`: makes the thumbnails the picker asks for on stdin (one path a line), newest request first (what is
 // on screen now), and answers each path on stdout when its file is ready. A picture takes 0.1-0.25 s, a video's
 // poster ~0.3 s: off the picker's thread it stays responsive. It finishes what was asked even if the picker closed.
+std::string mid_file(const std::string& p) {  // same key as the thumbnail, its own folder
+    return cache_home() + "/" + cfg.mids + "/" + fs::path(thumb_file(p)).stem().string() + ".jpg";
+}
+
+void make_mid(const std::string& p) {
+    std::string mf = mid_file(p), src = has_ext(p, cfg.live_exts) || is_scene(p) ? poster_for(p) : p;
+    if (fs::exists(mf) || src.empty()) return;
+    cairo_surface_t* s = to_cover(load_image(src, cfg.mid_w), cfg.mid_w, cfg.mid_h);
+    if (!s) return;
+    std::error_code ec;
+    fs::create_directories(fs::path(mf).parent_path(), ec);
+    save_jpeg(s, mf);  // shortcut: cache never shrinks, ~60 KB per wallpaper
+    cairo_surface_destroy(s);
+}
+
 void make_thumb(const std::string& p) {
     std::string tf = thumb_file(p), src = has_ext(p, cfg.live_exts) || is_scene(p) ? poster_for(p) : p;
     if (fs::exists(tf) || src.empty()) return;
@@ -807,21 +945,25 @@ int thumbs_main() {
             continue;
         }
         if (todo.empty()) { if (open) continue; return 0; }
-        std::string path = todo.back();
+        std::string path = todo.back();  // "m<TAB>file": its mid-size copy; else its thumbnail
         todo.pop_back();
-        make_thumb(path);
+        if (path.rfind("m\t", 0) == 0) make_mid(path.substr(2));
+        else make_thumb(path);
         path += "\n";
         (void)!write(1, path.data(), path.size());
     }
 }
 
+std::map<std::string, cairo_surface_t*> mids;  // by file: mid-size copies (strip, fan), nullptr = unreadable
+unsigned colour_mask;                          // colour dots on (bit per bucket); 0 = every colour
+void refilter();
 int worker_in = -1, worker_out = -1;  // pipes to and from `nwall thumbs`, started at the first missing thumbnail
 std::set<std::string> asked;          // sent to it, no answer yet
 std::string worker_buf;
 
 bool previewing;  // --preview: show what is cached, start no worker
 
-void ask_thumb(const std::string& p) {
+void ask_thumb(const std::string& p) {  // a request line: a file (its thumbnail) or "m<TAB>file" (its mid-size copy)
     if (previewing || asked.count(p)) return;
     if (worker_in < 0) {
         int in[2], out[2];
@@ -860,7 +1002,9 @@ void worker_answer() {  // thumbnails that are ready: load them and redraw
     for (size_t nl; (nl = worker_buf.find('\n')) != std::string::npos; worker_buf.erase(0, nl + 1)) {
         std::string p = worker_buf.substr(0, nl);
         asked.erase(p);
-        thumbs[p] = load_image(thumb_file(p));  // nullptr: unreadable, shown as an empty tile
+        if (p.rfind("m\t", 0) == 0) mids[p.substr(2)] = load_image(mid_file(p.substr(2)));
+        else thumbs[p] = load_image(thumb_file(p));  // nullptr: unreadable, shown as an empty tile
+        if (colour_mask && p.rfind("m\t", 0) != 0) refilter();  // its colour is known now
         dirty = true;
     }
 }
@@ -874,18 +1018,69 @@ cairo_surface_t* thumb_for(int i) {
     return nullptr;
 }
 
+cairo_surface_t* mid_for(int i) {  // mid-size copy when ready; the thumbnail meanwhile
+    const std::string& p = imgs[i];
+    if (auto it = mids.find(p); it != mids.end() && it->second) return it->second;
+    if (!mids.count(p)) {
+        if (cairo_surface_t* s = load_image(mid_file(p))) return mids[p] = s;
+        ask_thumb("m\t" + p);
+    }
+    return thumb_for(i);
+}
+
+// Main colour: vivid_accent()'s hue in one of 8 buckets, 8 = no vivid colour (greys). From the thumbnail, cached.
+int colour_bucket(uint32_t rgb) {
+    if (!rgb) return 8;
+    double h, s, v;
+    rgb_hsv((rgb >> 16 & 255) / 255.0, (rgb >> 8 & 255) / 255.0, (rgb & 255) / 255.0, h, s, v);
+    for (int b = 0; b < 8; b++) if (h < cfg.hue_edges[b]) return b;
+    return 0;  // past pink: red again
+}
+
+std::map<std::string, int> colour_cache;  // thumbnail name -> bucket
+bool colours_read;
+int colour_of(const std::string& p) {  // -1: not known yet (its thumbnail is being made)
+    std::string key = fs::path(thumb_file(p)).filename();
+    std::string file = cache_home() + "/" + cfg.colours;
+    if (!colours_read) {
+        colours_read = true;
+        std::ifstream f(file);
+        std::string k;
+        for (int b; f >> k >> b;) colour_cache[k] = b;
+    }
+    if (auto it = colour_cache.find(key); it != colour_cache.end()) return it->second;
+    cairo_surface_t* t = thumbs.count(p) ? thumbs[p] : (thumbs[p] = load_image(thumb_file(p)));
+    if (!t) { thumbs.erase(p); ask_thumb(p); return -1; }
+    int b = colour_bucket(vivid_accent(t, false));
+    colour_cache[key] = b;
+    std::error_code ec;
+    fs::create_directories(fs::path(file).parent_path(), ec);
+    std::ofstream(file, std::ios::app) << key << " " << b << "\n";
+    return b;
+}
+
 int panel_w() { return 2 * cfg.pad + cfg.cols * cfg.thumb_w + (cfg.cols - 1) * cfg.gap; }
 int panel_h() { return 2 * cfg.pad + cfg.header_h + cfg.rows * cfg.thumb_h + (cfg.rows - 1) * cfg.gap + cfg.footer_h; }
 
 Buf pbufs[2];
 
 // The picker into cr: its buffer, or a --preview PNG.
+void paint_strip(cairo_t* cr, PangoLayout* L);
+void paint_fan(cairo_t* cr, PangoLayout* L);
 void paint_picker(cairo_t* cr) {
     cairo_scale(cr, S, S);
     cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
     cairo_set_source_rgba(cr, 0, 0, 0, 0);
     cairo_paint(cr);
     cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+    if (style) {  // strip / fan: full screen
+        PangoLayout* L = pango_cairo_create_layout(cr);
+        pango_layout_set_ellipsize(L, PANGO_ELLIPSIZE_MIDDLE);
+        if (style == 1) paint_strip(cr, L);
+        else paint_fan(cr, L);
+        g_object_unref(L);
+        return;
+    }
     double lw = cfg.line_w;
     round_rect(cr, lw / 2, lw / 2, W - lw, H - lw, cfg.radius);
     rgb(cr, pal.surface);
@@ -1001,6 +1196,253 @@ void paint_picker(cairo_t* cr) {
     g_object_unref(L);
 }
 
+// ── strip and fan ──
+struct ItemHit { double x0, y0, x1, y1; int i; };
+std::vector<ItemHit> item_hits;  // strip: card / slivers
+double dot_x[10], dot_y0 = -1;   // the colour dots, for clicks
+double fan_hx, fan_hy;            // fan: its hub
+
+// The strip's geometry for an item d away from the choice (d fractional while it glides): its width, and its
+// centre's distance from the screen's middle. Widths ease from the card to a sliver over the first step.
+int item_at(int k) {  // position k (any integer while the strip / fan go round) to an index, -1 past an end
+    int n = int(imgs.size());
+    if (n >= cfg.wrap_min) return (k % n + n) % n;
+    return k >= 0 && k < n ? k : -1;
+}
+double strip_w(double d, double cw, double sw) { return cw - (cw - sw) * std::min(std::fabs(d), 1.0); }
+double strip_x(double d, double cw, double sw, double g) {
+    double a = std::fabs(d), v = a <= 1 ? (cw + g) * a - (cw - sw) * a * a / 2 : (cw + sw) / 2 + g + (sw + g) * (a - 1);
+    return d < 0 ? -v : v;
+}
+// The fan's: a slice's angle (radians) and its middle's angle from straight left.
+double fan_a(double d) {
+    double a = std::fabs(d), m = cfg.fan_main * M_PI / 180, n = cfg.fan_side * M_PI / 180;
+    return a <= 1 ? m - (m - n) * a : n * std::pow(cfg.fan_decay, a - 1);
+}
+double fan_mid(double d) {
+    double a = std::fabs(d), m = cfg.fan_main * M_PI / 180, n = cfg.fan_side * M_PI / 180, k = cfg.fan_decay;
+    double v = a <= 1 ? m * a - (m - n) * a * a / 2 : (m + n) / 2 + n * (std::pow(k, a - 1) - 1) / std::log(k);
+    return d < 0 ? -v : v;
+}
+
+void cover(cairo_t* cr, cairo_surface_t* img, double cx, double cy, double w, double h) {  // img fills w x h round (cx, cy)
+    if (!img) { rgb(cr, pal.border); cairo_paint(cr); return; }
+    double iw = cairo_image_surface_get_width(img), ih = cairo_image_surface_get_height(img), k = std::max(w / iw, h / ih);
+    cairo_save(cr);
+    cairo_translate(cr, cx - iw * k / 2, cy - ih * k / 2);
+    cairo_scale(cr, k, k);
+    cairo_set_source_surface(cr, img, 0, 0);
+    cairo_pattern_set_filter(cairo_get_source(cr), gliding() ? CAIRO_FILTER_FAST : CAIRO_FILTER_GOOD);  // cheap while moving
+    cairo_paint(cr);
+    cairo_restore(cr);
+}
+
+// The bar both looks share, centred on cx at y: the tabs (the open one filled), then the colour dots.
+double paint_bar(cairo_t* cr, PangoLayout* L, double cx, double y) {
+    int tw, th;
+    set_font(L, cfg.tab_pt, true);
+    double tws[3], tabs_w = 0;
+    for (int t = 0; t < ntabs; t++) {
+        pango_layout_set_text(L, (txt.tabs[t] + "  " + std::to_string(lists[t].size())).c_str(), -1);
+        pango_layout_get_pixel_size(L, &tw, &th);
+        tws[t] = tw + 2 * cfg.tab_pad;
+        tabs_w += tws[t];
+    }
+    double h = cfg.tab_h + 2 * cfg.dot_gap / 2.0, dots_w = 9 * 2 * cfg.dot_r + 8 * cfg.dot_gap;
+    double w = tabs_w + 3 * cfg.tab_pad + dots_w, x0 = cx - w / 2;
+    round_rect(cr, x0, y, w, h, h / 2);
+    rgb(cr, pal.surface);
+    cairo_fill_preserve(cr);
+    rgb(cr, pal.border);
+    cairo_set_line_width(cr, cfg.line_w);
+    cairo_stroke(cr);
+    tab_y0 = y + (h - cfg.tab_h) / 2;
+    tab_x[0] = x0 + cfg.tab_pad / 2.0;
+    for (int t = 0; t < ntabs; t++) {
+        tab_x[t + 1] = tab_x[t] + tws[t];
+        if (t == tab) { round_rect(cr, tab_x[t], tab_y0, tws[t], cfg.tab_h, cfg.tab_h / 2.0); rgb(cr, pal.accent); cairo_fill(cr); }
+        pango_layout_set_text(L, (txt.tabs[t] + "  " + std::to_string(lists[t].size())).c_str(), -1);
+        pango_layout_get_pixel_size(L, &tw, &th);
+        rgb(cr, t == tab ? pal.surface : pal.muted);
+        cairo_move_to(cr, tab_x[t] + cfg.tab_pad, tab_y0 + (cfg.tab_h - th) / 2.0);
+        pango_cairo_show_layout(cr, L);
+    }
+    dot_y0 = y;
+    double dx = tab_x[ntabs] + 2 * cfg.tab_pad - cfg.tab_pad / 2.0, cy = y + h / 2;
+    for (int b = 0; b < 9; b++, dx += 2 * cfg.dot_r + cfg.dot_gap) {
+        dot_x[b] = dx;
+        cairo_new_path(cr);
+        cairo_arc(cr, dx + cfg.dot_r, cy, cfg.dot_r, 0, 2 * M_PI);
+        rgb(cr, cfg.dot_colours[b]);
+        cairo_fill(cr);
+        if (colour_mask >> b & 1) {  // on: a ring round it
+            cairo_arc(cr, dx + cfg.dot_r, cy, cfg.dot_r + 3, 0, 2 * M_PI);
+            rgb(cr, pal.text);
+            cairo_set_line_width(cr, 1.5);
+            cairo_stroke(cr);
+        }
+    }
+    dot_x[9] = dx;
+    return h;
+}
+
+void paint_name(cairo_t* cr, PangoLayout* L, double cx, double y, double maxw) {  // the chosen file's name, centred
+    if (sel >= int(imgs.size())) return;
+    set_font(L, cfg.name_pt);
+    pango_layout_set_width(L, int(maxw * PANGO_SCALE));
+    pango_layout_set_text(L, display_name(imgs[sel]).c_str(), -1);
+    int tw, th;
+    pango_layout_get_pixel_size(L, &tw, &th);
+    double pw = tw + 2 * cfg.tab_pad, ph = th + cfg.tab_pad / 2.0;  // a pill behind it: readable on any desktop
+    round_rect(cr, cx - pw / 2, y - cfg.tab_pad / 4.0, pw, ph, ph / 2);
+    rgb(cr, pal.surface);
+    cairo_fill(cr);
+    rgb(cr, pal.text);
+    cairo_move_to(cr, cx - tw / 2.0, y);
+    pango_cairo_show_layout(cr, L);
+    pango_layout_set_width(L, -1);
+}
+
+void paint_empty(cairo_t* cr, PangoLayout* L) {
+    set_font(L, cfg.name_pt);
+    pango_layout_set_text(L, (tab == 2 ? txt.empty_scenes : tab ? txt.empty_live : txt.empty).c_str(), -1);
+    int tw, th;
+    pango_layout_get_pixel_size(L, &tw, &th);
+    rgb(cr, pal.muted);
+    cairo_move_to(cr, (W - tw) / 2.0, (H - th) / 2.0);
+    pango_cairo_show_layout(cr, L);
+}
+
+// Strip: the chosen wallpaper as a big card in the middle, the rest as slivers out to both edges, over the desktop.
+void paint_strip(cairo_t* cr, PangoLayout* L) {
+    double cw = W * cfg.strip_card, ch = cw * 9 / 16, sw = cw * cfg.strip_sliver, g = cfg.strip_gap, y0 = (H - ch) / 2.0;
+    item_hits.clear();
+    double bar_h = cfg.tab_h + cfg.dot_gap;
+    paint_bar(cr, L, W / 2.0, y0 - cfg.strip_bar_gap - bar_h);
+    if (imgs.empty()) { paint_empty(cr, L); return; }
+    double ps = shown_pos();
+    int reach = int(W / 2 / (sw + g)) + 2;
+    for (int k = int(std::floor(ps)) - reach; k <= int(std::ceil(ps)) + reach; k++) {
+        int i = item_at(k);
+        if (i < 0) continue;
+        double d = k - ps, w = strip_w(d, cw, sw), cx = W / 2.0 + strip_x(d, cw, sw, g), x0 = cx - w / 2;
+        if (x0 > W || x0 + w < 0) continue;
+        cairo_save(cr);
+        round_rect(cr, x0, y0, w, ch, cfg.strip_radius);
+        cairo_clip(cr);
+        cover(cr, mid_for(i), cx, y0 + ch / 2, ch * 16 / 9, ch);  // slivers: the middle of the picture
+        cairo_restore(cr);
+        bool cur = tab ? imgs[i] == current_live : current_live.empty() && imgs[i] == current;
+        if (cur) {
+            rgb(cr, pal.accent);
+            cairo_new_path(cr);
+            cairo_arc(cr, x0 + w - 2 * cfg.mark, y0 + 2 * cfg.mark, cfg.mark / 2.0, 0, 2 * M_PI);
+            cairo_fill(cr);
+        }
+        if (std::fabs(d) < 0.5) {  // the card: a light hairline edge
+            round_rect(cr, x0, y0, w, ch, cfg.strip_radius);
+            cairo_set_source_rgba(cr, (pal.text >> 16 & 255) / 255.0, (pal.text >> 8 & 255) / 255.0, (pal.text & 255) / 255.0, cfg.strip_edge_alpha);
+            cairo_set_line_width(cr, cfg.strip_edge);
+            cairo_stroke(cr);
+        }
+        item_hits.push_back({x0, y0, x0 + w, y0 + ch, i});
+    }
+    paint_name(cr, L, W / 2.0, y0 + ch + cfg.strip_name_gap, cw);
+}
+
+// Fan: slices from a hub at the right edge, the chosen one wide in the middle; a counter on the hub.
+void paint_fan(cairo_t* cr, PangoLayout* L) {
+    rgb(cr, pal.background);
+    cairo_paint(cr);
+    item_hits.clear();
+    fan_hx = W - cfg.fan_hub_in;
+    fan_hy = H / 2.0;
+    double R = std::hypot(W, H) * 1.2, ps = shown_pos();
+    if (!imgs.empty()) {
+        for (int k = int(std::floor(ps)) - 24; k <= int(std::ceil(ps)) + 24; k++) {
+            int i = item_at(k);
+            if (i < 0) continue;
+            double d = k - ps, mid = fan_mid(d), a = fan_a(d);
+            if (std::fabs(mid) - a / 2 > M_PI / 2) continue;  // pointing off the screen to the right
+            double a0 = M_PI + mid - a / 2, a1 = M_PI + mid + a / 2;
+            cairo_save(cr);
+            cairo_move_to(cr, fan_hx, fan_hy);
+            cairo_arc(cr, fan_hx, fan_hy, R, a0, a1);
+            cairo_close_path(cr);
+            cairo_clip(cr);
+            cover(cr, mid_for(i), W / 2.0, H / 2.0, W, H);
+            double dim = cfg.fan_dim * std::min(std::fabs(d), 1.0);  // the chosen one bright, the rest a little darker
+            if (dim > 0) { cairo_set_source_rgba(cr, 0, 0, 0, dim); cairo_paint(cr); }
+            cairo_restore(cr);
+            cairo_move_to(cr, fan_hx, fan_hy);  // the line along its upper edge
+            cairo_line_to(cr, fan_hx + R * std::cos(a0), fan_hy + R * std::sin(a0));
+            rgb(cr, pal.background);
+            cairo_set_line_width(cr, cfg.fan_line);
+            cairo_stroke(cr);
+        }
+    } else paint_empty(cr, L);
+    paint_bar(cr, L, W / 2.0, cfg.pad);
+    // the hub: where you are, of how many
+    cairo_new_path(cr);
+    cairo_arc(cr, fan_hx, fan_hy, cfg.fan_counter_r, 0, 2 * M_PI);
+    rgb(cr, pal.surface);
+    cairo_fill_preserve(cr);
+    rgb(cr, pal.border);
+    cairo_set_line_width(cr, cfg.line_w);
+    cairo_stroke(cr);
+    int tw, th, sw2, sh;
+    set_font(L, cfg.title_pt, true);
+    pango_layout_set_text(L, std::to_string(imgs.empty() ? 0 : sel + 1).c_str(), -1);
+    pango_layout_get_pixel_size(L, &tw, &th);
+    char of[32];
+    snprintf(of, sizeof of, txt.of_fmt.c_str(), int(imgs.size()));
+    PangoLayout* L2 = pango_cairo_create_layout(cr);
+    set_font(L2, cfg.name_pt * 0.85);
+    pango_layout_set_text(L2, of, -1);
+    pango_layout_get_pixel_size(L2, &sw2, &sh);
+    double ty = fan_hy - (th + sh) / 2.0;
+    rgb(cr, pal.text);
+    cairo_move_to(cr, fan_hx - tw / 2.0, ty);
+    pango_cairo_show_layout(cr, L);
+    rgb(cr, pal.muted);
+    cairo_move_to(cr, fan_hx - sw2 / 2.0, ty + th);
+    pango_cairo_show_layout(cr, L2);
+    g_object_unref(L2);
+    paint_name(cr, L, W / 2.0, H - cfg.pad - cfg.footer_h, W / 2.0);
+}
+
+int fan_hit(double x, double y) {  // the slice under (x, y)
+    double ang = std::atan2(y - fan_hy, x - fan_hx), rel = std::remainder(ang - M_PI, 2 * M_PI), ps = shown_pos();
+    for (int k = int(std::floor(ps)) - 24; k <= int(std::ceil(ps)) + 24; k++) {
+        double d = k - ps;
+        if (item_at(k) >= 0 && std::fabs(rel - fan_mid(d)) <= fan_a(d) / 2) return item_at(k);
+    }
+    return -1;
+}
+
+int look_hit(double x, double y) {  // strip / fan: the item under the pointer, -1 none
+    if (style == 2) return fan_hit(x, y);
+    for (auto& h : item_hits) if (x >= h.x0 && x <= h.x1 && y >= h.y0 && y <= h.y1) return h.i;
+    return -1;
+}
+
+bool bar_click(double x, double y) {  // tabs and colour dots of the strip / fan bar
+    if (dot_y0 < 0 || y < dot_y0 || y > dot_y0 + cfg.tab_h + cfg.dot_gap) return false;
+    if (x >= tab_x[0] && x <= tab_x[ntabs]) {
+        int t = 0;
+        while (t < ntabs - 1 && x > tab_x[t + 1]) t++;
+        open_tab(t);
+        return true;
+    }
+    for (int b = 0; b < 9; b++)
+        if (x >= dot_x[b] - 2 && x <= dot_x[b] + 2 * cfg.dot_r + 2) {
+            colour_mask ^= 1u << b;
+            refilter();
+            return true;
+        }
+    return x >= tab_x[0] && x <= dot_x[9];
+}
+
 void draw_picker() {
     dirty = false;
     Buf* b = nullptr;
@@ -1013,27 +1455,58 @@ void draw_picker() {
     paint_picker(cr);
     cairo_destroy(cr);
     cairo_surface_destroy(cs);
+    if (style && gliding()) {
+        static const wl_callback_listener lis = {.done = [](void*, wl_callback* cb, uint32_t) { wl_callback_destroy(cb); dirty = true; }};
+        wl_callback_add_listener(wl_surface_frame(surf), &lis, nullptr);
+    }
     wl_surface_attach(surf, b->b, 0, 0);
     wl_surface_damage_buffer(surf, 0, 0, BW, BH);
     wl_surface_commit(surf);
     b->busy = true;
 }
 
+int64_t pos_t0;  // strip / fan: the glide's start
+double shown_pos() {
+    double t = std::clamp((now_ms() - pos_t0) / double(cfg.move_ms), 0.0, 1.0);
+    return pos_from + (sel - pos_from) * (1 - std::pow(1 - t, 5));
+}
+bool gliding() { return now_ms() - pos_t0 < cfg.move_ms && shown_pos() != sel; }
+
 void move_sel(int d) {
     if (imgs.empty()) return;
-    sel = std::clamp(sel + d, 0, int(imgs.size()) - 1);
+    pos_from = shown_pos();
+    pos_t0 = now_ms();
+    int n = int(imgs.size());
+    if (style && n >= cfg.wrap_min && std::abs(d) < n) {  // round the end: the glide carries on across the seam
+        int t = sel + d, w = (t % n + n) % n;
+        pos_from += w - t;
+        sel = w;
+    } else sel = std::clamp(sel + d, 0, n - 1);
     int row = sel / cfg.cols;
     if (row < scroll) scroll = row;
     if (row >= scroll + cfg.rows) scroll = row - cfg.rows + 1;
     dirty = true;
 }
 
+void refilter() {  // imgs = the open tab's list, through the colour dots; the choice stays on its file when it can
+    std::string was = sel < int(imgs.size()) ? imgs[sel] : "";
+    imgs.clear();
+    for (auto& p : lists[tab]) if (!colour_mask || (colour_of(p) >= 0 && colour_mask >> colour_of(p) & 1)) imgs.push_back(p);
+    auto it = std::find(imgs.begin(), imgs.end(), was);
+    sel = it == imgs.end() ? std::min(sel, std::max(0, int(imgs.size()) - 1)) : int(it - imgs.begin());
+    pos = pos_from = sel;
+    scroll = std::max(0, sel / cfg.cols - cfg.rows + 1);
+    dirty = true;
+}
+
 void open_tab(int t) {
     tab = t;
-    imgs = lists[t];
+    imgs.clear();
     sel = scroll = 0;
+    refilter();
     const std::string& cur = t ? current_live : current;
     if (auto it = std::find(imgs.begin(), imgs.end(), cur); it != imgs.end()) move_sel(int(it - imgs.begin()));
+    pos = pos_from = sel;  // opens in place, no glide
     dirty = true;
 }
 
@@ -1070,10 +1543,10 @@ void handle_key(uint32_t code) {
     case XKB_KEY_ISO_Left_Tab: open_tab((tab + ntabs - 1) % ntabs); break;
     case XKB_KEY_Left: case XKB_KEY_h: move_sel(-1); break;
     case XKB_KEY_Right: case XKB_KEY_l: move_sel(1); break;
-    case XKB_KEY_Up: case XKB_KEY_k: move_sel(-cfg.cols); break;
-    case XKB_KEY_Down: case XKB_KEY_j: move_sel(cfg.cols); break;
-    case XKB_KEY_Page_Up: move_sel(-cfg.cols * cfg.rows); break;
-    case XKB_KEY_Page_Down: move_sel(cfg.cols * cfg.rows); break;
+    case XKB_KEY_Up: case XKB_KEY_k: move_sel(style ? -1 : -cfg.cols); break;
+    case XKB_KEY_Down: case XKB_KEY_j: move_sel(style ? 1 : cfg.cols); break;
+    case XKB_KEY_Page_Up: move_sel(style ? -5 : -cfg.cols * cfg.rows); break;
+    case XKB_KEY_Page_Down: move_sel(style ? 5 : cfg.cols * cfg.rows); break;
     case XKB_KEY_Home: move_sel(-sel); break;
     case XKB_KEY_End: move_sel(int(imgs.size())); break;
     default: break;
@@ -1127,10 +1600,22 @@ const wl_pointer_listener ptr_lis = {
     .leave = [](void*, wl_pointer*, uint32_t, wl_surface*) {},
     .motion = [](void*, wl_pointer*, uint32_t, wl_fixed_t x, wl_fixed_t y) {
         px = wl_fixed_to_double(x) / S; py = wl_fixed_to_double(y) / S;
+        if (style) return;  // strip / fan: a click moves, a second click applies
         if (int i = hit(px, py); i >= 0 && i != sel) { sel = i; dirty = true; }
     },
     .button = [](void*, wl_pointer*, uint32_t, uint32_t, uint32_t button, uint32_t st) {
         if (st != WL_POINTER_BUTTON_STATE_PRESSED || button != BTN_LEFT) return;
+        if (style) {
+            if (bar_click(px, py)) return;
+            int i = look_hit(px, py), n = int(imgs.size());
+            if (i == sel) choose(i);
+            else if (i >= 0) {
+                int d = i - sel;
+                if (n >= cfg.wrap_min && std::abs(d) > n / 2) d -= d > 0 ? n : -n;  // the short way round
+                move_sel(d);
+            }
+            return;
+        }
         if (py >= tab_y0 && py <= tab_y0 + cfg.tab_h && px >= tab_x[0] && px <= tab_x[ntabs]) open_tab(px >= tab_x[2] ? 2 : px >= tab_x[1]);
         else if (slide_y0 >= 0 && py >= slide_y0 && py <= slide_y0 + cfg.tab_h && px >= slide_x[0] && px <= slide_x[5]) {
             int i = 0;
@@ -1144,6 +1629,7 @@ const wl_pointer_listener ptr_lis = {
         else choose(hit(px, py));
     },
     .axis = [](void*, wl_pointer*, uint32_t, uint32_t axis, wl_fixed_t v) {
+        if (style) { if (int n = wheel.steps(wl_fixed_to_double(v), cfg.scroll_px)) move_sel(n); return; }  // either axis
         if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL) if (int n = wheel.steps(wl_fixed_to_double(v), cfg.thumb_h + cfg.gap)) move_sel(n * cfg.cols);
     },
     .frame = [](void*, wl_pointer*) {},
@@ -1185,14 +1671,20 @@ int picker_main(bool lock, bool scene) {
     } else {
         lists[1] = list_videos();
         for (auto n : scene_names) lists[2].push_back(scene_prefix + n);
+        ntabs = lists[2].empty() ? 2 : 3;  // no empty Interactive tab
         current = read_current();
         current_live = read_live();
-        open_tab(is_scene(current_live) ? 2 : !current_live.empty());  // opens on the kind of wallpaper in use
+        open_tab(is_scene(current_live) && ntabs == 3 ? 2 : !current_live.empty());  // opens on the kind of wallpaper in use
     }
 
+    style = lock_pick ? 0 : theme.picker == "strip" ? 1 : theme.picker == "fan" ? 2 : 0;
     surf = wl_compositor_create_surface(comp);
     lsurf = zwlr_layer_shell_v1_get_layer_surface(lsh, surf, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "nwall-pick");
-    zwlr_layer_surface_v1_set_size(lsurf, int(panel_w() * S), int(panel_h() * S));
+    if (style) {  // strip / fan: the whole screen
+        zwlr_layer_surface_v1_set_anchor(lsurf, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
+                                                    ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+        zwlr_layer_surface_v1_set_exclusive_zone(lsurf, -1);
+    } else zwlr_layer_surface_v1_set_size(lsurf, int(panel_w() * S), int(panel_h() * S));
     zwlr_layer_surface_v1_set_keyboard_interactivity(lsurf, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
     zwlr_layer_surface_v1_add_listener(lsurf, &lsurf_lis, nullptr);
     wl_surface_commit(surf);
@@ -1210,6 +1702,26 @@ int picker_main(bool lock, bool scene) {
 }
 
 void selftest() {
+    {  // strip: the card and its neighbours meet with one gap; slivers step evenly; widths ease from card to sliver
+        double cw = 600, sw = 100, g = 10;
+        assert(strip_x(0, cw, sw, g) == 0 && strip_w(0, cw, sw) == cw && strip_w(1, cw, sw) == sw && strip_w(-3, cw, sw) == sw);
+        assert(std::fabs(strip_x(1, cw, sw, g) - sw / 2 - (cw / 2 + g)) < 1e-9);  // the next sliver starts a gap after the card
+        assert(std::fabs(strip_x(3, cw, sw, g) - strip_x(2, cw, sw, g) - (sw + g)) < 1e-9 && strip_x(-2, cw, sw, g) == -strip_x(2, cw, sw, g));
+        for (double d = 0; d < 3; d += 0.25) assert(strip_x(d + 0.25, cw, sw, g) > strip_x(d, cw, sw, g));  // no jumps while gliding
+        for (double d = 0; d < 5; d += 0.5) assert(fan_mid(d + 0.5) > fan_mid(d) && fan_a(d + 0.5) <= fan_a(d));  // fan: outwards, narrower
+        assert(std::fabs(fan_mid(1) - (fan_a(0) + fan_a(1)) / 2) < 1e-9);  // neighbours touch the chosen slice
+        imgs = std::vector<std::string>(20, "x");  // going round: past the end to the start, the glide continues
+        style = 1;
+        sel = 19;
+        pos_from = pos = 19;
+        move_sel(1);
+        assert(sel == 0 && pos_from == -1 && item_at(-1) == 19 && item_at(20) == 0);
+        move_sel(int(imgs.size()));  // End: the last one
+        assert(sel == 19);
+        style = 0;
+        assert(colour_bucket(0) == 8 && colour_bucket(0xff0000) == 0 && colour_bucket(0x00ff00) == 3 && colour_bucket(0x0000ff) == 5 &&
+               colour_bucket(0xff00ff) == 7 && colour_bucket(0xffa500) == 1);
+    }
     imgs = std::vector<std::string>(30, "x");
     sel = scroll = 0;
     move_sel(cfg.cols * cfg.rows);  // past the visible rows: scroll follows
@@ -1298,14 +1810,50 @@ int main(int argc, char** argv) {
         lists[0] = list_images();
         lists[1] = list_videos();
         for (auto n : scene_names) lists[2].push_back(scene_prefix + n);
+        ntabs = lists[2].empty() ? 2 : 3;
         current = read_current();
         current_live = read_live();
         W = panel_w();
         H = panel_h();
-        for (int t = 0; t < 3; t++) {
+        for (int t = 0; t < ntabs; t++) {
             open_tab(t);
             preview_png(std::string(argv[2]) + "/tab" + std::to_string(t) + ".png", W, H, S, [](cairo_t* cr) { paint_picker(cr); });
         }
+        int sw = int(1920 / S), sh = int(1080 / S);  // strip and fan, full screen
+        for (int st = 1; st <= 2; st++) {
+            style = st;
+            W = sw;
+            H = sh;
+            open_tab(0);
+            preview_png(std::string(argv[2]) + (st == 1 ? "/strip.png" : "/fan.png"), W, H, S, [](cairo_t* cr) { paint_picker(cr); });
+        }
+        style = 1;
+        colour_mask = 1u << 5;  // blue only
+        refilter();
+        preview_png(std::string(argv[2]) + "/strip-blue.png", W, H, S, [](cairo_t* cr) { paint_picker(cr); });
+        colour_mask = 0;
+        style = 0;
+        if (lists[0].size() >= 2) {  // the three new transitions at a quarter, half, three quarters (small)
+            W = 960;
+            H = 540;
+            for (auto& p : lists[0]) {  // the first two that decode
+                cairo_surface_t* c = decode_cover(p, W, H, false);
+                if (!c) continue;
+                if (!anim_from) anim_from = c;
+                else { anim_to = c; break; }
+            }
+            if (anim_from && anim_to)
+            for (int fx : {FX_DUST, FX_TILT, FX_SLICES})
+                for (int q : {25, 50, 75}) {
+                    anim_fx = fx;
+                    static double e;
+                    e = q / 100.0;
+                    preview_png(std::string(argv[2]) + "/fx-" + wall_transitions[fx] + "-" + std::to_string(q) + ".png", W, H, 1,
+                                [](cairo_t* cr) { compose(cr, anim_fx, ease(e)); });
+                }
+        }
+        W = panel_w();
+        H = panel_h();
         lock_pick = true;
         ntabs = 1;
         open_tab(0);
