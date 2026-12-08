@@ -67,13 +67,13 @@ struct Strings {
     std::string tools_card = "Tools panel", tools_edge = "Open from the left edge", tools_edge_desc = "Push the mouse into the left edge twice within 3 s";
     std::string panel_which = "Panel", panel_sides[2] = {"Right · side panel", "Left · tools"}, tools_rows_card = "Tools shown";
     std::string tools_names[TOOLS_ITEMS] = {"Screenshot region", "Screenshot screen", "Screenshot window", "Record full screen",
-                                           "Record an area", "Transfer files", "Compress", "Timer"};
+                                           "Record an area", "Transfer files", "Compress"};
     std::string timer_card = "Timer", timer_sound = "Ring when a countdown ends", timer_sound_desc = "Also shows a card, over fullscreen apps too";
     std::string compress_card = "Compress", compress_q = "Starts on", compress_q_desc = "Quality picked when Compress opens";
     std::string compress_qs[3] = {"Lossless", "Visually lossless", "Small"};
     std::string panel_width = "Width", panel_open = "Open now", panel_show = "Show", width_fmt = "%d %%";
     std::string panel_notifs = "Notifications shown", tiles_card = "Tiles", sections_card = "Sections";
-    std::string panel_names[PANEL_ITEMS] = {"Wi-Fi", "Bluetooth", "Do Not Disturb", "Stay awake", "Game mode", "Power profile", "Battery saver", "Break reminders",
+    std::string panel_names[PANEL_ITEMS] = {"Wi-Fi", "Bluetooth", "Do Not Disturb", "Stay awake", "Game mode", "Power profile", "Battery saver", "Break reminders", "Timer",
                                    "Sound", "Calendar", "System monitor", "Digital wellbeing", "Disk activity", "Network speed & data",
                                    "Volume & brightness", "Now playing", "Notifications", "Battery, CPU, RAM, time"};
     std::string fx_card = "Transitions", fx_speed = "Length", fx_speed_desc = "Each change picks one of the switched-on ones";
@@ -88,9 +88,9 @@ struct Strings {
     const char* profile_keys[3] = {"power-saver", "balanced", "performance"};
     std::string limit_card = "Daily app limits", limit_off = "Off";
     std::string break_card = "Break reminders", break_on = "Remind me", break_on_desc = "Shows over fullscreen apps and games";
-    std::string break_every = "Every", break_len = "Break length", break_style = "Alert", break_sound = "Sound", break_snooze = "Snooze for";
-    std::string break_styles[2] = {"Card", "Dim screen"}, break_style_keys[2] = {"card", "dim"};
-    std::string break_snoozes[3] = {"5 min", "10 min", "15 min"};
+    std::string break_every = "Every", break_len = "Break length", break_sound = "Sound", break_sound_desc = "Off: the screen flashes twice instead";
+    std::string break_wait = "Wait button", break_waits = "Waits allowed", break_wait_opts[3] = {"1 min", "2 min", "5 min"};
+    std::string break_waits_opts[4] = {"None", "1", "2", "3"}, break_stats_fmt = "Today: %d taken · %d skipped";
     std::string secs_fmt = "%d s", mins_secs_fmt = "%d min %d s";
     std::string saver_card = "Battery saver", saver_level = "Level", saver_level_desc = "Off puts everything back as it was";
     std::string saver_levels[3] = {"Off", "Medium", "Max"};
@@ -216,7 +216,7 @@ struct Config {
     int preview_h = 220;                 // wallpaper preview
     int saver_dim_max = 90, saver_idle_top = 30, saver_step = 5;  // battery saver sliders
     int break_every_min = 5, break_every_max = 120, break_len_min = 20, break_len_max = 900, break_len_step = 10;
-    int break_snooze_min[3] = {5, 10, 15};
+    int break_wait_min[3] = {1, 2, 5};
     int disk_write_max = 20;  // heavy writing slider, GB
     int app_limit_rows = 6, app_limit_max = 480, app_limit_step = 15;  // app limits: the week's top apps (and any with a limit), minutes
     int tray_call_ms = 500;  // D-Bus calls to a background app wait at most this long
@@ -821,9 +821,6 @@ void page_tools() {
     r = label(t, txt.compress_q, txt.compress_q_desc);
     segmented(r, t, {txt.compress_qs[0], txt.compress_qs[1], txt.compress_qs[2]}, theme.compress_quality,
               [](int i) { theme.compress_quality = i; commit(); });
-    t = card(txt.timer_card, 1);
-    r = label(t, txt.timer_sound, txt.timer_sound_desc);
-    toggle(r, t, theme.timer_sound, [](bool on) { theme.timer_sound = on; commit(); });
 }
 
 void page_panel() {
@@ -848,6 +845,9 @@ void page_panel() {
     switch_grid(card(txt.tiles_card, (PANEL_TILES + 1) / 2), panel_items, txt.panel_names, PANEL_TILES, theme.panel_show);
     switch_grid(card(txt.sections_card, (PANEL_ITEMS - PANEL_TILES + 1) / 2), panel_items + PANEL_TILES, txt.panel_names + PANEL_TILES,
                 PANEL_ITEMS - PANEL_TILES, theme.panel_show);
+    t = card(txt.timer_card, 1);  // the Timer tile's card
+    r = label(t, txt.timer_sound, txt.timer_sound_desc);
+    toggle(r, t, theme.timer_sound, [](bool on) { theme.timer_sound = on; commit(); });
 }
 
 extern std::vector<std::pair<std::string, std::string>> tray_ids;  // read_tray_apps(), below
@@ -1367,7 +1367,19 @@ void page_wellbeing() {
     // break reminders: nbar counts the screen time and shows the alert (theme break.*)
     bool off = !theme.break_on;
     t = card(txt.break_card, 6);
-    r = label(t, txt.break_on, txt.break_on_desc);
+    std::string stats = txt.break_on_desc;  // on: today's breaks (nbar's break clock file)
+    {
+        std::ifstream f(state_home() + "/niri-dots/breaks");
+        int64_t skip;
+        int taken = 0, skipped = 0;
+        std::string day;
+        if (f >> skip >> skip >> skip >> skip >> skip >> skip >> taken >> skipped >> day && day == wb_date(0) && theme.break_on) {
+            char sb[96];
+            snprintf(sb, sizeof sb, txt.break_stats_fmt.c_str(), taken, skipped);
+            stats = sb;
+        }
+    }
+    r = label(t, txt.break_on, stats);
     toggle(r, t, theme.break_on, [](bool on) { theme.break_on = on; commit(); });
     y = t + cfg.row_h;
     r = label(y, txt.break_every, "", off);
@@ -1384,18 +1396,18 @@ void page_wellbeing() {
     slider(r, y, sec, cfg.break_len_min, cfg.break_len_max, cfg.break_len_step, b,
            [](double v) { theme.break_len = int(v); dirty = true; }, off);
     y += cfg.row_h;
-    r = label(y, txt.break_style, "", off);
-    segmented(r, y, {txt.break_styles[0], txt.break_styles[1]}, theme.break_style == "dim",
-              [](int i) { theme.break_style = txt.break_style_keys[i]; commit(); }, {off, off});
+    r = label(y, txt.break_wait, "", off);
+    int wi = -1;
+    for (int i = 0; i < 3; i++) if (theme.break_wait == cfg.break_wait_min[i]) wi = i;
+    segmented(r, y, {txt.break_wait_opts[0], txt.break_wait_opts[1], txt.break_wait_opts[2]}, wi,
+              [](int i) { theme.break_wait = cfg.break_wait_min[i]; commit(); }, {off, off, off});
     y += cfg.row_h;
-    r = label(y, txt.break_sound, "", off);
+    r = label(y, txt.break_waits, "", off);
+    segmented(r, y, {txt.break_waits_opts[0], txt.break_waits_opts[1], txt.break_waits_opts[2], txt.break_waits_opts[3]},
+              std::clamp(theme.break_waits, 0, 3), [](int i) { theme.break_waits = i; commit(); }, {off, off, off, off});
+    y += cfg.row_h;
+    r = label(y, txt.break_sound, txt.break_sound_desc, off);
     toggle(r, y, theme.break_sound, [](bool on) { theme.break_sound = on; commit(); }, off);
-    y += cfg.row_h;
-    r = label(y, txt.break_snooze, "", off);
-    int sn = -1;
-    for (int i = 0; i < 3; i++) if (theme.break_snooze == cfg.break_snooze_min[i]) sn = i;
-    segmented(r, y, {txt.break_snoozes[0], txt.break_snoozes[1], txt.break_snoozes[2]}, sn,
-              [](int i) { theme.break_snooze = cfg.break_snooze_min[i]; commit(); }, {off, off, off});
 
     // daily app limits: nbar shows an alert when the app in use reaches its time today (theme limit.<app>)
     std::vector<std::string> limit_list;

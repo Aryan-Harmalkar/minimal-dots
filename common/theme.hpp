@@ -65,8 +65,8 @@ struct Theme {
     std::vector<std::string> saver_keep;      // background apps max never pauses (tray titles)
     // break reminders (nbar): every break_every minutes of screen time, a break_len-second break
     bool break_on = false, break_sound = true;
-    int break_every = 30, break_len = 60, break_snooze = 5;
-    std::string break_style = "card";         // card | dim
+    int break_every = 30, break_len = 60;
+    int break_wait = 2, break_waits = 2;      // "Wait" delays the break this many minutes, at most this often
     std::map<std::string, int> app_limits;    // Digital wellbeing: app -> minutes a day before nbar's alert
     std::vector<std::string> tray_hidden = {"nm-applet"};  // background apps (item Ids) left out of the bar; they keep running
     bool windows_max = true;                  // new windows open maximized (niri include)
@@ -119,9 +119,9 @@ inline bool wall_fx_on(const std::string& k) {
 inline const char* bar_modules[] = {"workspaces", "music", "clock", "speed", "data", "sysmon", "volume", "brightness",
                                     "network", "bluetooth", "tray", "timer", "notifications", "screentime", "game", "power", "battery"};
 // side panel: tiles first (PANEL_TILES of them), then sections
-inline const char* panel_items[] = {"wifi", "bluetooth", "dnd", "awake", "game", "power", "saver", "breaks", "sound", "calendar",
+inline const char* panel_items[] = {"wifi", "bluetooth", "dnd", "awake", "game", "power", "saver", "breaks", "timer", "sound", "calendar",
                                     "system", "screentime", "disk", "network", "sliders", "media", "notifications", "stats"};
-inline constexpr int PANEL_ITEMS = sizeof(panel_items) / sizeof(*panel_items), PANEL_TILES = 13;
+inline constexpr int PANEL_ITEMS = sizeof(panel_items) / sizeof(*panel_items), PANEL_TILES = 14;
 inline bool panel_shows(const std::string& m) { auto it = theme.panel_show.find(m); return it == theme.panel_show.end() || it->second; }
 // battery saver actions: medium's run in both levels, max's only in max (Settings > Battery switches each one)
 inline const char* saver_medium_actions[] = {"profile", "refresh", "dim", "keyboard", "wallpaper", "apps", "bar", "overlay", "idle"};
@@ -138,7 +138,7 @@ inline bool saver_does(const std::string& action) {
     return false;
 }
 // tools panel (left edge), in its order: screenshot region / screen / window, record full / area, transfer, compress
-inline const char* tools_items[] = {"region", "screen", "window", "record_full", "record_area", "transfer", "compress", "timer"};
+inline const char* tools_items[] = {"region", "screen", "window", "record_full", "record_area", "transfer", "compress"};
 inline constexpr int TOOLS_ITEMS = sizeof(tools_items) / sizeof(*tools_items);
 inline bool tools_shows(const std::string& m) { auto it = theme.tools_show.find(m); return it == theme.tools_show.end() || it->second; }
 
@@ -229,9 +229,9 @@ inline void load_theme() {
         else if (k == "break.on") theme.break_on = yes(v);
         else if (k == "break.every") theme.break_every = std::clamp(atoi(v.c_str()), 5, 240);
         else if (k == "break.length") theme.break_len = std::clamp(atoi(v.c_str()), 10, 3600);
-        else if (k == "break.style") theme.break_style = v == "dim" ? "dim" : "card";
+        else if (k == "break.wait") theme.break_wait = std::clamp(atoi(v.c_str()), 1, 15);
+        else if (k == "break.waits") theme.break_waits = std::clamp(atoi(v.c_str()), 0, 5);
         else if (k == "break.sound") theme.break_sound = yes(v);
-        else if (k == "break.snooze") theme.break_snooze = std::clamp(atoi(v.c_str()), 1, 60);
         else if (k == "tray.hidden") {
             theme.tray_hidden.clear();
             std::istringstream l(v);
@@ -366,9 +366,10 @@ inline bool save_theme() {
       << "break.on = " << (theme.break_on ? "true" : "false") << "   # break reminders\n"
       << "break.every = " << theme.break_every << "   # minutes of screen time between breaks\n"
       << "break.length = " << theme.break_len << "   # seconds\n"
-      << "break.style = " << theme.break_style << "   # card | dim\n"
+      << "break.wait = " << theme.break_wait << "   # minutes \"Wait\" delays it\n"
+      << "break.waits = " << theme.break_waits << "   # times you can wait before the break must start\n"
       << "break.sound = " << (theme.break_sound ? "true" : "false") << "\n"
-      << "break.snooze = " << theme.break_snooze << "   # minutes\n\n"
+      << "\n"
       << "saver.level = " << saver_levels[std::clamp(theme.saver, 0, 2)] << "   # battery saver: off | medium | max\n"
       << "saver.dim = " << theme.saver_dim << "   # medium: brightness this % lower\n"
       << "saver.cap = " << theme.saver_cap << "   # max: brightness at most this %\n"
