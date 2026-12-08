@@ -215,6 +215,7 @@ struct Config {
     int slider_row_h = 44, slider_knob = 8, media_h = 76, panel_art = 52, notif_card_h = 62, notif_icon_r = 13, footer_h = 54;
     int panel_anim_ms = 240, panel_leave_ms = 350, corner_px = 2;
     // motion: panels glide a short way and fade (in and out), popups / OSD / cards rise into place
+    int close_grace_ms = 500;  // a panel still closing this long after its glide is removed anyway
     int panel_close_ms = 160, panel_slide_px = 28, pop_anim_ms = 170, pop_rise_px = 6, card_anim_ms = 240, card_rise_px = 14;
     // tools panel: a 1 px strip on the left edge (clear of the bar and niri's top-left corner) counts pushes
     int edge_px = 1, edge_margin = 48, edge_hits = 2, edge_window_ms = 3000;
@@ -3474,6 +3475,13 @@ double ease_out(double t) { return 1 - std::pow(1 - t, 5); }
 double anim_v(int64_t t0, int ms) { return t0 ? ease_out(std::clamp((mono_ms() - t0) / double(ms), 0.0, 1.0)) : 1; }  // 0 .. 1
 bool anim_on(int64_t t0, int ms) { return t0 && mono_ms() - t0 < ms; }
 
+void no_input(wl_surface* s, bool none) {  // a panel gliding out: clicks pass through it (applies at the next commit)
+    if (!none) { wl_surface_set_input_region(s, nullptr); return; }  // nullptr: the whole surface again
+    wl_region* r = wl_compositor_create_region(comp);
+    wl_surface_set_input_region(s, r);
+    wl_region_destroy(r);
+}
+
 void frame_sets(wl_surface* s, bool* flag) {  // redraw at the compositor's next frame (only while something moves)
     static const wl_callback_listener lis = {.done = [](void* d, wl_callback* cb, uint32_t) { wl_callback_destroy(cb); *static_cast<bool*>(d) = true; }};
     wl_callback_add_listener(wl_surface_frame(s), &lis, flag);
@@ -3673,6 +3681,7 @@ void panel_close() {  // glides out, then goes
     panel_closing = true;
     panel_close_t0 = mono_ms();
     ndrag.on = false;
+    no_input(nsurf, true);
     ndirty = true;
 }
 
@@ -3694,7 +3703,13 @@ const zwlr_layer_surface_v1_listener nlsurf_lis = {
 };
 
 void panel_open_now() {
-    if (panel_closing) { panel_closing = false; panel_t0 = mono_ms() - int64_t(cfg.panel_anim_ms * 0.4); ndirty = true; return; }  // back in from where it was
+    if (panel_closing) {  // back in from where it was
+        panel_closing = false;
+        panel_t0 = mono_ms() - int64_t(cfg.panel_anim_ms * 0.4);
+        no_input(nsurf, false);
+        ndirty = true;
+        return;
+    }
     if (panel_open || !lsh || !comp) return;
     panel_open = true;
     panel_t0 = mono_ms();
@@ -4584,6 +4599,7 @@ void tools_close() {  // glides out, then goes
     if (!tconfigured) { tools_destroy(); return; }
     tools_closing = true;
     tools_close_t0 = mono_ms();
+    no_input(tsurf, true);
     tdirty = true;
 }
 
@@ -4635,7 +4651,13 @@ const zwlr_layer_surface_v1_listener tlsurf_lis = {
 };
 
 void tools_open_now() {
-    if (tools_closing) { tools_closing = false; tools_t0 = mono_ms() - int64_t(cfg.panel_anim_ms * 0.4); tdirty = true; return; }
+    if (tools_closing) {
+        tools_closing = false;
+        tools_t0 = mono_ms() - int64_t(cfg.panel_anim_ms * 0.4);
+        no_input(tsurf, false);
+        tdirty = true;
+        return;
+    }
     if (tools_open || !lsh || !comp) return;
     tools_open = true;
     tools_t0 = mono_ms();
@@ -4701,6 +4723,7 @@ void draw_tools(cairo_t* cr, double W, double H) {
 void draw_tools_surface() {
     tdirty = false;
     if (!tconfigured || !tsurf) return;
+    if (tools_closing && !anim_on(tools_close_t0, cfg.panel_close_ms)) { tools_destroy(); return; }  // glided out: gone
     Buf* b = get_buf(shm, tbufs, TBW, TBH);
     if (!b) { pending_draw = true; return; }
     cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, TBW, TBH, TBW * 4);
@@ -5901,6 +5924,9 @@ void signal_cb(pa_mainloop_api*, pa_io_event*, int fd, pa_io_event_flags_t, void
 void break_tick();
 
 void tick_cb(pa_mainloop_api* a, pa_time_event* e, const timeval*, void*) {
+    // a glide-out that never got its last frame (no frame callbacks came) still ends: nothing invisible stays on screen
+    if (panel_closing && mono_ms() - panel_close_t0 > cfg.panel_close_ms + cfg.close_grace_ms) panel_destroy();
+    if (tools_closing && mono_ms() - tools_close_t0 > cfg.panel_close_ms + cfg.close_grace_ms) tools_destroy();
     tick_misc();
     break_tick();
     limit_tick();
