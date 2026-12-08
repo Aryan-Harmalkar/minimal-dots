@@ -5015,12 +5015,14 @@ int64_t break_saved;  // wall ms
 void break_save() {
     std::error_code ec;
     fs::create_directories(fs::path(breaks_path()).parent_path(), ec);
-    std::ofstream(breaks_path()) << breaks.active << " " << breaks.end << " " << breaks.snooze_until << " " << breaks.last << "\n";
+    std::ofstream(breaks_path()) << breaks.active << " " << breaks.end << " " << breaks.snooze_until << " " << breaks.last << " " << breaks.prompt
+                                 << " " << breaks.waits << " " << breaks.taken << " " << breaks.skipped << " " << breaks.day << "\n";  // Settings reads taken / skipped
     break_saved = wall_ms();
 }
 
 void break_restore() {  // missing file: all zero, a fresh count
-    std::ifstream(breaks_path()) >> breaks.active >> breaks.end >> breaks.snooze_until >> breaks.last;
+    std::ifstream(breaks_path()) >> breaks.active >> breaks.end >> breaks.snooze_until >> breaks.last >> breaks.prompt >> breaks.waits >> breaks.taken >>
+        breaks.skipped >> breaks.day;
 }
 
 // Sound on: the attention sound (and a flash when nothing can be heard); off: the screen flashes twice.
