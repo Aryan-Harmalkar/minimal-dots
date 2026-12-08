@@ -98,7 +98,7 @@ struct Strings {
     std::string break_sound_cmd = "canberra-gtk-play", break_done_sound = "complete";  // freedesktop sounds
     std::string break_sound_theme = "ocean", break_sound_id = "alarm-clock-elapsed";  // KDE Ocean's alarm; without Ocean, the theme's own
     std::string t_timer = "Timer", timer_sub = "Stopwatch · timer";
-    std::string t_cam = "Camera", t_mic = "Microphone", i_cam = "󰄀", i_cam_off = "󰗟", i_mic = "󰍬", i_mic_off = "󰍭", s_setup = "Set up";
+    std::string t_cam = "Camera", t_mic = "Mic", i_cam = "󰄀", i_cam_off = "󰗟", i_mic = "󰍬", i_mic_off = "󰍭", s_setup = "Set up";
     std::string cam_setup_title = "The camera switch needs a one-time setup",
                 cam_setup_body = "In niri-dots: sudo make -C system install (lets the video group switch webcams off)";
     std::string t_saver = "Battery saver", saver_icon = "󰌪", saver_levels[3] = {"Off", "Medium", "Max"};
@@ -213,7 +213,9 @@ struct Config {
     int limit_more_min = 15;                     // app limit alert: "15 more min"
     int slider_value_w = 62;  // room right of a panel slider for "100%"
     int slider_row_h = 44, slider_knob = 8, media_h = 76, panel_art = 52, notif_card_h = 62, notif_icon_r = 13, footer_h = 54;
-    int panel_anim_ms = 180, panel_leave_ms = 350, corner_px = 2;
+    int panel_anim_ms = 240, panel_leave_ms = 350, corner_px = 2;
+    // motion: panels glide a short way and fade (in and out), popups / OSD / cards rise into place
+    int panel_close_ms = 160, panel_slide_px = 28, pop_anim_ms = 170, pop_rise_px = 6, card_anim_ms = 240, card_rise_px = 14;
     // tools panel: a 1 px strip on the left edge (clear of the bar and niri's top-left corner) counts pushes
     int edge_px = 1, edge_margin = 48, edge_hits = 2, edge_window_ms = 3000;
     int tools_w = 260, tools_row_h = 44, tools_section_h = 30, tools_spawn_ms = 200;  // spawn after the panel is gone
@@ -267,9 +269,9 @@ struct Config {
     std::string breaks_file = "breaks";     // next to the session file: the break clock, kept over restarts and reboots
     std::string timer_file = "timer";       // next to the session file: stopwatch and countdown, kept over restarts
     std::string limits_file = "limits";     // next to the session file: today's ignored / snoozed app limits
-    std::string toggles_file = "nbar-toggles";
+    std::string toggles_file = "nbar-toggles";  // next to the session file: Stay awake, overlay, hidden bar, kept over restarts and reboots
     std::string video_class = "0e";         // USB interface class of webcams (UVC)
-    std::string usb_dir = "/sys/bus/usb/devices";  // in $XDG_RUNTIME_DIR: Stay awake, overlay, hidden bar, kept over a restart
+    std::string usb_dir = "/sys/bus/usb/devices";
     int saver_tick_s = 60;                    // max's minimal bar redraws this often
     // break reminders: card size and gap under the bar; a break this long or longer says "stand up"
     int break_w = 580, break_h = 76, break_gap = 12, break_pad = 16, break_btn_h = 34, break_btn_pad = 16, break_radius = 20;
@@ -284,7 +286,7 @@ struct Config {
     int64_t break_save_ms = 60000;       // the break clock goes to disk this often (and at every break, skip, snooze, exit)
     double break_count_pt = 20, break_full_alpha = 0.96, break_dim_k = 2.2;  // countdown size; full-screen break: shade, text scale
     std::string wall_daemon = "nwall";       // told (SIGUSR2) when the battery saver changes
-    std::string game_file = "nbar-game";  // in $XDG_RUNTIME_DIR while game mode is on: what to restore
+    std::string game_file = "nbar-game";  // next to the session file while game mode is on: what to restore (kept over a reboot)
     int bri_min = 1;                 // % floor so the screen never goes black
     std::string settings_cmd = "nm-connection-editor";
     std::string art_cache = "nbar/art";  // under $XDG_CACHE_HOME (nlock reads it too)
@@ -1028,6 +1030,7 @@ void session_track();
 // ── disk activity for the side panel: counted once at login, then read only while the panel is open ──
 int64_t mono_ms();
 void popup_resize();
+int64_t osd_t0, break_t0;  // when the OSD / the alert surface appeared
 struct DiskIO { uint64_t rd = 0, wr = 0; };  // bytes since boot, all physical disks
 std::vector<std::string> disks;              // physical block devices (they have a device/ link; loop, zram, dm don't)
 DiskIO disk_prev;                             // at the last read
@@ -3466,6 +3469,28 @@ void paint_popup(cairo_t* cr) {
     g_object_unref(L);
 }
 
+// ── motion: a quick start and a soft landing (quint), short distances, a fade with it ──
+double ease_out(double t) { return 1 - std::pow(1 - t, 5); }
+double anim_v(int64_t t0, int ms) { return t0 ? ease_out(std::clamp((mono_ms() - t0) / double(ms), 0.0, 1.0)) : 1; }  // 0 .. 1
+bool anim_on(int64_t t0, int ms) { return t0 && mono_ms() - t0 < ms; }
+
+void frame_sets(wl_surface* s, bool* flag) {  // redraw at the compositor's next frame (only while something moves)
+    static const wl_callback_listener lis = {.done = [](void* d, wl_callback* cb, uint32_t) { wl_callback_destroy(cb); *static_cast<bool*>(d) = true; }};
+    wl_callback_add_listener(wl_surface_frame(s), &lis, flag);
+}
+
+template <class F> void paint_faded(cairo_t* cr, double v, double dx, double dy, F paint) {  // the frame at opacity v, moved (px)
+    if (v >= 1) { paint(cr); return; }
+    cairo_push_group(cr);
+    cairo_translate(cr, dx, dy);
+    paint(cr);
+    cairo_pop_group_to_source(cr);
+    cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+    cairo_paint_with_alpha(cr, v);
+}
+
+int64_t popup_t0;  // opened at
+
 void draw_popup() {
     pdirty = false;
     if (!pconfigured || !psurf) return;
@@ -3473,9 +3498,11 @@ void draw_popup() {
     if (!b) { pending_draw = true; return; }
     cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, PBW, PBH, PBW * 4);
     cairo_t* cr = cairo_create(cs);
-    paint_popup(cr);
+    double v = anim_v(popup_t0, cfg.pop_anim_ms);  // drops into place from just above
+    paint_faded(cr, v, 0, -(1 - v) * cfg.pop_rise_px * S, [](cairo_t* c) { paint_popup(c); });
     cairo_destroy(cr);
     cairo_surface_destroy(cs);
+    if (anim_on(popup_t0, cfg.pop_anim_ms)) frame_sets(psurf, &pdirty);
 
     wl_surface_attach(psurf, b->b, 0, 0);
     wl_surface_damage_buffer(psurf, 0, 0, PBW, PBH);
@@ -3551,6 +3578,7 @@ void open_popup(Pop kind, const Hit& h, uint32_t serial, bool from_panel = false
     if (kind == P_TRAY) tray_expanded.clear();
     if (kind == P_TIMER && timer_active(tmr)) timer_tab = cd_active(tmr) ? 1 : 0;  // opens on what is running
     PH = popup_height(kind);
+    popup_t0 = mono_ms();
     PBW = int(PW * S);
     PBH = int(PH * S);
     psurf = wl_compositor_create_surface(comp);
@@ -3631,10 +3659,24 @@ void bri_set(int pct) {
     } catch (const sdbus::Error& e) { fprintf(stderr, "nbar: brightness: %s\n", e.what()); }
 }
 
-void panel_close() {
-    if (!panel_open) return;
+bool panel_closing;
+int64_t panel_close_t0;
+double panel_v() { return panel_closing ? 1 - anim_v(panel_close_t0, cfg.panel_close_ms) : anim_v(panel_t0, cfg.panel_anim_ms); }  // 0 gone .. 1 in place
+
+void panel_destroy();
+void panel_close() {  // glides out, then goes
+    if (!panel_open || panel_closing) return;
     if (popup_from_panel) close_popup();
     if (panel_timer) { api->time_free(panel_timer); panel_timer = nullptr; }
+    if (!nconfigured) { panel_destroy(); return; }
+    panel_closing = true;
+    panel_close_t0 = mono_ms();
+    ndrag.on = false;
+    ndirty = true;
+}
+
+void panel_destroy() {
+    panel_closing = false;
     if (nlsurf) zwlr_layer_surface_v1_destroy(nlsurf);
     if (nsurf) wl_surface_destroy(nsurf);
     nlsurf = nullptr; nsurf = nullptr;
@@ -3647,10 +3689,11 @@ const zwlr_layer_surface_v1_listener nlsurf_lis = {
         zwlr_layer_surface_v1_ack_configure(s, serial);
         NBW = w; NBH = h; NW = int(w / S); NH = int(h / S); nconfigured = ndirty = true;
     },
-    .closed = [](void*, zwlr_layer_surface_v1*) { panel_close(); },
+    .closed = [](void*, zwlr_layer_surface_v1*) { panel_destroy(); },
 };
 
 void panel_open_now() {
+    if (panel_closing) { panel_closing = false; panel_t0 = mono_ms() - int64_t(cfg.panel_anim_ms * 0.4); ndirty = true; return; }  // back in from where it was
     if (panel_open || !lsh || !comp) return;
     panel_open = true;
     panel_t0 = mono_ms();
@@ -3672,7 +3715,7 @@ void panel_open_now() {
     tick_sys();
 }
 
-void panel_toggle() { if (panel_open) panel_close(); else panel_open_now(); }
+void panel_toggle() { if (panel_open && !panel_closing) panel_close(); else panel_open_now(); }
 
 void panel_close_later() {  // the pointer left: close unless it comes back (or is in a list the panel opened)
     if (!panel_open) return;
@@ -3726,16 +3769,12 @@ void corner_update() {  // follow theme panel.hot_corner
     }
 }
 
-double ease_out(double t) { return 1 - std::pow(1 - t, 3); }
-
 void paint_panel(cairo_t* cr) {
     cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
     cairo_set_source_rgba(cr, 0, 0, 0, 0);
     cairo_paint(cr);
     cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
     cairo_scale(cr, S, S);
-    double t = std::clamp((mono_ms() - panel_t0) / double(cfg.panel_anim_ms), 0.0, 1.0);
-    cairo_translate(cr, (1 - ease_out(t)) * NW, 0);  // slides in from the right
     PangoLayout* L = pango_cairo_create_layout(cr);
     pango_layout_set_ellipsize(L, PANGO_ELLIPSIZE_END);
     nhits.clear();
@@ -3789,55 +3828,48 @@ void paint_panel(cairo_t* cr) {
     std::vector<Tile> all = {  // same order as the first PANEL_TILES of panel_items
         {wifi_on ? txt.wifi : txt.i_wifi_off, txt.t_wifi, !wifi_on ? txt.s_off : net_type == "wifi" ? net_name : txt.s_none, wifi_on, NA_WIFI, NA_WIFI_MORE, true},
         {bt_powered ? txt.bt_on : txt.bt_off, txt.t_bt, bt_adapter.empty() ? txt.s_unavail : !bt_powered ? txt.s_off : bt_name.empty() ? txt.s_on : bt_name, bt_powered, NA_BT, NA_BT_MORE, !bt_adapter.empty()},
+        {txt.vol, txt.t_sound, txt.s_sound, false, NA_SOUND, NA_SOUND, true},
         {dnd_on ? txt.i_dnd : txt.i_bell_on, txt.t_dnd, dnd_on ? txt.s_on : txt.s_off, dnd_on, NA_DND, NA_DND, false},
-        {awake ? txt.i_awake : txt.i_awake_off, txt.t_awake, awake ? txt.s_awake : txt.s_off, awake, NA_AWAKE, NA_AWAKE, false},
-        {txt.game, txt.t_game, game ? txt.s_on : txt.s_off, game, NA_GAME, NA_GAME, false},
-        {txt.i_power, txt.t_power, power.empty() ? txt.s_unavail : txt.profile_names[pi], pi == 2, NA_POWER, NA_POWER, false},
-        {txt.saver_icon, txt.t_saver, txt.saver_levels[std::clamp(theme.saver, 0, 2)], theme.saver > 0, NA_SAVER, NA_SAVER, false},
-        {txt.break_icon, txt.t_breaks, break_sub(), theme.break_on, NA_BREAKS, NA_BREAKS, false},
-        {txt.timer_icon, txt.t_timer, timer_active(tmr) ? timer_text() : txt.timer_sub, timer_active(tmr), NA_TIMER, NA_TIMER, true},
         {cam_block ? txt.i_cam_off : txt.i_cam, txt.t_cam, cam_block ? txt.s_off : cam_settable() ? txt.s_on : txt.s_setup, !cam_block, NA_CAM, NA_CAM, false,
          true, mic_block || mic_all_muted ? txt.i_mic_off : txt.i_mic, txt.t_mic, mic_block || mic_all_muted ? txt.s_off : txt.s_on,
          !(mic_block || mic_all_muted), NA_MIC},
-        {txt.vol, txt.t_sound, txt.s_sound, false, NA_SOUND, NA_SOUND, true},   // these open the bar's popups beside the panel
-        {txt.i_cal, txt.t_cal, calb, false, NA_CAL, NA_CAL, true},
-        {txt.cpu, txt.t_sys, sysb, false, NA_SYS, NA_SYS, true},
+        {txt.i_power, txt.t_power, power.empty() ? txt.s_unavail : txt.profile_names[pi], pi == 2, NA_POWER, NA_POWER, false},
+        {txt.saver_icon, txt.t_saver, txt.saver_levels[std::clamp(theme.saver, 0, 2)], theme.saver > 0, NA_SAVER, NA_SAVER, false},
+        {awake ? txt.i_awake : txt.i_awake_off, txt.t_awake, awake ? txt.s_awake : txt.s_off, awake, NA_AWAKE, NA_AWAKE, false},
+        {txt.break_icon, txt.t_breaks, break_sub(), theme.break_on, NA_BREAKS, NA_BREAKS, false},
+        {txt.timer_icon, txt.t_timer, timer_active(tmr) ? timer_text() : txt.timer_sub, timer_active(tmr), NA_TIMER, NA_TIMER, true},
+        {txt.game, txt.t_game, game ? txt.s_on : txt.s_off, game, NA_GAME, NA_GAME, false},
         {txt.st_icon, txt.t_time, st_total_text.empty() ? "0m" : st_total_text, false, NA_TIME, NA_TIME, true},
+        {txt.cpu, txt.t_sys, sysb, false, NA_SYS, NA_SYS, true},
         {txt.i_disk, txt.t_disk, disk_sub(), false, NA_DISK, NA_DISK, true},
+        {txt.i_cal, txt.t_cal, calb, false, NA_CAL, NA_CAL, true},
     };
     std::vector<Tile> tiles;  // the ones switched on in Settings > Side panel
     for (size_t i = 0; i < all.size(); i++) if (panel_shows(panel_items[i])) tiles.push_back(all[i]);
-    for (size_t i = 0, slot = 0; i < tiles.size(); i++) {  // a split tile landing mid-row swaps with the next one: no gap
-        if (tiles[i].split && slot % 2 && i + 1 < tiles.size() && !tiles[i + 1].split) std::swap(tiles[i], tiles[i + 1]);
-        slot += tiles[i].split ? 2 + slot % 2 : 1;
-    }
     double tw = (w - cfg.tile_gap) / 2, th = cfg.tile_h;
-    size_t slot = 0;  // grid cells used; a split tile takes a whole row
+    size_t slot = 0;  // grid cells used
     auto half = [&](double tx, double ty, double hw, const std::string& icon, const std::string& title, const std::string& sub, bool on, NAct act) {
-        double cy = ty + th / 2;  // its background is drawn with the other half (one button)
-        uint32_t fg = on ? pal.surface : pal.text, sc = on ? pal.surface : pal.muted;
-        circle(tx + 26 * FK, cy, cfg.tile_icon_r, on ? pal.surface : pal.border, on ? 0.18 : 1);
-        text(icon, cfg.title_pt, false, tx + 26 * FK, cy, fg, 1);
-        int tmax = int(hw - 50 * FK - 10);
-        text("<b>" + esc(title) + "</b>", cfg.popup_pt, true, tx + 50 * FK, cy - 8 * FK, fg, 0, tmax);
-        text(esc(sub), cfg.small_pt, false, tx + 50 * FK, cy + 9 * FK, sc, 0, tmax);
+        // half a tile: the icon, its name under it (or "Set up" / "Off" when that says more)
+        double cx = tx + hw / 2;
+        uint32_t fg = on ? pal.surface : pal.text;
+        text(icon, cfg.title_pt, false, cx, ty + th * 0.38, fg, 1);
+        text("<b>" + esc(sub == txt.s_setup ? sub : title) + "</b>", cfg.small_pt, true, cx, ty + th * 0.76, on ? pal.surface : pal.muted, 1, int(hw - 8));
         nhits.push_back({tx, ty, tx + hw, ty + th, act});
     };
     for (size_t i = 0; i < tiles.size(); i++) {
         Tile& tl = tiles[i];
-        if (tl.split) {  // camera | microphone: one button across the row, each half its own switch
-            slot += slot % 2;
-            double ty = y + (slot / 2) * (th + cfg.tile_gap), hw = w / 2;
+        if (tl.split) {  // camera | microphone: one tile, each half its own switch
+            double tx = p + (slot % 2) * (tw + cfg.tile_gap), ty = y + (slot / 2) * (th + cfg.tile_gap), hw = tw / 2;
+            slot++;
             cairo_save(cr);
-            round_rect(cr, p, ty, w, th, cfg.tile_radius);
+            round_rect(cr, tx, ty, tw, th, cfg.tile_radius);
             cairo_clip(cr);
-            card(p, ty, hw, th, 0, tl.on ? pal.accent : pal.background, tl.on ? 1 : cfg.panel_card_alpha);
-            card(p + hw, ty, hw, th, 0, tl.on2 ? pal.accent : pal.background, tl.on2 ? 1 : cfg.panel_card_alpha);
+            card(tx, ty, hw, th, 0, tl.on ? pal.accent : pal.background, tl.on ? 1 : cfg.panel_card_alpha);
+            card(tx + hw, ty, hw, th, 0, tl.on2 ? pal.accent : pal.background, tl.on2 ? 1 : cfg.panel_card_alpha);
             cairo_restore(cr);
-            card(p + hw - cfg.line_w / 2.0, ty + th * 0.22, cfg.line_w, th * 0.56, 0, pal.border, 1);  // the divide
-            half(p, ty, hw, tl.icon, tl.title, tl.sub, tl.on, tl.act);
-            half(p + hw, ty, hw, tl.icon2, tl.title2, tl.sub2, tl.on2, tl.act2);
-            slot += 2;
+            card(tx + hw - cfg.line_w / 2.0, ty + th * 0.22, cfg.line_w, th * 0.56, 0, pal.border, 1);  // the divide
+            half(tx, ty, hw, tl.icon, tl.title, tl.sub, tl.on, tl.act);
+            half(tx + hw, ty, hw, tl.icon2, tl.title2, tl.sub2, tl.on2, tl.act2);
             continue;
         }
         double tx = p + (slot % 2) * (tw + cfg.tile_gap), ty = y + (slot / 2) * (th + cfg.tile_gap), cy = ty + th / 2;
@@ -3987,18 +4019,17 @@ void paint_panel(cairo_t* cr) {
 void draw_panel() {
     ndirty = false;
     if (!nconfigured || !nsurf) return;
+    bool moving = panel_closing ? anim_on(panel_close_t0, cfg.panel_close_ms) : anim_on(panel_t0, cfg.panel_anim_ms);
+    if (panel_closing && !moving) { panel_destroy(); return; }  // glided out
     Buf* b = get_buf(shm, nbufs, NBW, NBH);
     if (!b) { pending_draw = true; return; }
     cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, NBW, NBH, NBW * 4);
     cairo_t* cr = cairo_create(cs);
-    paint_panel(cr);
-    double t = std::clamp((mono_ms() - panel_t0) / double(cfg.panel_anim_ms), 0.0, 1.0);
+    double v = panel_v();
+    paint_faded(cr, v, (1 - v) * cfg.panel_slide_px * S, 0, [](cairo_t* c) { paint_panel(c); });
     cairo_destroy(cr);
     cairo_surface_destroy(cs);
-    if (t < 1) {  // keep sliding: next frame when the compositor wants one
-        static const wl_callback_listener frame_lis = {.done = [](void*, wl_callback* cb, uint32_t) { wl_callback_destroy(cb); ndirty = true; }};
-        wl_callback_add_listener(wl_surface_frame(nsurf), &frame_lis, nullptr);
-    }
+    if (moving) frame_sets(nsurf, &ndirty);
     wl_surface_attach(nsurf, b->b, 0, 0);
     wl_surface_damage_buffer(nsurf, 0, 0, NBW, NBH);
     wl_surface_commit(nsurf);
@@ -4542,8 +4573,21 @@ bool edge_hit(int64_t now) {  // one push into the strip; true when it is the ed
     return true;
 }
 
-void tools_close() {
-    if (!tools_open) return;
+bool tools_closing;
+int64_t tools_close_t0;
+double tools_v() { return tools_closing ? 1 - anim_v(tools_close_t0, cfg.panel_close_ms) : anim_v(tools_t0, cfg.panel_anim_ms); }
+
+void tools_destroy();
+void tools_close() {  // glides out, then goes
+    if (!tools_open || tools_closing) return;
+    if (!tconfigured) { tools_destroy(); return; }
+    tools_closing = true;
+    tools_close_t0 = mono_ms();
+    tdirty = true;
+}
+
+void tools_destroy() {
+    tools_closing = false;
     if (tlsurf) zwlr_layer_surface_v1_destroy(tlsurf);
     if (tsurf) wl_surface_destroy(tsurf);
     tlsurf = nullptr; tsurf = nullptr;
@@ -4586,10 +4630,11 @@ const zwlr_layer_surface_v1_listener tlsurf_lis = {
         zwlr_layer_surface_v1_ack_configure(s, serial);
         TBW = w; TBH = h; TW = int(w / S); TH = int(h / S); tconfigured = tdirty = true;
     },
-    .closed = [](void*, zwlr_layer_surface_v1*) { tools_close(); },
+    .closed = [](void*, zwlr_layer_surface_v1*) { tools_destroy(); },
 };
 
 void tools_open_now() {
+    if (tools_closing) { tools_closing = false; tools_t0 = mono_ms() - int64_t(cfg.panel_anim_ms * 0.4); tdirty = true; return; }
     if (tools_open || !lsh || !comp) return;
     tools_open = true;
     tools_t0 = mono_ms();
@@ -4664,15 +4709,11 @@ void draw_tools_surface() {
     cairo_paint(cr);
     cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
     cairo_scale(cr, S, S);
-    double t = std::clamp((mono_ms() - tools_t0) / double(cfg.panel_anim_ms), 0.0, 1.0);
-    cairo_translate(cr, -(1 - ease_out(t)) * TW, 0);  // slides in from the left
-    draw_tools(cr, TW, TH);
+    double v = tools_v();
+    paint_faded(cr, v, -(1 - v) * cfg.panel_slide_px, 0, [](cairo_t* c) { draw_tools(c, TW, TH); });  // glides in from the left
     cairo_destroy(cr);
     cairo_surface_destroy(cs);
-    if (t < 1) {
-        static const wl_callback_listener frame_lis = {.done = [](void*, wl_callback* cb, uint32_t) { wl_callback_destroy(cb); tdirty = true; }};
-        wl_callback_add_listener(wl_surface_frame(tsurf), &frame_lis, nullptr);
-    }
+    if (tools_closing ? anim_on(tools_close_t0, cfg.panel_close_ms) : anim_on(tools_t0, cfg.panel_anim_ms)) frame_sets(tsurf, &tdirty);
     wl_surface_attach(tsurf, b->b, 0, 0);
     wl_surface_damage_buffer(tsurf, 0, 0, TBW, TBH);
     wl_surface_commit(tsurf);
@@ -5080,9 +5121,12 @@ void draw_break() {
     if (!b) { pending_draw = true; return; }
     cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, BKBW, BKBH, BKBW * 4);
     cairo_t* cr = cairo_create(cs);
-    paint_break(cr);
+    double v = anim_v(break_t0, cfg.card_anim_ms);
+    bool card = break_view == BV_PROMPT || !alert_app.empty() || alert_timer;  // the card drops in; the full screen fades in
+    paint_faded(cr, v, 0, card ? -(1 - v) * cfg.card_rise_px * S : 0, [](cairo_t* c) { paint_break(c); });
     cairo_destroy(cr);
     cairo_surface_destroy(cs);
+    if (anim_on(break_t0, cfg.card_anim_ms)) frame_sets(bsurf, &bdirty);
     wl_surface_attach(bsurf, b->b, 0, 0);
     wl_surface_damage_buffer(bsurf, 0, 0, BKBW, BKBH);
     wl_surface_commit(bsurf);
@@ -5117,6 +5161,7 @@ void break_show(BreakView v) {
     if (!lsh || bsurf) return;
     break_view = v;
     bsurf = wl_compositor_create_surface(comp);
+    break_t0 = mono_ms();
     blsurf = zwlr_layer_shell_v1_get_layer_surface(lsh, bsurf, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "nbar-break");
     if (v != BV_PROMPT) {
         zwlr_layer_surface_v1_set_anchor(blsurf, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
@@ -5528,6 +5573,7 @@ void show_osd(Osd kind) {
     odirty = true;
     if (!osurf) {  // overlay layer: visible over fullscreen apps too
         osurf = wl_compositor_create_surface(comp);
+        osd_t0 = mono_ms();
         olsurf = zwlr_layer_shell_v1_get_layer_surface(lsh, osurf, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "nbar-osd");
         zwlr_layer_surface_v1_set_anchor(olsurf, ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM);
         zwlr_layer_surface_v1_set_size(olsurf, int(cfg.osd_w * S), int(cfg.osd_h * S));
@@ -5609,9 +5655,11 @@ void draw_osd() {
     if (!b) { pending_draw = true; return; }
     cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, OBW, OBH, OBW * 4);
     cairo_t* cr = cairo_create(cs);
-    paint_osd(cr);
+    double v = anim_v(osd_t0, cfg.pop_anim_ms);
+    paint_faded(cr, v, 0, (1 - v) * cfg.card_rise_px * S, [](cairo_t* c) { paint_osd(c); });
     cairo_destroy(cr);
     cairo_surface_destroy(cs);
+    if (anim_on(osd_t0, cfg.pop_anim_ms)) frame_sets(osurf, &odirty);
     wl_surface_attach(osurf, b->b, 0, 0);
     wl_surface_damage_buffer(osurf, 0, 0, OBW, OBH);
     wl_surface_commit(osurf);
@@ -5643,10 +5691,10 @@ void idle_pause_sync() {
     signal_named(cfg.idle_daemon, want ? SIGUSR1 : SIGUSR2);
 }
 
-std::string toggles_path() { return runtime_dir() + "/" + cfg.toggles_file; }
+std::string toggles_path() { return fs::path(session_path()).parent_path() / cfg.toggles_file; }
 void toggles_save() { std::ofstream(toggles_path()) << awake << " " << ov_on << " " << hidden << "\n"; }
 
-void toggles_restore() {  // a restarted bar picks up Stay awake, the overlay and a hidden bar for this login
+void toggles_restore() {  // a restarted bar (or a new boot) picks up Stay awake, the overlay and a hidden bar
     bool a = false, o = false, h = false;
     if (!(std::ifstream(toggles_path()) >> a >> o >> h)) return;
     awake = a;
@@ -5663,7 +5711,7 @@ void set_profile(const std::string& p) {
 
 void game_toggle() {
     game = !game;
-    std::string file = runtime_dir() + "/" + cfg.game_file;
+    std::string file = fs::path(session_path()).parent_path() / cfg.game_file;
     if (game) {
         did_dnd = theme.game_dnd && !dnd_on;
         did_profile = !power.empty() && !theme.game_profile.empty() && theme.game_profile != power;
@@ -5689,7 +5737,7 @@ void game_toggle() {
 
 // A bar that died in game mode left things as game mode set them: undo them now.
 void game_recover() {  // a restarted bar carries on in game mode (DND, profile, hidden bar stay as they are)
-    std::ifstream f(runtime_dir() + "/" + cfg.game_file);
+    std::ifstream f(fs::path(session_path()).parent_path() / cfg.game_file);
     if (!(f >> did_dnd >> did_hide >> did_pause >> did_profile >> game_prev_power)) return;
     game = true;
     idle_pause_sync();

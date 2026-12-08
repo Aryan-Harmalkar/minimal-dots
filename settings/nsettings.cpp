@@ -73,8 +73,8 @@ struct Strings {
     std::string compress_qs[3] = {"Lossless", "Visually lossless", "Small"};
     std::string panel_width = "Width", panel_open = "Open now", panel_show = "Show", width_fmt = "%d %%";
     std::string panel_notifs = "Notifications shown", tiles_card = "Tiles", sections_card = "Sections";
-    std::string panel_names[PANEL_ITEMS] = {"Wi-Fi", "Bluetooth", "Do Not Disturb", "Stay awake", "Game mode", "Power profile", "Battery saver", "Break reminders", "Timer", "Camera & mic",
-                                   "Sound", "Calendar", "System monitor", "Digital wellbeing", "Disk activity", "Network speed & data",
+    std::string panel_names[PANEL_ITEMS] = {"Wi-Fi", "Bluetooth", "Sound", "Do Not Disturb", "Camera & mic", "Power profile", "Battery saver", "Stay awake",
+                                   "Break reminders", "Timer", "Game mode", "Digital wellbeing", "System monitor", "Disk activity", "Calendar", "Network speed & data",
                                    "Volume & brightness", "Now playing", "Notifications", "Battery, CPU, RAM, time"};
     std::string fx_card = "Transitions", fx_speed = "Length", fx_speed_desc = "Each change picks one of the switched-on ones";
     std::string fx_all = "All", fx_none = "None", fx_pick = "Use", ms_fmt = "%.1f s";
