@@ -31,6 +31,14 @@ inline void set_font(PangoLayout* L, double pt, bool bold = false) {
     pango_font_description_free(fd);
 }
 
+inline void set_font_light(PangoLayout* L, double pt) {  // big numbers: the theme's font in a light weight
+    set_font(L, pt);
+    PangoFontDescription* fd = pango_font_description_copy(pango_layout_get_font_description(L));
+    pango_font_description_set_weight(fd, PANGO_WEIGHT_LIGHT);
+    pango_layout_set_font_description(L, fd);
+    pango_font_description_free(fd);
+}
+
 // Height of one line of text at design size pt, measured in the theme's font, size and weight (logical px). Rows and
 // boxes that hold text must be at least this tall, or a bigger font / font.scale spills text out of them.
 inline int text_h(double pt, bool bold = false) {

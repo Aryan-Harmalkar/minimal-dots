@@ -207,6 +207,7 @@ struct Config {
     double label_frac = 0.6;  // a row's label and description take at most this much of it; the control has the rest
     double min_shrink = 0.6;  // a control too wide for its row shrinks its text, down to this much
     double title_pt = 15, page_pt = 21, header_pt = 9.5, label_pt = 10.5, desc_pt = 8.5, value_pt = 9.5, icon_pt = 13;
+    double header_spacing = 1.5;  // pt between the capitals of a card title
     double preview_big = 1.3;            // font preview headline, relative to label_pt
     int slider_w = 220, value_w = 52, knob = 18, track_h = 4;
     int switch_w = 42, switch_h = 24, switch_inset = 3;
@@ -535,9 +536,8 @@ void segmented(double right, double y, const std::vector<std::string>& opts, int
 void button(double right, double y, const std::string& label, std::function<void()> click, bool accent = false) {
     set_font(L, cfg.value_pt, true);
     double w = text_size(label).first + 2 * cfg.btn_pad, x = right - w, by = y + (cfg.row_h - cfg.btn_h) / 2.0;
-    round_rect(cr, x, by, w, cfg.btn_h, cfg.btn_h / 2.0);
-    fill(accent ? pal.accent : pal.border);
-    text(x + w / 2, by, cfg.btn_h, label, accent ? pal.surface : pal.text, 1);
+    (void)accent;  // every row button is text in the accent: the row's one action, no pill
+    text(x + w / 2, by, cfg.btn_h, label, pal.accent, 1);
     add_hit({x, by, x + w, by + cfg.btn_h, 0, [=](double, double) { click(); }, nullptr, nullptr, click});
 }
 
@@ -571,8 +571,15 @@ void choice(double right, double y, const std::string& label, std::vector<std::s
 
 // A card of `rows` rows; `below` / `above` add free space under / over them (charts, previews).
 double card(const std::string& title, int rows, double below = 0, double above = 0) {
-    set_font(L, cfg.header_pt, true);
-    text(cx0 + cfg.row_pad, cy, cfg.header_h, title, pal.muted, 0, int(cx1 - cx0 - 2 * cfg.row_pad));
+    set_font(L, cfg.header_pt);  // small spaced capitals
+    std::string head = title;
+    for (auto& ch : head) ch = char(toupper((unsigned char)ch));
+    PangoAttrList* spaced = pango_attr_list_new();
+    pango_attr_list_insert(spaced, pango_attr_letter_spacing_new(int(cfg.header_spacing * PANGO_SCALE)));
+    pango_layout_set_attributes(L, spaced);
+    text(cx0 + cfg.row_pad, cy, cfg.header_h, head, pal.muted, 0, int(cx1 - cx0 - 2 * cfg.row_pad));
+    pango_layout_set_attributes(L, nullptr);
+    pango_attr_list_unref(spaced);
     cy += cfg.header_h;
     double h = rows * cfg.row_h + below + above, top = cy;
     round_rect(cr, cx0, top, cx1 - cx0, h, cfg.card_radius);

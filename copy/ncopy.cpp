@@ -928,9 +928,12 @@ double text(double x, double y, double h, const std::string& s, uint32_t c, int 
 double button(double right, double y, const std::string& label, std::function<void()> click, uint32_t bg, uint32_t fg, bool off = false) {
     set_font(L, cfg.value_pt, true);
     double w = text_size(label).first + 2 * cfg.btn_pad, x = right - w;
-    round_rect(cr, x, y, w, cfg.btn_h, cfg.btn_h / 2.0);
-    fill(off ? pal.border : bg, off ? 0.5 : 1);
-    text(x + w / 2, y, cfg.btn_h, label, off ? pal.muted : fg, 1);
+    bool secondary = bg == pal.border;  // a secondary action: plain muted text, no box
+    if (!secondary) {
+        round_rect(cr, x, y, w, cfg.btn_h, cfg.btn_h / 2.0);
+        fill(off ? pal.border : bg, off ? 0.5 : 1);
+    }
+    text(x + w / 2, y, cfg.btn_h, label, off || secondary ? pal.muted : fg, 1);
     if (!off) hits.push_back({x, y, right, y + cfg.btn_h, std::move(click)});
     return x;
 }

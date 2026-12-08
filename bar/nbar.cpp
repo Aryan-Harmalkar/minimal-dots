@@ -3289,10 +3289,10 @@ void draw_tray(cairo_t* cr, PangoLayout* L) {
         } else { auto [w, h] = layout(L, txt.tray); show(cr, L, p + (cfg.tray_icon - w) / 2.0, y + (rh - h) / 2.0, pal.muted); }
         auto [qw, qh] = layout(L, esc(txt.tray_quit));
         double qx = PW - p - qw;
-        show(cr, L, qx, y + (rh - qh) / 2.0, pal.warn);
+        show(cr, L, qx, y + (rh - qh) / 2.0, pal.muted);
         auto [ow, oh] = layout(L, esc(txt.tray_open));
         double ox = qx - cfg.tray_btn_gap - ow;
-        show(cr, L, ox, y + (rh - oh) / 2.0, pal.accent);
+        show(cr, L, ox, y + (rh - oh) / 2.0, pal.text);
         double nx = p + cfg.tray_icon + cfg.icon_gap;
         std::string chev = a.has_menu() ? col(pal.muted, open ? txt.tray_less : txt.tray_more) + " " : "";
         auto [nw, nh] = layout(L, chev + esc(a.name), int(ox - cfg.tray_btn_gap - nx));
@@ -5309,14 +5309,16 @@ void draw_timer(cairo_t* cr, PangoLayout* L) {
     int p = cfg.popup_pad, rh = cfg.row_h;
     double y = p / 2.0, w = PW - 2 * p;
     int64_t now = wall_ms();
-    auto pill = [&](double x, double pw, const std::string& t, bool on, PAct act, int idx) {  // a button: label centred
+    auto pill = [&](double x, double pw, const std::string& t, bool on, PAct act, int idx) {  // on: accent pill; off: plain text
         double ph = rh - 8;
-        round_rect(cr, x + 2, y + 4, pw - 4, ph, ph / 2);
-        rgb(cr, on ? pal.accent : pal.border);
-        cairo_fill(cr);
-        set_font(L, cfg.popup_pt, true);
+        if (on) {
+            round_rect(cr, x + 2, y + 4, pw - 4, ph, ph / 2);
+            rgb(cr, pal.accent);
+            cairo_fill(cr);
+        }
+        set_font(L, cfg.popup_pt, on);
         auto [tw, th] = layout(L, esc(t), int(pw - 8));
-        show(cr, L, x + (pw - tw) / 2.0, y + (rh - th) / 2.0, on ? pal.surface : pal.text);
+        show(cr, L, x + (pw - tw) / 2.0, y + (rh - th) / 2.0, on ? pal.surface : pal.muted);
         phits.push_back({x, y, x + pw, y + rh, act, idx});
     };
     for (int i = 0; i < 2; i++) pill(p + i * w / 2, w / 2, txt.timer_tabs[i], timer_tab == i, PA_TM_TAB, i);
@@ -5324,7 +5326,8 @@ void draw_timer(cairo_t* cr, PangoLayout* L) {
     bool sw = timer_tab == 0;
     std::string big = sw ? fmt_clock(sw_elapsed(tmr, now), true) : fmt_clock(cd_remaining(tmr, now) + (tmr.cd_end ? 999 : 0), false);
     if (!sw && !cd_active(tmr) && !tmr.cd_total) big = fmt_clock(cfg.timer_default_min * 60000LL, false);
-    set_font(L, cfg.timer_pt, true);
+    big = "<span weight=\"light\">" + big + "</span>";
+    set_font(L, cfg.timer_pt);
     auto [bw, bh] = layout(L, big);
     bool running = sw ? tmr.sw_start != 0 : tmr.cd_end != 0;
     show(cr, L, (PW - bw) / 2.0, y + (cfg.timer_big_h - bh) / 2.0, running ? pal.text : pal.muted);

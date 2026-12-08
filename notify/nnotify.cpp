@@ -292,7 +292,7 @@ void paint(cairo_t* cr) {
         round_rect(cr, lw / 2, n.y + lw / 2, W - lw, n.h - lw, cfg.radius);
         rgb(cr, pal.surface);
         cairo_fill_preserve(cr);
-        rgb(cr, n.critical ? pal.warn : pal.border);
+        rgb(cr, pal.border);  // critical: its title and icon say so, not a frame
         cairo_set_line_width(cr, lw);
         cairo_stroke(cr);
 
@@ -308,7 +308,7 @@ void paint(cairo_t* cr) {
             set_font(L, cfg.icon_pt);
             int gh = layout(L, txt.icon_fallback, cfg.icon, 1);
             pango_layout_set_alignment(L, PANGO_ALIGN_CENTER);
-            rgb(cr, pal.accent);
+            rgb(cr, n.critical ? pal.warn : pal.accent);
             cairo_move_to(cr, p, iy + (cfg.icon - gh) / 2.0);
             pango_cairo_show_layout(cr, L);
             pango_layout_set_alignment(L, PANGO_ALIGN_LEFT);
@@ -323,7 +323,7 @@ void paint(cairo_t* cr) {
         y += ah + cfg.line_gap;
         set_font(L, cfg.title_pt, true);
         int sh = layout(L, esc(n.summary), text_w(), 2);
-        rgb(cr, pal.text);
+        rgb(cr, n.critical ? pal.warn : pal.text);
         cairo_move_to(cr, tx, y);
         pango_cairo_show_layout(cr, L);
         y += sh + cfg.line_gap;

@@ -52,7 +52,7 @@ struct Config {
     int btn = 96, gap = 28;            // button diameter, least space between buttons
     int label_space = 24;              // least space between two labels; the gap grows to keep it
     int label_gap = 12, key_gap = 2, confirm_gap = 28;
-    int ring_w = 2;                    // selection ring
+    double sel_alpha = 0.22;           // the selected button: accent at this opacity
     double dim = 0.72;                 // background darkening (labels must stay readable on bright wallpapers)
     int confirm_s = 4;                 // seconds a dangerous action stays armed
     xkb_keysym_t hotkeys[ACTION_COUNT] = {XKB_KEY_l, XKB_KEY_s, XKB_KEY_d, XKB_KEY_e, XKB_KEY_r, XKB_KEY_p};
@@ -205,11 +205,10 @@ void paint(cairo_t* cr) {
         cairo_arc(cr, cx, y + r, r, 0, 2 * M_PI);
         rgb(cr, is_armed ? pal.warn : pal.surface);
         cairo_fill(cr);
-        if (i == sel) {
-            cairo_arc(cr, cx, y + r, r - cfg.ring_w / 2.0, 0, 2 * M_PI);
-            rgb(cr, is_armed ? pal.text : pal.accent);
-            cairo_set_line_width(cr, cfg.ring_w);
-            cairo_stroke(cr);
+        if (i == sel && !is_armed) {  // the chosen one: a soft accent fill, no ring
+            cairo_arc(cr, cx, y + r, r, 0, 2 * M_PI);
+            cairo_set_source_rgba(cr, (pal.accent >> 16 & 255) / 255.0, (pal.accent >> 8 & 255) / 255.0, (pal.accent & 255) / 255.0, cfg.sel_alpha);
+            cairo_fill(cr);
         }
         set_font(L, cfg.icon_pt);
         pango_layout_set_text(L, txt.icons[i].c_str(), -1);
@@ -219,7 +218,7 @@ void paint(cairo_t* cr) {
         cairo_move_to(cr, cx - iw / 2.0, y + r - ih / 2.0);
         pango_cairo_show_layout(cr, L);
         double ly = y + cfg.btn + cfg.label_gap;
-        centred(cr, L, cx, ly, txt.labels[i], i == sel ? pal.accent : pal.text, cfg.label_pt);
+        centred(cr, L, cx, ly, txt.labels[i], i == sel ? pal.text : pal.muted, cfg.label_pt);
         int lh;
         pango_layout_get_pixel_size(L, nullptr, &lh);
         centred(cr, L, cx, ly + lh + cfg.key_gap, txt.keys[i], pal.text, cfg.key_pt);

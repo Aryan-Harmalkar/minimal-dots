@@ -94,7 +94,7 @@ Rectangle {
         anchors.horizontalCenter: parent.horizontalCenter
         anchors.bottom: field.top
         anchors.bottomMargin: root.gap * 2 * root.uiScale
-        Label { id: clock; anchors.horizontalCenter: parent.horizontalCenter; font.pixelSize: root.px(root.clockPt); font.weight: Font.Bold }
+        Label { id: clock; anchors.horizontalCenter: parent.horizontalCenter; font.pixelSize: root.px(root.clockPt); font.weight: Font.Light }
         Label { id: date; anchors.horizontalCenter: parent.horizontalCenter; font.pixelSize: root.px(root.datePt) }
     }
     Timer {
@@ -111,7 +111,7 @@ Rectangle {
         y: parent.height / 2 + root.fieldOffset * root.uiScale - height / 2
         color: root.cSurface
         border.width: root.lineW * root.uiScale
-        border.color: root.failed ? root.cWarn : root.checking ? root.cAccent : root.cBorder
+        border.color: root.cBorder  // wrong / checking: the text under it says so
 
         TextInput {
             id: password

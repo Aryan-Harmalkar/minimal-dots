@@ -67,6 +67,7 @@ struct Strings {
 
 struct Config {
     double title_pt = 15, section_pt = 9, row_pt = 10, key_pt = 8.5, small_pt = 8.5;
+    double section_spacing = 2;  // pt between the capitals of a section heading
     int max_w = 1180, margin = 60;          // card width cap, distance kept from the screen edges
     int pad = 26, header_h = 58, col_gap = 34, col_min_w = 340;
     int section_h = 30, section_gap = 16, row_h = 30;
@@ -400,7 +401,10 @@ void paint() {
     if (placed.empty()) text(txt.none, cfg.row_pt, false, card_x0 + cfg.pad, body_y0 + cfg.row_h / 2.0, pal.muted);
     for (auto& p : placed) {
         double x = card_x0 + cfg.pad + p.col * (colw + cfg.col_gap), y = body_y0 + p.y - scroll;
-        text(esc(p.s->name), cfg.section_pt, true, x, y + cfg.section_h / 2.0, pal.accent, int(colw));
+        std::string head = p.s->name;  // small spaced capitals, muted
+        for (auto& ch : head) ch = char(toupper((unsigned char)ch));
+        text("<span letter_spacing=\"" + std::to_string(int(cfg.section_spacing * 1024)) + "\">" + esc(head) + "</span>", cfg.section_pt, true, x,
+             y + cfg.section_h / 2.0, pal.muted, int(colw));
         y += cfg.section_h;
         for (auto* r : p.rows) {
             double cy = y + cfg.row_h / 2.0, kw = keys_width(*r);

@@ -382,7 +382,7 @@ void paint(Output& o, cairo_t* cr) {
     pango_layout_set_text(L, db, -1);
     pango_layout_get_pixel_size(L, nullptr, &dh);
     double dy = fy - cfg.gap * 2 - dh;
-    set_font(L, cfg.clock_pt, true);
+    set_font_light(L, cfg.clock_pt);
     int ch;
     pango_layout_set_text(L, tb, -1);
     pango_layout_get_pixel_size(L, nullptr, &ch);
@@ -394,7 +394,7 @@ void paint(Output& o, cairo_t* cr) {
     round_rect(cr, fx, fy, cfg.field_w, cfg.field_h, cfg.field_h / 2.0);
     rgb(cr, pal.surface);
     cairo_fill_preserve(cr);
-    rgb(cr, failed ? pal.warn : checking ? pal.accent : pal.border);
+    rgb(cr, pal.border);  // wrong / checking: the text under it says so
     cairo_set_line_width(cr, lw);
     cairo_stroke(cr);
     set_font(L, cfg.text_pt);

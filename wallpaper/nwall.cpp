@@ -950,7 +950,7 @@ void paint_picker(cairo_t* cr) {
             if (i == sel) {
                 double s = cfg.sel_w;
                 round_rect(cr, x - s / 2, y - s / 2, cfg.thumb_w + s, cfg.thumb_h + s, cfg.thumb_radius + s / 2);
-                rgb(cr, pal.accent);
+                rgb(cr, pal.text);  // the cursor: neutral; the accent is the open tab
                 cairo_set_line_width(cr, s);
                 cairo_stroke(cr);
             }
@@ -971,10 +971,10 @@ void paint_picker(cairo_t* cr) {
         slide_y0 = H - p - cfg.footer_h + (cfg.footer_h - cfg.tab_h) / 2.0;
         for (int i = 0; i < 5; i++) {
             bool on = theme.slideshow_min == cfg.slide_min[i];
-            if (on) { round_rect(cr, slide_x[i], slide_y0, ws[i], cfg.tab_h, cfg.tab_radius); rgb(cr, pal.accent); cairo_fill(cr); }
+            if (on) { round_rect(cr, slide_x[i], slide_y0, ws[i], cfg.tab_h, cfg.tab_radius); rgb(cr, pal.border); cairo_fill(cr); }
             pango_layout_set_text(L, txt.slide_opts[i].c_str(), -1);
             pango_layout_get_pixel_size(L, &tw, &th);
-            rgb(cr, on ? pal.surface : pal.muted);
+            rgb(cr, on ? pal.text : pal.muted);
             cairo_move_to(cr, slide_x[i] + cfg.tab_pad, slide_y0 + (cfg.tab_h - th) / 2.0);
             pango_cairo_show_layout(cr, L);
         }
