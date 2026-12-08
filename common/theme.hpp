@@ -119,9 +119,9 @@ inline bool wall_fx_on(const std::string& k) {
 inline const char* bar_modules[] = {"workspaces", "music", "clock", "speed", "data", "sysmon", "volume", "brightness",
                                     "network", "bluetooth", "tray", "timer", "notifications", "screentime", "game", "power", "battery"};
 // side panel: tiles first (PANEL_TILES of them), then sections
-inline const char* panel_items[] = {"wifi", "bluetooth", "dnd", "awake", "game", "power", "saver", "breaks", "timer", "sound", "calendar",
+inline const char* panel_items[] = {"wifi", "bluetooth", "dnd", "awake", "game", "power", "saver", "breaks", "timer", "privacy", "sound", "calendar",
                                     "system", "screentime", "disk", "network", "sliders", "media", "notifications", "stats"};
-inline constexpr int PANEL_ITEMS = sizeof(panel_items) / sizeof(*panel_items), PANEL_TILES = 14;
+inline constexpr int PANEL_ITEMS = sizeof(panel_items) / sizeof(*panel_items), PANEL_TILES = 15;
 inline bool panel_shows(const std::string& m) { auto it = theme.panel_show.find(m); return it == theme.panel_show.end() || it->second; }
 // battery saver actions: medium's run in both levels, max's only in max (Settings > Battery switches each one)
 inline const char* saver_medium_actions[] = {"profile", "refresh", "dim", "keyboard", "wallpaper", "apps", "bar", "overlay", "idle"};

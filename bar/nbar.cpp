@@ -98,6 +98,9 @@ struct Strings {
     std::string break_sound_cmd = "canberra-gtk-play", break_done_sound = "complete";  // freedesktop sounds
     std::string break_sound_theme = "ocean", break_sound_id = "alarm-clock-elapsed";  // KDE Ocean's alarm; without Ocean, the theme's own
     std::string t_timer = "Timer", timer_sub = "Stopwatch · timer";
+    std::string t_cam = "Camera", t_mic = "Microphone", i_cam = "󰄀", i_cam_off = "󰗟", i_mic = "󰍬", i_mic_off = "󰍭", s_setup = "Set up";
+    std::string cam_setup_title = "The camera switch needs a one-time setup",
+                cam_setup_body = "In niri-dots: sudo make -C system install (lets the video group switch webcams off)";
     std::string t_saver = "Battery saver", saver_icon = "󰌪", saver_levels[3] = {"Off", "Medium", "Max"};
     std::string tray = "󰀻", tray_title = "Background apps", tray_none = "No background apps", tray_open = "Open", tray_quit = "Quit";
     std::string tray_more = "󰅂", tray_less = "󰅀", tray_check = "󰄬";
@@ -264,7 +267,9 @@ struct Config {
     std::string breaks_file = "breaks";     // next to the session file: the break clock, kept over restarts and reboots
     std::string timer_file = "timer";       // next to the session file: stopwatch and countdown, kept over restarts
     std::string limits_file = "limits";     // next to the session file: today's ignored / snoozed app limits
-    std::string toggles_file = "nbar-toggles";  // in $XDG_RUNTIME_DIR: Stay awake, overlay, hidden bar, kept over a restart
+    std::string toggles_file = "nbar-toggles";
+    std::string video_class = "0e";         // USB interface class of webcams (UVC)
+    std::string usb_dir = "/sys/bus/usb/devices";  // in $XDG_RUNTIME_DIR: Stay awake, overlay, hidden bar, kept over a restart
     int saver_tick_s = 60;                    // max's minimal bar redraws this often
     // break reminders: card size and gap under the bar; a break this long or longer says "stand up"
     int break_w = 580, break_h = 76, break_gap = 12, break_pad = 16, break_btn_h = 34, break_btn_pad = 16, break_radius = 20;
@@ -1378,6 +1383,58 @@ void sink_cb(pa_context*, const pa_sink_info* i, int eol, void*) {
 
 void query_sink() { pa_operation_unref(pa_context_get_sink_info_by_name(pctx, "@DEFAULT_SINK@", sink_cb, nullptr)); }
 
+// ── camera & microphone switches (side panel) ──
+// Mic: every input muted through PulseAudio, and kept muted while switched off. Camera: the webcam's USB device
+// de-authorized, so no app can open it until it is switched on again; system/90-niri-dots-camera.rules lets the video
+// group write `authorized`. Both are remembered (session file), so they stay off after a reboot.
+bool mic_block, cam_block;
+void notify(const std::string& icon, const std::string& title, const std::string& body);
+
+std::vector<std::string> cam_devs() {  // webcams plugged in now, and the ones switched off (their interfaces are gone)
+    std::vector<std::string> v;
+    std::istringstream kept(session_get("camera_devs"));
+    for (std::string d; std::getline(kept, d, ',');) if (!d.empty()) v.push_back(d);
+    std::error_code ec;
+    for (auto& e : fs::directory_iterator(cfg.usb_dir, ec)) {
+        std::string n = e.path().filename();
+        size_t c = n.find(':');
+        if (c == std::string::npos || read_line(e.path() / "bInterfaceClass") != cfg.video_class) continue;
+        if (std::find(v.begin(), v.end(), n.substr(0, c)) == v.end()) v.push_back(n.substr(0, c));
+    }
+    return v;
+}
+
+bool cam_settable() {
+    auto d = cam_devs();
+    return !d.empty() && access((cfg.usb_dir + "/" + d[0] + "/authorized").c_str(), W_OK) == 0;
+}
+
+void cam_apply() {
+    std::string list;
+    for (auto& d : cam_devs()) {
+        std::ofstream(cfg.usb_dir + "/" + d + "/authorized") << (cam_block ? "0" : "1");
+        list += (list.empty() ? "" : ",") + d;
+    }
+    session_set("camera", cam_block ? "off" : "on");
+    session_set("camera_devs", cam_block ? list : "");
+    ndirty = true;
+}
+
+void cam_toggle() {
+    if (!cam_settable()) { notify("camera-web", txt.cam_setup_title, txt.cam_setup_body); return; }
+    cam_block = !cam_block;
+    cam_apply();
+}
+
+extern pa_context* pctx;
+void mic_apply() {  // every input (not the "Monitor of …" ones) muted or unmuted to match the switch
+    if (!pctx) return;
+    pa_operation_unref(pa_context_get_source_info_list(pctx, [](pa_context* c, const pa_source_info* i, int eol, void*) {
+        if (eol || !i || i->monitor_of_sink != PA_INVALID_INDEX || bool(i->mute) == mic_block) return;
+        pa_operation_unref(pa_context_set_source_mute_by_index(c, i->index, mic_block, nullptr, nullptr));
+    }, nullptr));
+}
+
 // Popup lists: outputs, inputs (without monitors), playing apps. Built in temp vectors, swapped in at end-of-list.
 struct AudioItem {
     uint32_t index;
@@ -1465,13 +1522,15 @@ void audio_set_default(int which, int idx) {  // PipeWire moves the streams that
 void pulse_state(pa_context* c, void*) {
     switch (pa_context_get_state(c)) {
     case PA_CONTEXT_READY:
-        pa_context_set_subscribe_callback(c, [](pa_context*, pa_subscription_event_type_t, uint32_t, void*) {
+        pa_context_set_subscribe_callback(c, [](pa_context*, pa_subscription_event_type_t t, uint32_t, void*) {
+            if (mic_block && (t & PA_SUBSCRIPTION_EVENT_FACILITY_MASK) == PA_SUBSCRIPTION_EVENT_SOURCE) mic_apply();  // a new / unmuted input
             query_sink();
             if (pop == P_AUDIO) refresh_audio();
         }, nullptr);
         pa_operation_unref(pa_context_subscribe(c, pa_subscription_mask_t(PA_SUBSCRIPTION_MASK_SINK | PA_SUBSCRIPTION_MASK_SERVER |
             PA_SUBSCRIPTION_MASK_SOURCE | PA_SUBSCRIPTION_MASK_SINK_INPUT), nullptr, nullptr));
         query_sink();
+        if (mic_block) mic_apply();
         break;
     case PA_CONTEXT_FAILED:
     case PA_CONTEXT_TERMINATED: {
@@ -3505,7 +3564,7 @@ void open_popup(Pop kind, const Hit& h, uint32_t serial, bool from_panel = false
 }
 
 // ── side panel ───────────────────────────────────────────────────────────────
-enum NAct { NA_WIFI, NA_WIFI_MORE, NA_BT, NA_BT_MORE, NA_DND, NA_AWAKE, NA_GAME, NA_POWER, NA_SAVER, NA_BREAKS, NA_TIMER, NA_VOL, NA_BRI, NA_PREV, NA_PLAY, NA_NEXT,
+enum NAct { NA_WIFI, NA_WIFI_MORE, NA_BT, NA_BT_MORE, NA_DND, NA_AWAKE, NA_GAME, NA_POWER, NA_SAVER, NA_BREAKS, NA_TIMER, NA_CAM, NA_MIC, NA_VOL, NA_BRI, NA_PREV, NA_PLAY, NA_NEXT,
             NA_CLEAR, NA_SETTINGS, NA_POWERMENU, NA_SOUND, NA_CAL, NA_SYS, NA_TIME, NA_KBD, NA_DISK };
 struct NHit { double x0, y0, x1, y1; NAct act; };
 std::vector<NHit> nhits;
@@ -3708,7 +3767,8 @@ void paint_panel(cairo_t* cr) {
     char calb[32], sysb[48];
     strftime(calb, sizeof calb, txt.cal_fmt.c_str(), localtime(&now));
     snprintf(sysb, sizeof sysb, txt.sys_fmt.c_str(), std::max(cpu_pct, 0), std::max(mem_pct, 0));
-    struct Tile { std::string icon, title, sub; bool on; NAct act, more; bool has_more; };
+    struct Tile { std::string icon, title, sub; bool on; NAct act, more; bool has_more;
+                  bool split = false; std::string icon2 = {}, title2 = {}, sub2 = {}; bool on2 = false; NAct act2 = NA_WIFI; };  // split: a full row, two halves
     std::vector<Tile> all = {  // same order as the first PANEL_TILES of panel_items
         {wifi_on ? txt.wifi : txt.i_wifi_off, txt.t_wifi, !wifi_on ? txt.s_off : net_type == "wifi" ? net_name : txt.s_none, wifi_on, NA_WIFI, NA_WIFI_MORE, true},
         {bt_powered ? txt.bt_on : txt.bt_off, txt.t_bt, bt_adapter.empty() ? txt.s_unavail : !bt_powered ? txt.s_off : bt_name.empty() ? txt.s_on : bt_name, bt_powered, NA_BT, NA_BT_MORE, !bt_adapter.empty()},
@@ -3719,6 +3779,8 @@ void paint_panel(cairo_t* cr) {
         {txt.saver_icon, txt.t_saver, txt.saver_levels[std::clamp(theme.saver, 0, 2)], theme.saver > 0, NA_SAVER, NA_SAVER, false},
         {txt.break_icon, txt.t_breaks, break_sub(), theme.break_on, NA_BREAKS, NA_BREAKS, false},
         {txt.timer_icon, txt.t_timer, timer_active(tmr) ? timer_text() : txt.timer_sub, timer_active(tmr), NA_TIMER, NA_TIMER, true},
+        {cam_block ? txt.i_cam_off : txt.i_cam, txt.t_cam, cam_block ? txt.s_off : cam_settable() ? txt.s_on : txt.s_setup, !cam_block, NA_CAM, NA_CAM, false,
+         true, mic_block ? txt.i_mic_off : txt.i_mic, txt.t_mic, mic_block ? txt.s_off : txt.s_on, !mic_block, NA_MIC},
         {txt.vol, txt.t_sound, txt.s_sound, false, NA_SOUND, NA_SOUND, true},   // these open the bar's popups beside the panel
         {txt.i_cal, txt.t_cal, calb, false, NA_CAL, NA_CAL, true},
         {txt.cpu, txt.t_sys, sysb, false, NA_SYS, NA_SYS, true},
@@ -3727,10 +3789,41 @@ void paint_panel(cairo_t* cr) {
     };
     std::vector<Tile> tiles;  // the ones switched on in Settings > Side panel
     for (size_t i = 0; i < all.size(); i++) if (panel_shows(panel_items[i])) tiles.push_back(all[i]);
+    for (size_t i = 0, slot = 0; i < tiles.size(); i++) {  // a split tile landing mid-row swaps with the next one: no gap
+        if (tiles[i].split && slot % 2 && i + 1 < tiles.size() && !tiles[i + 1].split) std::swap(tiles[i], tiles[i + 1]);
+        slot += tiles[i].split ? 2 + slot % 2 : 1;
+    }
     double tw = (w - cfg.tile_gap) / 2, th = cfg.tile_h;
+    size_t slot = 0;  // grid cells used; a split tile takes a whole row
+    auto half = [&](double tx, double ty, double hw, const std::string& icon, const std::string& title, const std::string& sub, bool on, NAct act) {
+        double cy = ty + th / 2;  // its background is drawn with the other half (one button)
+        uint32_t fg = on ? pal.surface : pal.text, sc = on ? pal.surface : pal.muted;
+        circle(tx + 26 * FK, cy, cfg.tile_icon_r, on ? pal.surface : pal.border, on ? 0.18 : 1);
+        text(icon, cfg.title_pt, false, tx + 26 * FK, cy, fg, 1);
+        int tmax = int(hw - 50 * FK - 10);
+        text("<b>" + esc(title) + "</b>", cfg.popup_pt, true, tx + 50 * FK, cy - 8 * FK, fg, 0, tmax);
+        text(esc(sub), cfg.small_pt, false, tx + 50 * FK, cy + 9 * FK, sc, 0, tmax);
+        nhits.push_back({tx, ty, tx + hw, ty + th, act});
+    };
     for (size_t i = 0; i < tiles.size(); i++) {
         Tile& tl = tiles[i];
-        double tx = p + (i % 2) * (tw + cfg.tile_gap), ty = y + (i / 2) * (th + cfg.tile_gap), cy = ty + th / 2;
+        if (tl.split) {  // camera | microphone: one button across the row, each half its own switch
+            slot += slot % 2;
+            double ty = y + (slot / 2) * (th + cfg.tile_gap), hw = w / 2;
+            cairo_save(cr);
+            round_rect(cr, p, ty, w, th, cfg.tile_radius);
+            cairo_clip(cr);
+            card(p, ty, hw, th, 0, tl.on ? pal.accent : pal.background, tl.on ? 1 : cfg.panel_card_alpha);
+            card(p + hw, ty, hw, th, 0, tl.on2 ? pal.accent : pal.background, tl.on2 ? 1 : cfg.panel_card_alpha);
+            cairo_restore(cr);
+            card(p + hw - cfg.line_w / 2.0, ty + th * 0.22, cfg.line_w, th * 0.56, 0, pal.border, 1);  // the divide
+            half(p, ty, hw, tl.icon, tl.title, tl.sub, tl.on, tl.act);
+            half(p + hw, ty, hw, tl.icon2, tl.title2, tl.sub2, tl.on2, tl.act2);
+            slot += 2;
+            continue;
+        }
+        double tx = p + (slot % 2) * (tw + cfg.tile_gap), ty = y + (slot / 2) * (th + cfg.tile_gap), cy = ty + th / 2;
+        slot++;
         card(tx, ty, tw, th, cfg.tile_radius, tl.on ? pal.accent : pal.background, tl.on ? 1 : cfg.panel_card_alpha);
         uint32_t fg = tl.on ? pal.surface : pal.text, sub = tl.on ? pal.surface : pal.muted;
         circle(tx + 26 * FK, cy, cfg.tile_icon_r, tl.on ? pal.surface : pal.border, tl.on ? 0.18 : 1);
@@ -3745,7 +3838,7 @@ void paint_panel(cairo_t* cr) {
             nhits.push_back({split, ty, tx + tw, ty + th, tl.more});
         }
     }
-    if (!tiles.empty()) y += (tiles.size() + 1) / 2 * (th + cfg.tile_gap) + cfg.tile_gap / 2.0;
+    if (slot) y += (slot + 1) / 2 * (th + cfg.tile_gap) + cfg.tile_gap / 2.0;
 
     // network: speed now, data today / this month
     if (panel_shows("network") && !speed.empty()) {
@@ -3920,6 +4013,8 @@ void panel_click(double x, double y, uint32_t serial) {
         case NA_GAME: game_toggle(); break;
         case NA_POWER: power_cycle(); break;
         case NA_SAVER: theme.saver = (theme.saver + 1) % 3; save_theme(); ndirty = true; break;  // Off, Medium, Max; theme_cb applies it
+        case NA_CAM: cam_toggle(); break;
+        case NA_MIC: mic_block = !mic_block; session_set("mic", mic_block ? "off" : "on"); mic_apply(); ndirty = true; break;
         case NA_BREAKS: theme.break_on = !theme.break_on; break_rest(breaks); breaks.last = 0; save_theme(); break_tick(); ndirty = true; break;
         case NA_SOUND:
         case NA_CAL:
@@ -6110,6 +6205,9 @@ int main(int argc, char** argv) {
     break_restore();
     limits_restore();
     timer_restore();
+    mic_block = session_get("mic") == "off";  // applied once PulseAudio is ready
+    cam_block = session_get("camera") == "off";
+    if (cam_block && cam_settable()) cam_apply();  // a reboot authorizes the camera again
     tray_hidden_applied = theme.tray_hidden;
     ssd_read();
     ssd_alert();

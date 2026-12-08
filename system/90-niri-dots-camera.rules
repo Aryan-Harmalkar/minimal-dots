@@ -1,0 +1,4 @@
+# niri-dots: let the video group switch webcams off and on (side panel's Camera & mic tile) by de-authorizing the
+# webcam's USB device: the kernel then drops it, and no app can open it until it is authorized again.
+# Install: sudo make -C system install
+ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_interface", ATTR{bInterfaceClass}=="0e", RUN+="/usr/bin/chgrp video /sys%p/../authorized", RUN+="/usr/bin/chmod g+w /sys%p/../authorized"
