@@ -88,14 +88,15 @@ struct Strings {
     std::map<std::string, std::string> bt_icons = {{"audio-headset", "󰋋"}, {"audio-headphones", "󰋋"}, {"audio-card", "󰓃"},
         {"input-mouse", "󰍽"}, {"input-keyboard", "󰌌"}, {"input-gaming", "󰊴"}, {"phone", "󰏲"}, {"computer", "󰌢"}};
     std::string t_breaks = "Breaks", break_icon = "󰈈", break_title = "Time for a break", break_soon = "in %dm", break_now = "Now";
-    std::string break_prompt_fmt = "%s on screen · rest your eyes and body", break_start = "Start break",
-                break_wait_fmt = "Wait %d min (%d left)", break_full_title = "Break time", break_end_early = "End early",
-                break_done = "Break done", break_done_sub = "Nice, back to it", break_stats_fmt = "Today: %d taken · %d skipped";
+    std::string break_prompt_fmt = "%s on screen · %s break", break_start = "Start", break_wait_fmt = "Wait %d min",
+                break_full_title = "Take a break", break_end_early = "End early", break_done = "Break done",
+                break_done_sub = "Back to it", break_done_icon = "󰄬", break_stats_fmt = "%d taken · %d skipped today";
     std::string break_tips_eyes[3] = {"Look at something about 6 m away", "Blink slowly, then close your eyes for a moment",
                                       "Let your eyes rest on something far off"};
     std::string break_tips_body[4] = {"Stand up and stretch your arms over your head", "Roll your shoulders and turn your neck slowly",
                                       "Walk around for a minute", "Get a glass of water"};
-    std::string break_sound_cmd = "canberra-gtk-play", break_sound_id = "phone-incoming-call", break_done_sound = "complete";  // freedesktop sounds
+    std::string break_sound_cmd = "canberra-gtk-play", break_done_sound = "complete";  // freedesktop sounds
+    std::string break_sound_theme = "ocean", break_sound_id = "alarm-clock-elapsed";  // KDE Ocean's alarm; without Ocean, the theme's own
     std::string t_timer = "Timer", timer_sub = "Stopwatch · timer";
     std::string t_saver = "Battery saver", saver_icon = "󰌪", saver_levels[3] = {"Off", "Medium", "Max"};
     std::string tray = "󰀻", tray_title = "Background apps", tray_none = "No background apps", tray_open = "Open", tray_quit = "Quit";
@@ -113,7 +114,7 @@ struct Strings {
                 tools_icons[7] = {"󰹑", "󰍹", "󰖯", "󰑋", "󰑋", "󰆏", "󰗄"};
     std::string timer_icon = "󰔛", timer_tabs[2] = {"Stopwatch", "Timer"}, timer_start = "Start", timer_pause = "Pause",
                 timer_resume = "Resume", timer_lap = "Lap", timer_reset = "Reset", timer_minus = "−1m", timer_plus = "+1m",
-                timer_lap_fmt = "Lap %d", timer_done = "Time's up", timer_body = "%s timer", timer_more = "+%d min",
+                timer_lap_fmt = "Lap %d", timer_done = "Time's up", timer_body = "%s countdown", timer_more = "+%d min",
                 timer_dismiss = "Dismiss", timer_sound_id = "alarm-clock-elapsed";
     std::string copy = "󰆏", copy_fmt = "%d%%";  // bar item while ncopy transfers
     std::string tools_stop = "Stop", tools_rec_dot = "●";
@@ -129,7 +130,7 @@ struct Strings {
                 d_worn_fmt = "%d%% worn", d_errors_fmt = "%llu media errors", d_burst_title = "Heavy disk writing",
                 d_burst_fmt = "%s written in %d min, mostly by %s (%s)", d_burst_system = "system processes",
                 d_icon = "drive-harddisk";
-    std::string limit_icon = "󰔟", limit_title = "Daily limit reached", limit_body = "%s · %s a day",
+    std::string limit_icon = "󰔟", limit_title = "Daily limit reached", limit_body = "%s · %s of %s",
                 limit_more = "%d more min", limit_ignore = "Ignore today", limit_of = "%s / %s";
     std::string t_sound = "Sound", s_sound = "Outputs & apps", t_cal = "Calendar", cal_fmt = "%a, %d %b", t_sys = "System",
                 sys_fmt = "CPU %d%% · RAM %d%%", t_time = "Digital wellbeing", i_cal = "󰃭", p_net = "Network";
@@ -266,12 +267,13 @@ struct Config {
     std::string toggles_file = "nbar-toggles";  // in $XDG_RUNTIME_DIR: Stay awake, overlay, hidden bar, kept over a restart
     int saver_tick_s = 60;                    // max's minimal bar redraws this often
     // break reminders: card size and gap under the bar; a break this long or longer says "stand up"
-    int break_w = 440, break_h = 104, break_gap = 12, break_pad = 16, break_btn_h = 30, break_btn_pad = 14, break_radius = 16;
+    int break_w = 580, break_h = 76, break_gap = 12, break_pad = 16, break_btn_h = 34, break_btn_pad = 16, break_radius = 20;
     int break_move_s = 120;          // a break this long or longer gets the move-about tips
     int64_t break_nag_ms = 60000;    // an unanswered prompt alerts again this often
     int break_done_ms = 2000, break_fade_ms = 600;  // "Break done" stays this long, fading out at the end
     int flash_ms = 150;              // sound off: the screen flashes twice, this long each way
-    double flash_alpha = 0.55, break_ring_r = 120, break_ring_w = 8;
+    double flash_alpha = 0.55, break_ring_r = 130, break_ring_w = 3, break_chip_alpha = 0.16, break_label_spacing = 3;  // ring px; label letter spacing pt
+    int break_bottom = 64;           // full screen: End early and today's count sit this far above the bottom
     std::string locker = "nlock";  // no break alert while it runs (the overlay layer would cover the lock screen)
     int64_t break_max_step_ms = 120000;  // a longer gap between steps (suspend, shutdown, no bar) is time away, not use
     int64_t break_save_ms = 60000;       // the break clock goes to disk this often (and at every break, skip, snooze, exit)
@@ -330,7 +332,7 @@ void fit_sizes() {
 // ── state ────────────────────────────────────────────────────────────────────
 // Break reminders (theme break.*): screen time you are at counts towards the next break; never while idle or locked.
 // The prompt asks (Start break / Wait), the break itself is a full-screen countdown, then "Break done".
-enum BreakEvent { BREAK_NONE, BREAK_DUE, BREAK_NAG, BREAK_OVER, BREAK_TAKEN };
+enum BreakEvent { BREAK_NONE, BREAK_DUE, BREAK_NAG, BREAK_AUTO, BREAK_OVER, BREAK_TAKEN };
 struct BreakState {
     int64_t active = 0;        // ms of screen time towards the next break
     int64_t last = 0;          // the previous step
@@ -423,9 +425,10 @@ std::string fmt_clock(int64_t ms, bool tenths) {  // 4:05:09, 12:34.5 or 12:34
     return b;
 }
 
-// One step of the break clock at `now` (ms). DUE: ask; NAG: ask again (unanswered for `nag`); OVER: the full-screen
-// break ran out; TAKEN: you were away at least a break's length while it asked or ran.
-BreakEvent break_step(BreakState& b, int64_t now, bool away, int64_t every, int64_t len, int64_t nag) {
+// One step of the break clock at `now` (ms). DUE: ask; NAG: ask again (unanswered for `nag`); AUTO: every wait used,
+// so the break starts by itself; OVER: the full-screen break ran out; TAKEN: you were away a break's length while it
+// asked or ran.
+BreakEvent break_step(BreakState& b, int64_t now, bool away, int64_t every, int64_t len, int64_t nag, int max_waits) {
     int64_t dt = b.last ? std::max<int64_t>(0, now - b.last) : 0;
     b.last = now;
     if (dt > cfg.break_max_step_ms) {  // suspended, shut down or no bar meanwhile: you were away that long
@@ -451,8 +454,9 @@ BreakEvent break_step(BreakState& b, int64_t now, bool away, int64_t every, int6
     if (away) return BREAK_NONE;
     b.active += dt;
     if (now < b.snooze_until || b.active < every) return BREAK_NONE;
-    b.prompt = now;
     b.snooze_until = 0;
+    if (b.waits > 0 && b.waits >= max_waits) { break_start(b, now, len); return BREAK_AUTO; }
+    b.prompt = now;
     return BREAK_DUE;
 }
 
@@ -4805,39 +4809,46 @@ void paint_break(cairo_t* cr) {
     BreakView v = other ? BV_PROMPT : break_view;  // a limit / timer card looks like the prompt
     double k = v == BV_PROMPT ? 1 : cfg.break_dim_k, p = cfg.break_pad;
     PangoLayout* L = pango_cairo_create_layout(cr);
+    pango_layout_set_ellipsize(L, PANGO_ELLIPSIZE_END);  // one line each; a long one ends in "…"
     bhits.clear();
-    auto button = [&](const std::string& t, double x_right, double y, bool accent) {  // returns its left edge
-        set_font(L, cfg.popup_pt * k, true);
+    auto set_rgba = [&](uint32_t c, double a) { cairo_set_source_rgba(cr, (c >> 16 & 255) / 255.0, (c >> 8 & 255) / 255.0, (c & 255) / 255.0, a); };
+    // a pill (primary) or bare text (secondary); returns its left edge
+    auto button = [&](const std::string& t, double x_right, double y, bool primary) {
+        set_font(L, cfg.popup_pt * k, primary);
         auto [w, h] = layout(L, esc(t));
         double bw = w + 2 * cfg.break_btn_pad * k, bh = cfg.break_btn_h * k, x = x_right - bw;
-        round_rect(cr, x, y, bw, bh, bh / 2);
-        rgb(cr, accent ? pal.accent : pal.border);
-        cairo_fill(cr);
-        show(cr, L, x + cfg.break_btn_pad * k, y + (bh - h) / 2.0, accent ? pal.surface : pal.text);
-        bhits.push_back({x, y, x + bw, y + bh, accent});
+        if (primary) {
+            round_rect(cr, x, y, bw, bh, bh / 2);
+            rgb(cr, pal.accent);
+            cairo_fill(cr);
+        }
+        show(cr, L, x + cfg.break_btn_pad * k, y + (bh - h) / 2.0, primary ? pal.surface : pal.muted);
+        bhits.push_back({x, y, x + bw, y + bh, primary});
         return x;
     };
-    if (v == BV_PROMPT) {  // a card at the top: the break prompt, an app limit or the timer
-        std::string icon = txt.break_icon, title = txt.break_title, body, big, plain, accent;
+    if (v == BV_PROMPT) {  // one row at the top: icon chip, title over subtitle, the secondary then the primary action
+        std::string icon = txt.break_icon, title = txt.break_title, body, plain, primary;
         char b[160];
         if (alert_timer) {
             snprintf(b, sizeof b, txt.timer_body.c_str(), fmt_dur(tmr.cd_total).c_str());
             body = b;
             snprintf(b, sizeof b, txt.timer_more.c_str(), cfg.timer_more_min);
-            icon = txt.timer_icon, title = txt.timer_done, big = fmt_clock(0, false), plain = txt.timer_dismiss, accent = b;
+            icon = txt.timer_icon, title = txt.timer_done, plain = txt.timer_dismiss, primary = b;
         } else if (!alert_app.empty()) {
             auto lim = theme.app_limits.find(alert_app);
             auto used = st_today.find(alert_app);
-            snprintf(b, sizeof b, txt.limit_body.c_str(), alert_app.c_str(), fmt_dur(lim == theme.app_limits.end() ? 0 : lim->second * 60000LL).c_str());
+            snprintf(b, sizeof b, txt.limit_body.c_str(), alert_app.c_str(), fmt_dur(used == st_today.end() ? 0 : used->second).c_str(),
+                     fmt_dur(lim == theme.app_limits.end() ? 0 : lim->second * 60000LL).c_str());
             body = b;
             snprintf(b, sizeof b, txt.limit_more.c_str(), cfg.limit_more_min);
-            icon = txt.limit_icon, title = txt.limit_title, big = fmt_dur(used == st_today.end() ? 0 : used->second), plain = txt.limit_ignore, accent = b;
-        } else {  // the break: what it costs (its length), Start, and Wait while some are left
-            snprintf(b, sizeof b, txt.break_prompt_fmt.c_str(), fmt_dur(std::max<int64_t>(breaks.active, theme.break_every * 60000LL)).c_str());
+            icon = txt.limit_icon, title = txt.limit_title, plain = txt.limit_ignore, primary = b;
+        } else {
+            std::string len = theme.break_len < 60 ? std::to_string(theme.break_len) + " s" : fmt_dur(theme.break_len * 1000LL);
+            snprintf(b, sizeof b, txt.break_prompt_fmt.c_str(), fmt_dur(std::max<int64_t>(breaks.active, theme.break_every * 60000LL)).c_str(), len.c_str());
             body = b;
-            big = fmt_clock(theme.break_len * 1000LL, false), accent = txt.break_start;
-            if (int left = theme.break_waits - breaks.waits; left > 0) {
-                snprintf(b, sizeof b, txt.break_wait_fmt.c_str(), theme.break_wait, left);
+            primary = txt.break_start;
+            if (theme.break_waits - breaks.waits > 0) {
+                snprintf(b, sizeof b, txt.break_wait_fmt.c_str(), theme.break_wait);
                 plain = b;
             }
         }
@@ -4845,81 +4856,102 @@ void paint_break(cairo_t* cr) {
         round_rect(cr, lw / 2, lw / 2, BKW - lw, BKH - lw, cfg.break_radius);
         rgb(cr, pal.surface);
         cairo_fill_preserve(cr);
-        rgb(cr, pal.accent);
+        rgb(cr, pal.border);
         cairo_set_line_width(cr, lw);
         cairo_stroke(cr);
+        double chip = BKH - 2 * p, cy = BKH / 2.0;
+        cairo_new_path(cr);
+        cairo_arc(cr, p + chip / 2, cy, chip / 2, 0, 2 * M_PI);
+        set_rgba(pal.accent, cfg.break_chip_alpha);
+        cairo_fill(cr);
         set_font(L, cfg.title_pt);
         auto [iw, ih] = layout(L, icon);
-        show(cr, L, p, p, pal.accent);
-        double tx = p + iw + cfg.icon_gap;
-        set_font(L, cfg.break_count_pt, true);
-        auto [cw, ch] = layout(L, esc(big));
-        show(cr, L, BKW - p - cw, p - 2, pal.text);
+        show(cr, L, p + (chip - iw) / 2.0, cy - ih / 2.0, pal.accent);
+        double bh = cfg.break_btn_h, x = button(primary, BKW - p, cy - bh / 2, true);
+        if (!plain.empty()) x = button(plain, x - cfg.icon_gap / 2.0, cy - bh / 2, false);
+        double tx = p + chip + cfg.icon_gap, tw = x - cfg.icon_gap - tx;
         set_font(L, cfg.popup_pt, true);
-        auto [tw, th] = layout(L, esc(title), int(BKW - p - cw - cfg.icon_gap - tx));
-        show(cr, L, tx, p, pal.text);
+        auto [ttw, th] = layout(L, esc(title), int(tw));
         set_font(L, cfg.small_pt);
-        layout(L, esc(body), int(BKW - p - cw - cfg.icon_gap - tx));
-        show(cr, L, tx, p + th + 2, pal.muted);
-        double by = BKH - p - cfg.break_btn_h, x = BKW - p;
-        if (!plain.empty()) x = button(plain, x, by, false) - cfg.icon_gap;
-        button(accent, x, by, true);
+        auto [sw, sh] = layout(L, esc(body), int(tw));
+        double ty = cy - (th + sh + 2) / 2.0;
+        set_font(L, cfg.popup_pt, true);
+        layout(L, esc(title), int(tw));
+        show(cr, L, tx, ty, pal.text);
+        set_font(L, cfg.small_pt);
+        layout(L, esc(body), int(tw));
+        show(cr, L, tx, ty + th + 2, pal.muted);
         g_object_unref(L);
         return;
     }
-    // full screen: the break's countdown, or "Break done" fading out
+    // full screen: a calm page, a thin ring around light digits; "Break done" fades out the same way
     double alpha = cfg.break_full_alpha;
     if (v == BV_DONE) alpha *= std::clamp((breaks.done_until - now) / double(cfg.break_fade_ms), 0.0, 1.0);
-    cairo_set_source_rgba(cr, (pal.background >> 16 & 255) / 255.0, (pal.background >> 8 & 255) / 255.0, (pal.background & 255) / 255.0, alpha);
+    set_rgba(pal.background, alpha);
     cairo_paint(cr);
-    auto centred = [&](const std::string& t, double pt, bool bold, uint32_t c, double y) {
+    if (v == BV_DONE) cairo_push_group(cr);
+    auto centred = [&](const std::string& markup, double pt, bool bold, uint32_t c, double y) {
         set_font(L, pt, bold);
-        auto [w, h] = layout(L, t);
+        auto [w, h] = layout(L, markup);
         show(cr, L, (BKW - w) / 2.0, y, c);
         return double(h);
     };
+    auto ring = [&](double cx, double cy, double r, double part) {  // track, then the part left in the accent
+        cairo_set_line_width(cr, cfg.break_ring_w);
+        cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+        cairo_new_path(cr);
+        cairo_arc(cr, cx, cy, r, 0, 2 * M_PI);
+        rgb(cr, pal.border);
+        cairo_stroke(cr);
+        if (part <= 0) return;
+        cairo_new_path(cr);
+        cairo_arc(cr, cx, cy, r, -M_PI / 2, -M_PI / 2 + 2 * M_PI * std::min(part, 1.0));
+        rgb(cr, pal.accent);
+        cairo_stroke(cr);
+    };
+    auto label = [&](std::string t) {  // small, spaced capitals
+        for (auto& ch : t) ch = char(toupper((unsigned char)ch));
+        return "<span letter_spacing=\"" + std::to_string(int(cfg.break_label_spacing * 1024)) + "\">" + esc(t) + "</span>";
+    };
+    double cx = BKW / 2.0, cy = BKH / 2.0;
     if (v == BV_DONE) {
         bhits.push_back({0, 0, double(BKW), double(BKH), false});  // a click anywhere closes it
-        cairo_push_group(cr);
-        double y = BKH / 2.0 - cfg.break_ring_r / 2;
-        y += centred(col(pal.accent, txt.break_icon) + "  " + esc(txt.break_done), cfg.title_pt * k, true, pal.text, y) + cfg.break_gap;
-        centred(esc(txt.break_done_sub), cfg.popup_pt * k, false, pal.muted, y);
+        double r = cfg.break_ring_r * 0.5;
+        ring(cx, cy, r, 1);
+        set_font(L, cfg.title_pt * k);
+        auto [iw, ih] = layout(L, txt.break_done_icon);
+        show(cr, L, cx - iw / 2.0, cy - ih / 2.0, pal.accent);
+        double y = cy + r + 2 * cfg.break_gap;
+        y += centred(esc(txt.break_done), cfg.popup_pt * k, true, pal.text, y) + cfg.break_gap / 2;
+        centred(esc(txt.break_done_sub), cfg.small_pt * k, false, pal.muted, y);
         cairo_pop_group_to_source(cr);
         cairo_paint_with_alpha(cr, alpha / cfg.break_full_alpha);
         g_object_unref(L);
         return;
     }
     int64_t len = std::max<int64_t>(1000, theme.break_len * 1000LL), left = std::clamp<int64_t>(breaks.end - now, 0, len);
-    set_font(L, cfg.break_count_pt * k, true);  // the ring fits round the countdown at any text size
-    auto [nw, nh] = layout(L, fmt_clock(left + 999, false));
-    double r = std::max<double>(cfg.break_ring_r, std::hypot(nw / 2.0, nh / 2.0) + cfg.break_ring_w * 2), cx = BKW / 2.0, cy = BKH / 2.0;
-    std::string head = col(pal.accent, txt.break_icon) + "  " + esc(txt.break_full_title);  // above the ring
-    set_font(L, cfg.title_pt * k, true);
-    double th = layout(L, head).second;
-    centred(head, cfg.title_pt * k, true, pal.text, cy - r - 2 * cfg.break_gap - th);
-    cairo_set_line_width(cr, cfg.break_ring_w);  // the ring empties as the break runs out
-    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
-    cairo_new_path(cr);
-    cairo_arc(cr, cx, cy, r, 0, 2 * M_PI);
-    rgb(cr, pal.border);
-    cairo_stroke(cr);
-    cairo_new_path(cr);
-    cairo_arc(cr, cx, cy, r, -M_PI / 2, -M_PI / 2 + 2 * M_PI * double(left) / len);
-    rgb(cr, pal.accent);
-    cairo_stroke(cr);
-    set_font(L, cfg.break_count_pt * k, true);
-    layout(L, fmt_clock(left + 999, false));
+    std::string digits = "<span weight=\"light\">" + fmt_clock(left + 999, false) + "</span>";
+    set_font(L, cfg.break_count_pt * k * 1.4);
+    auto [nw, nh] = layout(L, digits);
+    double r = std::max<double>(cfg.break_ring_r, std::hypot(nw / 2.0, nh / 2.0) + 4 * cfg.break_ring_w);  // fits the digits
+    set_font(L, cfg.small_pt * k);
+    double lh = layout(L, label(txt.break_full_title)).second;
+    centred(label(txt.break_full_title), cfg.small_pt * k, false, pal.muted, cy - r - 2 * cfg.break_gap - lh);
+    ring(cx, cy, r, double(left) / len);
+    set_font(L, cfg.break_count_pt * k * 1.4);
+    layout(L, digits);
     show(cr, L, cx - nw / 2.0, cy - nh / 2.0, pal.text);
-    double y = cy + r + 2 * cfg.break_gap;  // a tip that fits the length, a different one each break
-    int n = breaks.taken + breaks.skipped;
+    int n = breaks.taken + breaks.skipped;  // a tip that fits the length, a different one each break
     const std::string& tip = theme.break_len >= cfg.break_move_s ? txt.break_tips_body[n % 4] : txt.break_tips_eyes[n % 3];
-    y += centred(esc(tip), cfg.popup_pt * k, false, pal.text, y) + cfg.break_gap;
-    char sb[96];
+    centred(esc(tip), cfg.popup_pt * k, false, pal.text, cy + r + 2 * cfg.break_gap);
+    char sb[96];  // today's count at the bottom, End early just above it
     snprintf(sb, sizeof sb, txt.break_stats_fmt.c_str(), breaks.taken, breaks.skipped);
-    y += centred(esc(sb), cfg.small_pt * k, false, pal.muted, y) + 2 * cfg.break_gap;
-    set_font(L, cfg.popup_pt * k, true);  // End early, small and plain, under it all
+    set_font(L, cfg.small_pt * k);
+    double stats_h = layout(L, esc(sb)).second, sy = BKH - cfg.break_bottom - stats_h;
+    centred(esc(sb), cfg.small_pt * k, false, pal.muted, sy);
+    set_font(L, cfg.popup_pt * k);
     auto [ew, eh] = layout(L, esc(txt.break_end_early));
-    button(txt.break_end_early, (BKW + ew) / 2.0 + cfg.break_btn_pad * k, y, false);
+    button(txt.break_end_early, (BKW + ew) / 2.0 + cfg.break_btn_pad * k, sy - cfg.break_gap - cfg.break_btn_h * k, false);
     g_object_unref(L);
 }
 
@@ -5025,10 +5057,20 @@ void break_restore() {  // missing file: all zero, a fresh count
         breaks.skipped >> breaks.day;
 }
 
+// A sound from one sound theme in particular (canberra's --id plays the desktop's theme): its file in the data dirs.
+std::string theme_sound(const std::string& theme_name, const std::string& id) {
+    for (auto& d : data_dirs())
+        for (const char* ext : {".oga", ".ogg", ".wav"})
+            if (std::string f = d + "/sounds/" + theme_name + "/stereo/" + id + ext; fs::exists(f)) return f;
+    return "";
+}
+
 // Sound on: the attention sound (and a flash when nothing can be heard); off: the screen flashes twice.
 void flash_screen();
 void break_alert() {
-    if (theme.break_sound) spawn(txt.break_sound_cmd.c_str(), "--id", txt.break_sound_id.c_str());
+    if (std::string f = theme_sound(txt.break_sound_theme, txt.break_sound_id); theme.break_sound && !f.empty())
+        spawn(txt.break_sound_cmd.c_str(), "-f", f.c_str());
+    else if (theme.break_sound) spawn(txt.break_sound_cmd.c_str(), "--id", txt.break_sound_id.c_str());
     if (!theme.break_sound || muted || vol == 0) flash_screen();
 }
 
@@ -5044,13 +5086,13 @@ void break_tick() {
         breaks.last = breaks.done_until = 0;
         return;
     }
-    BreakEvent e = break_step(breaks, now, st_idle, theme.break_every * 60000LL, theme.break_len * 1000LL, cfg.break_nag_ms);
+    BreakEvent e = break_step(breaks, now, st_idle, theme.break_every * 60000LL, theme.break_len * 1000LL, cfg.break_nag_ms, theme.break_waits);
     if ((breaks.prompt || breaks.end) && process_running(cfg.locker)) {  // locked: you're away, and nothing over the lock screen
         break_rest(breaks);
         breaks.taken++;
         e = BREAK_TAKEN;
     }
-    if ((e == BREAK_DUE || e == BREAK_NAG) && !other) break_alert();
+    if ((e == BREAK_DUE || e == BREAK_NAG || e == BREAK_AUTO) && !other) break_alert();
     if (e == BREAK_OVER) {
         breaks.done_until = now + cfg.break_done_ms;
         if (theme.break_sound) spawn(txt.break_sound_cmd.c_str(), "--id", txt.break_done_sound.c_str());
@@ -5751,34 +5793,34 @@ void selftest() {
     {  // breaks: asks at the interval, again each minute, Wait twice then no more, the full-screen break, end early, away
         BreakState b;
         int64_t m = 60000, sec = 1000, t = 1'000'000, nag = m;
-        assert(break_step(b, t, false, 30 * m, m, nag) == BREAK_NONE);
-        for (int i = 1; i <= 29; i++) assert(break_step(b, t + i * m, false, 30 * m, m, nag) == BREAK_NONE);
-        assert(break_step(b, t + 29 * m + 30 * sec, true, 30 * m, m, nag) == BREAK_NONE && b.active == 29 * m);  // away: not counted
-        assert(break_step(b, t + 31 * m, false, 30 * m, m, nag) == BREAK_DUE && b.prompt);  // 90 s more use: asks
-        assert(break_step(b, t + 31 * m + 30 * sec, false, 30 * m, m, nag) == BREAK_NONE);
-        assert(break_step(b, t + 32 * m, false, 30 * m, m, nag) == BREAK_NAG);  // unanswered a minute: asks again
+        assert(break_step(b, t, false, 30 * m, m, nag, 2) == BREAK_NONE);
+        for (int i = 1; i <= 29; i++) assert(break_step(b, t + i * m, false, 30 * m, m, nag, 2) == BREAK_NONE);
+        assert(break_step(b, t + 29 * m + 30 * sec, true, 30 * m, m, nag, 2) == BREAK_NONE && b.active == 29 * m);  // away: not counted
+        assert(break_step(b, t + 31 * m, false, 30 * m, m, nag, 2) == BREAK_DUE && b.prompt);  // 90 s more use: asks
+        assert(break_step(b, t + 31 * m + 30 * sec, false, 30 * m, m, nag, 2) == BREAK_NONE);
+        assert(break_step(b, t + 32 * m, false, 30 * m, m, nag, 2) == BREAK_NAG);  // unanswered a minute: asks again
         assert(break_wait(b, t + 32 * m, 2 * m, 2) && !b.prompt);
-        assert(break_step(b, t + 33 * m, false, 30 * m, m, nag) == BREAK_NONE);
-        assert(break_step(b, t + 34 * m, false, 30 * m, m, nag) == BREAK_DUE);  // the wait is over
+        assert(break_step(b, t + 33 * m, false, 30 * m, m, nag, 2) == BREAK_NONE);
+        assert(break_step(b, t + 34 * m, false, 30 * m, m, nag, 2) == BREAK_DUE);  // the wait is over
         assert(break_wait(b, t + 34 * m, 2 * m, 2) && b.waits == 2);
-        assert(break_step(b, t + 36 * m, false, 30 * m, m, nag) == BREAK_DUE && !break_wait(b, t + 36 * m, 2 * m, 2));  // none left
-        break_start(b, t + 36 * m, m);
-        assert(!b.prompt && b.end == t + 37 * m);
-        assert(break_step(b, t + 36 * m + 30 * sec, true, 30 * m, m, nag) == BREAK_NONE);  // away during it: it runs on
-        assert(break_step(b, t + 37 * m, false, 30 * m, m, nag) == BREAK_OVER && b.active == 0 && b.taken == 1 && b.waits == 0);
+        assert(break_step(b, t + 36 * m, false, 30 * m, m, nag, 2) == BREAK_AUTO && !b.prompt && b.end == t + 37 * m);  // waits used: starts
+        assert(break_step(b, t + 36 * m + 30 * sec, true, 30 * m, m, nag, 2) == BREAK_NONE);  // away during it: it runs on
+        assert(break_step(b, t + 37 * m, false, 30 * m, m, nag, 2) == BREAK_OVER && b.active == 0 && b.taken == 1 && b.waits == 0);
         b.active = 30 * m;  // asked, started, ended early
-        assert(break_step(b, t + 38 * m, false, 30 * m, m, nag) == BREAK_DUE);
+        assert(break_step(b, t + 37 * m + 30 * sec, false, 30 * m, m, nag, 0) == BREAK_DUE && break_wait(b, t, m, 0) == false);  // no waits allowed: asks, no auto
+        b.prompt = 0;
+        assert(break_step(b, t + 38 * m, false, 30 * m, m, nag, 2) == BREAK_DUE);
         break_start(b, t + 38 * m, m);
         break_end_early(b);
         assert(b.skipped == 1 && !b.end && b.active == 0);
         b.active = 30 * m;  // asked, then a suspend longer than the break: taken
-        assert(break_step(b, t + 39 * m, false, 30 * m, m, nag) == BREAK_DUE);
-        assert(break_step(b, t + 49 * m, false, 30 * m, m, nag) == BREAK_TAKEN && b.taken == 2 && !b.prompt);
+        assert(break_step(b, t + 39 * m, false, 30 * m, m, nag, 2) == BREAK_DUE);
+        assert(break_step(b, t + 49 * m, false, 30 * m, m, nag, 2) == BREAK_TAKEN && b.taken == 2 && !b.prompt);
         b.last = t;  // a gap shorter than the break: neither use nor a break
         b.active = 20 * m;
-        assert(break_step(b, t + 3 * m, false, 30 * m, 5 * m, nag) == BREAK_NONE && b.active == 20 * m);
+        assert(break_step(b, t + 3 * m, false, 30 * m, 5 * m, nag, 2) == BREAK_NONE && b.active == 20 * m);
         b.last = t;  // a quick bar restart: the count carries on
-        assert(break_step(b, t + 2000, false, 30 * m, m, nag) == BREAK_NONE && b.active == 20 * m + 2000);
+        assert(break_step(b, t + 2000, false, 30 * m, m, nag, 2) == BREAK_NONE && b.active == 20 * m + 2000);
     }
     {  // timer: stopwatch with laps, countdown pause / resume / +-, running out
         TimerState t;
