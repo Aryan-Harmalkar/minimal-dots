@@ -3482,9 +3482,10 @@ void frame_sets(wl_surface* s, bool* flag) {  // redraw at the compositor's next
 template <class F> void paint_faded(cairo_t* cr, double v, double dx, double dy, F paint) {  // the frame at opacity v, moved (px)
     if (v >= 1) { paint(cr); return; }
     cairo_push_group(cr);
-    cairo_translate(cr, dx, dy);
+    cairo_translate(cr, std::round(dx), std::round(dy));  // whole pixels: text stays sharp while it moves
     paint(cr);
     cairo_pop_group_to_source(cr);
+    cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_NEAREST);  // never resampled
     cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
     cairo_paint_with_alpha(cr, v);
 }
