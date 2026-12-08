@@ -1388,6 +1388,7 @@ void query_sink() { pa_operation_unref(pa_context_get_sink_info_by_name(pctx, "@
 // de-authorized, so no app can open it until it is switched on again; system/90-niri-dots-camera.rules lets the video
 // group write `authorized`. Both are remembered (session file), so they stay off after a reboot.
 bool mic_block, cam_block;
+bool mic_all_muted;  // every input is muted now (by us or anyone): the tile says Off
 void notify(const std::string& icon, const std::string& title, const std::string& body);
 
 std::vector<std::string> cam_devs() {  // webcams plugged in now, and the ones switched off (their interfaces are gone)
@@ -1427,6 +1428,18 @@ void cam_toggle() {
 }
 
 extern pa_context* pctx;
+int mic_n, mic_muted;  // counted while the list comes in
+void mic_query() {
+    if (!pctx) return;
+    mic_n = mic_muted = 0;
+    pa_operation_unref(pa_context_get_source_info_list(pctx, [](pa_context*, const pa_source_info* i, int eol, void*) {
+        if (eol) { if (bool m = mic_n > 0 && mic_muted == mic_n; m != mic_all_muted) { mic_all_muted = m; ndirty = true; } return; }
+        if (!i || i->monitor_of_sink != PA_INVALID_INDEX) return;
+        mic_n++;
+        mic_muted += i->mute != 0;
+    }, nullptr));
+}
+
 void mic_apply() {  // every input (not the "Monitor of …" ones) muted or unmuted to match the switch
     if (!pctx) return;
     pa_operation_unref(pa_context_get_source_info_list(pctx, [](pa_context* c, const pa_source_info* i, int eol, void*) {
@@ -1523,7 +1536,10 @@ void pulse_state(pa_context* c, void*) {
     switch (pa_context_get_state(c)) {
     case PA_CONTEXT_READY:
         pa_context_set_subscribe_callback(c, [](pa_context*, pa_subscription_event_type_t t, uint32_t, void*) {
-            if (mic_block && (t & PA_SUBSCRIPTION_EVENT_FACILITY_MASK) == PA_SUBSCRIPTION_EVENT_SOURCE) mic_apply();  // a new / unmuted input
+            if ((t & PA_SUBSCRIPTION_EVENT_FACILITY_MASK) == PA_SUBSCRIPTION_EVENT_SOURCE) {
+                if (mic_block) mic_apply();  // a new / unmuted input while switched off
+                mic_query();
+            }
             query_sink();
             if (pop == P_AUDIO) refresh_audio();
         }, nullptr);
@@ -1531,6 +1547,7 @@ void pulse_state(pa_context* c, void*) {
             PA_SUBSCRIPTION_MASK_SOURCE | PA_SUBSCRIPTION_MASK_SINK_INPUT), nullptr, nullptr));
         query_sink();
         if (mic_block) mic_apply();
+        mic_query();
         break;
     case PA_CONTEXT_FAILED:
     case PA_CONTEXT_TERMINATED: {
@@ -3780,7 +3797,8 @@ void paint_panel(cairo_t* cr) {
         {txt.break_icon, txt.t_breaks, break_sub(), theme.break_on, NA_BREAKS, NA_BREAKS, false},
         {txt.timer_icon, txt.t_timer, timer_active(tmr) ? timer_text() : txt.timer_sub, timer_active(tmr), NA_TIMER, NA_TIMER, true},
         {cam_block ? txt.i_cam_off : txt.i_cam, txt.t_cam, cam_block ? txt.s_off : cam_settable() ? txt.s_on : txt.s_setup, !cam_block, NA_CAM, NA_CAM, false,
-         true, mic_block ? txt.i_mic_off : txt.i_mic, txt.t_mic, mic_block ? txt.s_off : txt.s_on, !mic_block, NA_MIC},
+         true, mic_block || mic_all_muted ? txt.i_mic_off : txt.i_mic, txt.t_mic, mic_block || mic_all_muted ? txt.s_off : txt.s_on,
+         !(mic_block || mic_all_muted), NA_MIC},
         {txt.vol, txt.t_sound, txt.s_sound, false, NA_SOUND, NA_SOUND, true},   // these open the bar's popups beside the panel
         {txt.i_cal, txt.t_cal, calb, false, NA_CAL, NA_CAL, true},
         {txt.cpu, txt.t_sys, sysb, false, NA_SYS, NA_SYS, true},
@@ -4014,7 +4032,12 @@ void panel_click(double x, double y, uint32_t serial) {
         case NA_POWER: power_cycle(); break;
         case NA_SAVER: theme.saver = (theme.saver + 1) % 3; save_theme(); ndirty = true; break;  // Off, Medium, Max; theme_cb applies it
         case NA_CAM: cam_toggle(); break;
-        case NA_MIC: mic_block = !mic_block; session_set("mic", mic_block ? "off" : "on"); mic_apply(); ndirty = true; break;
+        case NA_MIC:  // from what it is now: all muted turns them on, anything else turns them off
+            mic_block = !(mic_block || mic_all_muted);
+            session_set("mic", mic_block ? "off" : "on");
+            mic_apply();
+            ndirty = true;
+            break;
         case NA_BREAKS: theme.break_on = !theme.break_on; break_rest(breaks); breaks.last = 0; save_theme(); break_tick(); ndirty = true; break;
         case NA_SOUND:
         case NA_CAL:
