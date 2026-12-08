@@ -1608,6 +1608,7 @@ const wl_pointer_listener ptr_lis = {
         if (style) {
             if (bar_click(px, py)) return;
             int i = look_hit(px, py), n = int(imgs.size());
+            if (i < 0) { running = false; return; }  // empty space (the strip covers the whole screen): close, like Esc
             if (i == sel) choose(i);
             else if (i >= 0) {
                 int d = i - sel;
