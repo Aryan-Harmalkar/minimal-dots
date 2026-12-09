@@ -1,6 +1,8 @@
 # Every program at once: make, make test, make preview, make install [PREFIX=... DESTDIR=...], make clean.
 # make config links niri/config.kdl into the niri config dir.
 PROGRAMS := bar launcher keys notify wallpaper lock idle clipboard screenshot power settings fps copy
+# ndepth (wallpaper "subject first" reveal) only when ONNX Runtime is installed; without it that transition is a fade
+PROGRAMS += $(if $(shell pkg-config --exists libonnxruntime && echo y),depth)
 # nidle has no self-test
 TESTED   := common $(filter-out idle,$(PROGRAMS))
 NIRI_DIR ?= $(or $(XDG_CONFIG_HOME),$(HOME)/.config)/niri

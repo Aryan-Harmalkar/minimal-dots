@@ -37,6 +37,9 @@ Arch packages (other distros: the same libraries under their names):
     sudo pacman -S --needed nm-connection-editor blueman
     # optional: live wallpapers (nlive; libmpv is opened only when a video plays). VA-API: mesa (AMD/Intel)
     sudo pacman -S --needed mpv
+    # optional: the "subject first" wallpaper reveal (ndepth, built only when this is installed), then
+    # `make -C depth model` fetches its 50 MB depth model (Depth Anything V2 Small, Apache-2.0) once
+    sudo pacman -S --needed onnxruntime-cpu
 
 Then, from the repo root:
 
@@ -187,10 +190,16 @@ Build: `cd idle && make && make install`. Started by niri.
 Build: `cd wallpaper && make && make test && make install`.
 
 - `nwall pick lock`: the same picker with still images only; the choice becomes the lock / login screen wallpaper.
-- Every wallpaper change animates with a random transition from the pool chosen in Settings > Wallpaper (19: fade,
-  slides, covers, circle, diamond, clock, doors, wipes, blinds, checker, dissolve, zoom in / out), never the same twice;
-  length there too. Frames follow the display's refresh rate. Screen-size JPEGs in `$XDG_CACHE_HOME/nwall/screen`
-  make the switch start at once; a low-priority `nwall cache` process fills them after start and each time the picker opens.
+- Every wallpaper change animates with a random transition from the pool chosen in Settings > Wallpaper (23: fade,
+  slides, covers, circle, diamond, clock, doors, wipes, blinds, checker, dissolve, zoom in / out, dust, tilt away,
+  slices, subject first), never the same twice; length there too. Frames follow the display's refresh rate.
+  Screen-size JPEGs in `$XDG_CACHE_HOME/nwall/screen` make the switch start at once; a low-priority `nwall cache`
+  process fills them after start and each time the picker opens.
+- Subject first: the new wallpaper comes in from near to far, so the character or main object glows in first and the
+  scene follows (~1.5 s). Applying from the Strip or Fan picker always plays it. Its depth maps come from `ndepth`
+  (depth/, ONNX Runtime): the same `nwall cache` pass makes one per wallpaper (~1 s each, lowest priority, small grey
+  PNGs in `$XDG_CACHE_HOME/nwall/depth`). A wallpaper without one yet gets another transition; a live wallpaper's
+  video starts after the reveal.
 - `nwall` (started by niri) draws `~/.local/state/nwall/current` on the background layer, then idles; also shown
   behind the overview. First run picks a random image.
 - `Mod+T` opens the picker (thumbnail grid of `cfg.dirs`: ~/Pictures/Wallpapers, ~/Wallpapers). Arrows/hjkl,

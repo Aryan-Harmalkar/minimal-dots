@@ -111,7 +111,7 @@ inline Theme theme;
 // Wallpaper transitions by key (nwall draws them in this order, nsettings lists them).
 inline const char* wall_transitions[] = {"fade", "slide-left", "slide-right", "slide-up", "slide-down", "circle", "zoom-in",
                                          "blinds", "blinds-h", "wipe-right", "wipe-down", "doors", "diamond", "clock",
-                                         "checker", "dissolve", "zoom-out", "cover-left", "cover-up", "dust", "tilt", "slices"};
+                                         "checker", "dissolve", "zoom-out", "cover-left", "cover-up", "dust", "tilt", "slices", "reveal"};
 inline constexpr int WALL_FX_COUNT = sizeof(wall_transitions) / sizeof(*wall_transitions);
 inline bool wall_fx_on(const std::string& k) {
     return !theme.wall_fx_none && (theme.wall_fx.empty() || std::find(theme.wall_fx.begin(), theme.wall_fx.end(), k) != theme.wall_fx.end());

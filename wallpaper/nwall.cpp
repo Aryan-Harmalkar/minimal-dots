@@ -97,6 +97,14 @@ struct Config {
     // tilt: the old picture swings away round its left edge
     double tilt_focal = 1.4, tilt_shade = 0.45;  // perspective depth (of the width); how much it darkens as it turns
     // slices: angled strips of the new picture slide in one after another
+    // reveal ("subject first"): the new picture comes in from near to far, by its depth map (ndepth, cached)
+    std::string depths = "nwall/depth";  // under $XDG_CACHE_HOME
+    std::string depth_cmd = "ndepth", depth_model = "niri-dots/models/depth-anything-v2-small-fp16.onnx";  // $PATH; $XDG_DATA_HOME
+    std::string fx_hint = "nwall-fx";    // in $XDG_RUNTIME_DIR: the picker asks for the next change's transition
+    int reveal_ms = 1500;                // longer than the others: two beats
+    double reveal_subject = 0.25;        // the nearest quarter is "the subject": it comes in during the first beat
+    double reveal_beat = 0.45, reveal_scene_from = 0.35;  // the subject's beat; when the rest starts following
+    double reveal_soft = 0.07, reveal_glow = 0.4, reveal_dim = 0.35;  // edge softness (of the depth range); light edge; old picture dims
     int slices = 6;
     double slice_slant = 0.3, slice_stagger = 0.08;  // lean (of the height); each strip starts this much later
     int sel_w = 2, line_w = 1, mark = 8;  // selection border, panel border, current-wallpaper dot
@@ -393,7 +401,7 @@ uint32_t vivid_accent(cairo_surface_t* img, bool light) {
 
 // same order as wall_transitions[] in theme.hpp
 enum Fx { FX_FADE, FX_SLIDE_L, FX_SLIDE_R, FX_SLIDE_U, FX_SLIDE_D, FX_CIRCLE, FX_ZOOM, FX_BLINDS, FX_BLINDS_H, FX_WIPE_R, FX_WIPE_D,
-          FX_DOORS, FX_DIAMOND, FX_CLOCK, FX_CHECKER, FX_DISSOLVE, FX_ZOOM_OUT, FX_COVER_L, FX_COVER_U, FX_DUST, FX_TILT, FX_SLICES, FX_COUNT };
+          FX_DOORS, FX_DIAMOND, FX_CLOCK, FX_CHECKER, FX_DISSOLVE, FX_ZOOM_OUT, FX_COVER_L, FX_COVER_U, FX_DUST, FX_TILT, FX_SLICES, FX_REVEAL, FX_COUNT };
 static_assert(FX_COUNT == WALL_FX_COUNT);
 cairo_surface_t *anim_from, *anim_to;  // old and new picture at screen size, only while a transition runs
 Buf anim_buf[3];
@@ -493,6 +501,87 @@ void tilt(cairo_t* cr, double e) {
     cairo_surface_mark_dirty(dst);
 }
 
+std::string depth_file(const std::string& still);
+bool on_path(const std::string& name);
+void reveal_lut(const uint32_t hist[256], uint8_t lut[256]);
+std::vector<uint8_t> reveal_rank;  // per screen pixel: 0 nearest .. 255 farthest (equalized), while a reveal runs
+double anim_raw;                   // the transition's progress before easing (the reveal times its own beats)
+
+// Depth map (bright = near) to per-pixel ranks over the screen, equalized so the same share comes in each beat.
+bool reveal_prepare(const std::string& still) {
+    reveal_rank.clear();
+    cairo_surface_t* d = load_image(depth_file(still));
+    if (!d) return false;
+    cairo_surface_flush(d);
+    int dw = cairo_image_surface_get_width(d), dh = cairo_image_surface_get_height(d), ds = cairo_image_surface_get_stride(d);
+    const unsigned char* p = cairo_image_surface_get_data(d);
+    std::vector<uint8_t> val(size_t(W) * H);
+    uint32_t hist[256] = {};
+    double k = std::max(double(W) / dw, double(H) / dh);
+    auto at = [&](int sx, int sy) { return double(p[size_t(std::clamp(sy, 0, dh - 1)) * ds + size_t(std::clamp(sx, 0, dw - 1)) * 4]); };  // grey: any channel
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++) {  // cover-fit like the wallpaper: the map's middle, scaled smoothly (no stair-step edges)
+            double fx = (x + 0.5 - (W - dw * k) / 2) / k - 0.5, fy = (y + 0.5 - (H - dh * k) / 2) / k - 0.5;
+            int sx = int(std::floor(fx)), sy = int(std::floor(fy));
+            double ax = fx - sx, ay = fy - sy;
+            double top = at(sx, sy) * (1 - ax) + at(sx + 1, sy) * ax, bot = at(sx, sy + 1) * (1 - ax) + at(sx + 1, sy + 1) * ax;
+            uint8_t v = uint8_t(std::lround(top * (1 - ay) + bot * ay));
+            val[size_t(y) * W + x] = v;
+            hist[v]++;
+        }
+    cairo_surface_destroy(d);
+    uint8_t lut[256];
+    reveal_lut(hist, lut);
+    reveal_rank.resize(val.size());
+    for (size_t i = 0; i < val.size(); i++) reveal_rank[i] = lut[val[i]];
+    return true;
+}
+
+// rank of each depth value: how much of the picture is nearer (0 = the nearest, 255 = the farthest)
+void reveal_lut(const uint32_t hist[256], uint8_t lut[256]) {
+    uint64_t total = 0, nearer = 0;
+    for (int v = 0; v < 256; v++) total += hist[v];
+    for (int v = 255; v >= 0; v--) {
+        lut[v] = uint8_t(total ? nearer * 255 / total : 0);
+        nearer += hist[v];
+    }
+}
+
+// The reveal's look at t (0..1, not eased): per rank, how much of the new picture shows and how bright its edge is.
+void reveal_tables(double t, int alpha[256], int glow[256]) {
+    auto smooth = [](double x) { x = std::clamp(x, 0.0, 1.0); return x * x * (3 - 2 * x); };
+    double s1 = smooth(t / cfg.reveal_beat), s2 = smooth((t - cfg.reveal_scene_from) / (1 - cfg.reveal_scene_from));
+    double front = cfg.reveal_subject * s1 + (1 - cfg.reveal_subject) * s2, w = cfg.reveal_soft;
+    front = front * (1 + 2 * w) - w;  // starts before the nearest, ends after the farthest: all hidden at 0, all shown at 1
+    for (int r = 0; r < 256; r++) {
+        double x = r / 255.0, a = smooth((front - x) / w + 0.5);
+        alpha[r] = int(a * 256);
+        glow[r] = int(std::max(0.0, 1 - std::fabs(x - front) / w) * cfg.reveal_glow * (1 - s2 * 0.6) * 256);
+    }
+}
+
+void reveal(cairo_t* cr, double t) {  // old picture dimmed under; the new one where its rank is in, with a light edge
+    cairo_surface_t* dst = cairo_get_target(cr);
+    cairo_surface_flush(dst);
+    cairo_surface_flush(anim_from);
+    cairo_surface_flush(anim_to);
+    uint32_t* d = (uint32_t*)cairo_image_surface_get_data(dst);
+    const uint32_t* a = (const uint32_t*)cairo_image_surface_get_data(anim_from);
+    const uint32_t* b = (const uint32_t*)cairo_image_surface_get_data(anim_to);
+    int ds = cairo_image_surface_get_stride(dst) / 4, as = cairo_image_surface_get_stride(anim_from) / 4, bs = cairo_image_surface_get_stride(anim_to) / 4;
+    int alpha[256], glow[256];
+    reveal_tables(t, alpha, glow);
+    int dim = int((1 - cfg.reveal_dim * std::clamp(t / cfg.reveal_beat, 0.0, 1.0)) * 256);
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++) {
+            int r = reveal_rank[size_t(y) * W + x];
+            uint32_t old = mix(a[size_t(y) * as + x], 0xff000000, dim), nw = b[size_t(y) * bs + x];
+            if (glow[r]) nw = mix(0xffffffff, nw, glow[r]);
+            d[size_t(y) * ds + x] = alpha[r] >= 256 ? nw : alpha[r] <= 0 ? old : mix(nw, old, alpha[r]);
+        }
+    cairo_surface_mark_dirty(dst);
+}
+
 // The transition at progress e (0 = old picture, 1 = new one).
 void compose(cairo_t* cr, int fx, double e) {
     auto paint = [cr](cairo_surface_t* img, double x, double y, double alpha) {
@@ -529,6 +618,10 @@ void compose(cairo_t* cr, int fx, double e) {
     }
     case FX_COVER_L: paint(anim_from, 0, 0, 1); paint(anim_to, (1 - e) * W, 0, 1); break;  // slides in over the old one
     case FX_DUST: paint(anim_to, 0, 0, 1); dust(cr, e); break;
+    case FX_REVEAL:
+        if (reveal_rank.size() == size_t(W) * H) reveal(cr, anim_raw);
+        else { paint(anim_from, 0, 0, 1); paint(anim_to, 0, 0, e); }  // no depth ranks: a fade
+        break;
     case FX_TILT: paint(anim_to, 0, 0, 1); tilt(cr, e); break;
     case FX_SLICES: {
         paint(anim_from, 0, 0, 1);
@@ -614,10 +707,13 @@ void keep_as_wall(Buf& b) {  // b becomes the shown wallpaper buffer
     wl_buffer_set_user_data(wall.b, &wall);  // keep the release listener pointing at the live Buf
 }
 
+bool live_pending;  // a new choice: its video (if any) starts after the transition
+void sync_live();
 void anim_step() {
     int64_t now = now_ms();
     if (now < anim_next && !anim_cb) return;  // no frame callback yet: anim_timeout() brings us back
-    double t = std::clamp((now - anim_t0) / double(theme.wall_fx_ms), 0.0, 1.0);
+    double t = std::clamp((now - anim_t0) / double(anim_fx == FX_REVEAL ? cfg.reveal_ms : theme.wall_fx_ms), 0.0, 1.0);
+    anim_raw = t;
     Buf* b = nullptr;
     for (auto& ab : anim_buf) {
         if (!ab.b && !buf_alloc(shm, ab, W, H)) continue;
@@ -639,7 +735,9 @@ void anim_step() {
     cairo_surface_destroy(anim_from);
     cairo_surface_destroy(anim_to);
     anim_from = anim_to = nullptr;
+    reveal_rank = {};
     malloc_trim(0);
+    if (live_pending) { live_pending = false; sync_live(); }  // the video starts once the change is done
 }
 
 std::string cache_path(const std::string& img, int w, int h) {
@@ -693,6 +791,17 @@ int cache_main(int w, int h) {
     for (auto& img : list_images())
         if (!fs::exists(cache_path(img, w, h)))
             if (cairo_surface_t* s = decode_cover(img, w, h, true)) cairo_surface_destroy(s);
+    // depth maps for the reveal: stills, and videos' posters; only with ndepth and its model (optional, ~1 s each)
+    if (!on_path(cfg.depth_cmd) || !fs::exists(data_home() + "/" + cfg.depth_model)) return 0;
+    std::vector<std::string> stills = list_images();
+    for (auto& v : list_videos()) if (std::string pp = poster_path(v); fs::exists(pp)) stills.push_back(pp);
+    std::string todo;
+    for (auto& s : stills) if (!fs::exists(depth_file(s))) todo += s + "\t" + depth_file(s) + "\n";
+    if (todo.empty()) return 0;
+    if (FILE* p = popen((cfg.depth_cmd + " --batch > /dev/null").c_str(), "w")) {  // inherits our lowest priority
+        fwrite(todo.data(), 1, todo.size(), p);
+        pclose(p);
+    }
     return 0;
 }
 
@@ -725,6 +834,11 @@ void draw_wallpaper() {
         if (a && a != pal.accent) { pal.accent = a; save_theme(); }  // every program follows theme.conf live
     }
     int fx = img && wall.b && wall.w == W && wall.h == H ? next_fx(anim_fx) : -1;
+    std::string hint_file = runtime_dir() + "/" + cfg.fx_hint, hint = read_line_of(hint_file);  // the picker's wish
+    if (!hint.empty()) unlink(hint_file.c_str());
+    if (fx >= 0 && hint == wall_transitions[FX_REVEAL]) fx = FX_REVEAL;
+    for (int tries = 0; fx == FX_REVEAL && !reveal_prepare(wall_path) && tries < 8; tries++) fx = next_fx(FX_REVEAL);  // no depth map yet
+    if (fx == FX_REVEAL && reveal_rank.empty()) fx = FX_FADE;
     if (fx >= 0) {  // a picture is showing and a transition is allowed: animate to the new one
         anim_from = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, W, H);
         cairo_surface_flush(anim_from);
@@ -754,6 +868,7 @@ void draw_wallpaper() {
     malloc_trim(0);  // give the decode buffers back to the system
     commit_buf(next, false);
     keep_as_wall(next);
+    if (live_pending) { live_pending = false; sync_live(); }
 }
 
 void load_choice() {
@@ -854,7 +969,12 @@ int daemon_main() {
         }
         signalfd_siginfo si;
         if (read(sfd, &si, sizeof si) != sizeof si) return;
-        if (si.ssi_signo == SIGUSR1) { load_choice(); dirty = true; sync_live(); }
+        if (si.ssi_signo == SIGUSR1) {  // a new choice: the old video stops now, the new one starts after the transition
+            load_choice();
+            dirty = true;
+            if (live_pid > 0) { kill(live_pid, SIGTERM); live_pid = 0; }
+            live_pending = true;
+        }
         else if (si.ssi_signo == SIGUSR2) {  // live settings, battery saver, picker open (new files get their screen-size copy)
             sync_live();
             arm_slideshow();
@@ -902,6 +1022,17 @@ std::string thumb_file(const std::string& p) {
 // `nwall thumbs`: makes the thumbnails the picker asks for on stdin (one path a line), newest request first (what is
 // on screen now), and answers each path on stdout when its file is ready. A picture takes 0.1-0.25 s, a video's
 // poster ~0.3 s: off the picker's thread it stays responsive. It finishes what was asked even if the picker closed.
+std::string depth_file(const std::string& still) {  // the depth map of a picture on screen (a video's: its poster's)
+    return cache_home() + "/" + cfg.depths + "/" + fs::path(thumb_file(still)).stem().string() + ".png";
+}
+
+bool on_path(const std::string& name) {
+    const char* p = getenv("PATH");
+    std::istringstream dirs(p ? p : "");
+    for (std::string d; std::getline(dirs, d, ':');) if (access((d + "/" + name).c_str(), X_OK) == 0) return true;
+    return false;
+}
+
 std::string mid_file(const std::string& p) {  // same key as the thumbnail, its own folder
     return cache_home() + "/" + cfg.mids + "/" + fs::path(thumb_file(p)).stem().string() + ".jpg";
 }
@@ -1518,7 +1649,10 @@ void choose(int i) {
         std::string live = read_live();  // rain / petals showing: redraw its still and restart it over the new picture
         if (scene_pick && is_scene(live) && scene_uses_image(scene_kind(live))) set_wallpaper(live, self_path);
     }
-    else set_wallpaper(imgs[i], self_path);
+    else {
+        if (style) write_line_to(runtime_dir() + "/" + cfg.fx_hint, wall_transitions[FX_REVEAL]);  // strip / fan: subject first
+        set_wallpaper(imgs[i], self_path);
+    }
     running = false;
 }
 
@@ -1703,6 +1837,21 @@ int picker_main(bool lock, bool scene) {
 }
 
 void selftest() {
+    {  // reveal: nearer values rank first; nothing shows at 0, everything at 1; the subject leads
+        uint32_t hist[256] = {};
+        hist[250] = 10;  // a little near (the subject), a lot far
+        hist[10] = 90;
+        uint8_t lut[256];
+        reveal_lut(hist, lut);
+        assert(lut[250] == 0 && lut[10] > lut[250] && lut[10] <= 255 * 10 / 100 + 1);
+        int al[256], gl[256];
+        reveal_tables(0, al, gl);
+        for (int r = 0; r < 256; r++) assert(al[r] == 0);
+        reveal_tables(1, al, gl);
+        for (int r = 0; r < 256; r++) assert(al[r] == 256);
+        reveal_tables(cfg.reveal_beat, al, gl);  // end of the first beat: the subject in, the far scene not yet
+        assert(al[0] == 256 && al[255] == 0);
+    }
     {  // strip: the card and its neighbours meet with one gap; slivers step evenly; widths ease from card to sliver
         double cw = 600, sw = 100, g = 10;
         assert(strip_x(0, cw, sw, g) == 0 && strip_w(0, cw, sw) == cw && strip_w(1, cw, sw) == sw && strip_w(-3, cw, sw) == sw);
@@ -1837,11 +1986,26 @@ int main(int argc, char** argv) {
         if (lists[0].size() >= 2) {  // the three new transitions at a quarter, half, three quarters (small)
             W = 960;
             H = 540;
+            std::string from;
             for (auto& p : lists[0]) {  // the first two that decode
                 cairo_surface_t* c = decode_cover(p, W, H, false);
                 if (!c) continue;
-                if (!anim_from) anim_from = c;
+                if (!anim_from) { anim_from = c; from = p; }
                 else { anim_to = c; break; }
+            }
+            if (anim_from && anim_to) {
+                for (auto& p : lists[0])  // the reveal onto a picture that has a depth map
+                    if (p != from && fs::exists(depth_file(p)))
+                        if (cairo_surface_t* c = decode_cover(p, W, H, false)) { cairo_surface_destroy(anim_to); anim_to = c; reveal_prepare(p); break; }
+                if (reveal_rank.empty()) {
+                    reveal_rank.resize(size_t(W) * H);
+                    for (int y = 0; y < H; y++)
+                        for (int x = 0; x < W; x++) reveal_rank[size_t(y) * W + x] = uint8_t(std::min(255.0, std::hypot(x - W / 2.0, y - H / 2.0) / (W / 2.0) * 255));
+                }
+                for (int q : {20, 40, 60, 80}) {
+                    anim_raw = q / 100.0;
+                    preview_png(std::string(argv[2]) + "/fx-reveal-" + std::to_string(q) + ".png", W, H, 1, [](cairo_t* cr) { reveal(cr, anim_raw); });
+                }
             }
             if (anim_from && anim_to)
             for (int fx : {FX_DUST, FX_TILT, FX_SLICES})

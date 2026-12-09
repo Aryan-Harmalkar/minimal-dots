@@ -80,7 +80,7 @@ struct Strings {
     std::string fx_all = "All", fx_none = "None", fx_pick = "Use", ms_fmt = "%.1f s";
     std::string fx_names[WALL_FX_COUNT] = {"Fade", "Slide left", "Slide right", "Slide up", "Slide down", "Circle", "Zoom in", "Blinds",
                                            "Blinds across", "Wipe right", "Wipe down", "Doors", "Diamond", "Clock", "Checker", "Dissolve",
-                                           "Zoom out", "Cover left", "Cover up", "Dust", "Tilt away", "Slices"};
+                                           "Zoom out", "Cover left", "Cover up", "Dust", "Tilt away", "Slices", "Subject first"};
     std::string picker = "Picker (Mod+T)", picker_desc = "Grid, a strip of cards, or a fan of slices";
     std::string picker_opts[3] = {"Grid", "Strip", "Fan"}, picker_keys[3] = {"grid", "strip", "fan"};
     std::string game_card = "Game mode", game_profile = "Power profile", game_dnd = "Do Not Disturb", game_dnd_desc = "Silence notifications";
