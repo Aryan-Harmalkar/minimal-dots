@@ -18,9 +18,11 @@
 #include "font.hpp"
 #include "theme.hpp"
 #include "scenes.hpp"
+#include "output.hpp"
 #define namespace namespace_  // the generated header uses a C++ keyword as a parameter name
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
 #undef namespace
+#include "viewporter-client-protocol.h"
 
 #include <algorithm>
 #include <cassert>
@@ -28,6 +30,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <list>
 #include <map>
 #include <random>
 #include <sys/resource.h>
@@ -282,9 +285,10 @@ wl_compositor* comp;
 wl_shm* shm;
 zwlr_layer_shell_v1* lsh;
 wl_seat* seat;
-wl_surface* surf;
+wp_viewporter* viewporter;
+wl_surface* surf;  // the picker's (the daemon has one per screen)
 zwlr_layer_surface_v1* lsurf;
-int W, H;
+int W, H;          // the picker's size; in the daemon the picture's (the biggest screen)
 bool configured, dirty, running = true;
 double S = 1;    // ui scale from the theme; W/H are logical, BW/BH the buffer in pixels
 int BW, BH;
@@ -301,6 +305,8 @@ const zwlr_layer_surface_v1_listener lsurf_lis = {
 };
 
 void seat_caps(wl_seat* s, uint32_t caps);
+void screen_added(wl_registry* r, uint32_t id, uint32_t ver);
+void screen_removed(uint32_t id);
 const wl_seat_listener seat_lis = {
     .capabilities = [](void*, wl_seat* s, uint32_t caps) { seat_caps(s, caps); },
     .name = [](void*, wl_seat*, const char*) {},
@@ -312,12 +318,14 @@ const wl_registry_listener reg_lis = {
         if (i == wl_compositor_interface.name) comp = (wl_compositor*)wl_registry_bind(r, name, &wl_compositor_interface, 4);
         else if (i == wl_shm_interface.name) shm = (wl_shm*)wl_registry_bind(r, name, &wl_shm_interface, 1);
         else if (i == zwlr_layer_shell_v1_interface.name) lsh = (zwlr_layer_shell_v1*)wl_registry_bind(r, name, &zwlr_layer_shell_v1_interface, std::min(ver, 4u));
+        else if (i == wp_viewporter_interface.name) viewporter = (wp_viewporter*)wl_registry_bind(r, name, &wp_viewporter_interface, 1);
+        else if (i == wl_output_interface.name) screen_added(r, name, ver);
         else if (i == wl_seat_interface.name && !seat) {
             seat = (wl_seat*)wl_registry_bind(r, name, &wl_seat_interface, std::min(ver, 5u));
             wl_seat_add_listener(seat, &seat_lis, nullptr);
         }
     },
-    .global_remove = [](void*, wl_registry*, uint32_t) {},
+    .global_remove = [](void*, wl_registry*, uint32_t name) { screen_removed(name); },
 };
 
 bool connect_wayland() {
@@ -684,20 +692,64 @@ void compose(cairo_t* cr, int fx, double e) {
     }
 }
 
-void commit_buf(Buf& b, bool want_frame) {
+// One wallpaper surface per screen. The picture is drawn once at the biggest screen's size (W x H); a screen of
+// another size shows it through a viewport, cropped to its shape and scaled (cover).
+struct Screen {
+    OutputInfo info;
+    wl_surface* surf = nullptr;
+    zwlr_layer_surface_v1* ls = nullptr;
+    wp_viewport* vp = nullptr;
+    int w = 0, h = 0;
+    bool configured = false, late = false;  // late: plugged in after start
+    Buf frames[2];                          // its copies of transition frames; the still is shared by every screen
+};
+std::list<Screen> screens;  // a list: the listeners keep pointers into it
+bool daemon_up;             // the surfaces are made: a screen plugged in now gets one at once
+
+// The part of a bw x bh picture a w x h screen shows: the biggest centred piece of the screen's shape.
+std::array<double, 4> cover_crop(int bw, int bh, int w, int h) {
+    if (double(bw) * h > double(bh) * w) { double cw = double(bh) * w / h; return {(bw - cw) / 2, 0, cw, double(bh)}; }
+    double ch = double(bw) * h / w;
+    return {0, (bh - ch) / 2, double(bw), ch};
+}
+
+void show_on(Screen& s, Buf& b, bool want_frame) {
+    if (!s.configured || !b.b) return;
     wl_region* r = wl_compositor_create_region(comp);
-    wl_region_add(r, 0, 0, W, H);
-    wl_surface_set_opaque_region(surf, r);
+    wl_region_add(r, 0, 0, s.w, s.h);
+    wl_surface_set_opaque_region(s.surf, r);
     wl_region_destroy(r);
+    if (s.vp) {  // shortcut: without wp_viewporter a smaller screen shows the picture's top-left part
+        auto [x, y, cw, ch] = cover_crop(b.w, b.h, s.w, s.h);
+        wp_viewport_set_source(s.vp, wl_fixed_from_double(x), wl_fixed_from_double(y), wl_fixed_from_double(cw), wl_fixed_from_double(ch));
+        wp_viewport_set_destination(s.vp, s.w, s.h);
+    }
     if (want_frame) {  // next transition frame at the display's refresh rate
         // only while it runs: a hidden wallpaper's callbacks come late, and one after the end would start it again
         static const wl_callback_listener frame_lis = {.done = [](void*, wl_callback* cb, uint32_t) { wl_callback_destroy(cb); anim_cb = animating(); dirty = dirty || anim_cb; }};
-        wl_callback_add_listener(wl_surface_frame(surf), &frame_lis, nullptr);
+        wl_callback_add_listener(wl_surface_frame(s.surf), &frame_lis, nullptr);
     }
-    wl_surface_attach(surf, b.b, 0, 0);
-    wl_surface_damage_buffer(surf, 0, 0, W, H);
-    wl_surface_commit(surf);
+    wl_surface_attach(s.surf, b.b, 0, 0);
+    wl_surface_damage_buffer(s.surf, 0, 0, b.w, b.h);
+    wl_surface_commit(s.surf);
     b.busy = true;
+}
+
+// b on every screen. A transition frame goes to the first as is and to the others as copies, so each buffer comes
+// back in order; the still (want_frame false) is one buffer shown everywhere, never drawn into again.
+void commit_buf(Buf& b, bool want_frame) {
+    bool first = true;
+    for (auto& s : screens) {
+        if (!s.configured) continue;
+        Buf* use = &b;
+        if (want_frame && !first) {
+            use = get_buf(shm, s.frames, b.w, b.h);
+            if (!use) continue;  // both copies still on screen: this screen skips a frame
+            memcpy(use->data, b.data, b.size);
+        }
+        show_on(s, *use, want_frame && first);
+        first = false;
+    }
 }
 
 void keep_as_wall(Buf& b) {  // b becomes the shown wallpaper buffer
@@ -709,6 +761,16 @@ void keep_as_wall(Buf& b) {  // b becomes the shown wallpaper buffer
 
 bool live_pending;  // a new choice: its video (if any) starts after the transition
 void sync_live();
+void anim_end() {  // gives back what the transition held
+    for (auto& ab : anim_buf) buf_free(ab);
+    for (auto& sc : screens) for (auto& f : sc.frames) buf_free(f);
+    if (anim_from) cairo_surface_destroy(anim_from);
+    if (anim_to) cairo_surface_destroy(anim_to);
+    anim_from = anim_to = nullptr;
+    reveal_rank = {};
+    malloc_trim(0);
+}
+
 void anim_step() {
     int64_t now = now_ms();
     if (now < anim_next && !anim_cb) return;  // no frame callback yet: anim_timeout() brings us back
@@ -731,12 +793,7 @@ void anim_step() {
     anim_next = now + cfg.anim_fallback_ms;
     if (t < 1) return;
     keep_as_wall(*b);  // done: one buffer stays, the rest goes
-    for (auto& ab : anim_buf) buf_free(ab);
-    cairo_surface_destroy(anim_from);
-    cairo_surface_destroy(anim_to);
-    anim_from = anim_to = nullptr;
-    reveal_rank = {};
-    malloc_trim(0);
+    anim_end();
     if (live_pending) { live_pending = false; sync_live(); }  // the video starts once the change is done
 }
 
@@ -935,6 +992,71 @@ void sync_live() {
     posix_spawnattr_destroy(&a);
 }
 
+// The picture's size follows the biggest screen; a change redraws it (no transition: the old frame has the old size).
+void fit_render() {
+    int w = 0, h = 0;
+    for (auto& sc : screens) if (sc.configured && sc.w * sc.h > w * h) { w = sc.w; h = sc.h; }
+    if (w != W || h != H) {
+        if (animating()) anim_end();  // its frames have the old size
+        W = w; H = h; dirty = true;
+    }
+    configured = W > 0;
+}
+
+void restart_live() {  // its surfaces stack in creation order: after a new wallpaper surface, the video's come again
+    if (live_pid > 0) { kill(live_pid, SIGTERM); live_pid = 0; }
+    sync_live();
+}
+
+const zwlr_layer_surface_v1_listener screen_lis = {
+    .configure = [](void* d, zwlr_layer_surface_v1* l, uint32_t serial, uint32_t w, uint32_t h) {
+        zwlr_layer_surface_v1_ack_configure(l, serial);
+        auto* sc = static_cast<Screen*>(d);
+        bool fresh = !sc->configured;
+        sc->w = w; sc->h = h; sc->configured = true;
+        fit_render();
+        if (!dirty && !animating()) show_on(*sc, wall, false);  // same picture size: the still as it is
+        if (fresh && sc->late) restart_live();
+    },
+    .closed = [](void* d, zwlr_layer_surface_v1*) {  // its screen is going: only this surface ends
+        auto* sc = static_cast<Screen*>(d);
+        if (sc->vp) wp_viewport_destroy(sc->vp);
+        zwlr_layer_surface_v1_destroy(sc->ls);
+        wl_surface_destroy(sc->surf);
+        for (auto& f : sc->frames) buf_free(f);
+        sc->vp = nullptr; sc->ls = nullptr; sc->surf = nullptr;
+        sc->configured = false;
+        fit_render();
+    },
+};
+
+void screen_surface(Screen& sc) {
+    sc.surf = wl_compositor_create_surface(comp);
+    sc.ls = zwlr_layer_shell_v1_get_layer_surface(lsh, sc.surf, sc.info.out, ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND, "nwall");
+    zwlr_layer_surface_v1_set_anchor(sc.ls, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
+        ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+    zwlr_layer_surface_v1_set_exclusive_zone(sc.ls, -1);  // reach under the bar too
+    zwlr_layer_surface_v1_add_listener(sc.ls, &screen_lis, &sc);
+    if (viewporter) sc.vp = wp_viewporter_get_viewport(viewporter, sc.surf);
+    wl_surface_commit(sc.surf);
+}
+
+void screen_added(wl_registry* r, uint32_t id, uint32_t ver) {
+    Screen& sc = screens.emplace_back();
+    bind_output(sc.info, r, id, ver);
+    if (daemon_up) { sc.late = true; screen_surface(sc); }
+}
+
+void screen_removed(uint32_t id) {
+    for (auto it = screens.begin(); it != screens.end(); ++it) {
+        if (it->info.id != id) continue;
+        if (it->surf) screen_lis.closed(&*it, it->ls);
+        release_output(it->info);
+        screens.erase(it);
+        return;
+    }
+}
+
 int daemon_main() {
     pid_t holder = 0;
     if (take_lock("nwall.lock", &holder) == -1) return 0;  // already drawing
@@ -947,20 +1069,15 @@ int daemon_main() {
     if (!connect_wayland()) return 1;
     load_choice();
 
-    surf = wl_compositor_create_surface(comp);
-    lsurf = zwlr_layer_shell_v1_get_layer_surface(lsh, surf, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND, "nwall");
-    zwlr_layer_surface_v1_set_anchor(lsurf, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
-        ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
-    zwlr_layer_surface_v1_set_exclusive_zone(lsurf, -1);  // reach under the bar too
-    zwlr_layer_surface_v1_add_listener(lsurf, &lsurf_lis, nullptr);
-    wl_surface_commit(surf);
-    wl_display_roundtrip(dpy);  // our surface first, so nlive's stacks above it
+    for (auto& sc : screens) screen_surface(sc);
+    daemon_up = true;
+    wl_display_roundtrip(dpy);  // our surfaces first, so nlive's stack above them
     sync_live();
     slide_fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
     arm_slideshow();
     walled = !saver_does("nowall");
 
-    // shortcut: one surface on the compositor's chosen output at scale 1, add per-output surfaces for multi-monitor/HiDPI
+    // shortcut: scale 1 (HiDPI screens get the picture at their logical size)
     run_loop({&sfd, &slide_fd}, draw_wallpaper, [&](size_t i) {
         if (i == 1) {
             uint64_t n;
@@ -1838,6 +1955,14 @@ int picker_main(bool lock, bool scene) {
 }
 
 void selftest() {
+    {  // each screen shows the biggest centred piece of its own shape
+        auto same = cover_crop(1920, 1080, 1280, 720);
+        assert(same[0] == 0 && same[1] == 0 && same[2] == 1920 && same[3] == 1080);
+        auto taller = cover_crop(1920, 1080, 1920, 1200);  // 16:10 out of 16:9: full height, sides cut evenly
+        assert(taller[1] == 0 && taller[3] == 1080 && std::abs(taller[2] - 1728) < 1e-9 && std::abs(taller[0] - 96) < 1e-9);
+        auto wider = cover_crop(1920, 1080, 2560, 1080);  // ultrawide: full width, top and bottom cut evenly
+        assert(wider[0] == 0 && wider[2] == 1920 && std::abs(wider[3] - 810) < 1e-9 && std::abs(wider[1] - 135) < 1e-9);
+    }
     {  // reveal: nearer values rank first; nothing shows at 0, everything at 1; the subject leads
         uint32_t hist[256] = {};
         hist[250] = 10;  // a little near (the subject), a lot far
