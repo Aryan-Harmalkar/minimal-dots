@@ -294,6 +294,7 @@ struct Config {
     std::string locker = "nlock";  // no break alert while it runs (the overlay layer would cover the lock screen)
     int64_t break_max_step_ms = 120000;  // a longer gap between steps (suspend, shutdown, no bar) is time away, not use
     int64_t break_save_ms = 60000;       // the break clock goes to disk this often (and at every break, skip, snooze, exit)
+    int break_key_ms = 600;              // a card that took the keyboard answers keys only after this (a key held in a game doesn't)
     double break_count_pt = 20, break_full_alpha = 0.96, break_dim_k = 2.2;  // countdown size; full-screen break: shade, text scale
     std::string wall_daemon = "nwall";       // told (SIGUSR2) when the battery saver changes
     std::string game_file = "nbar-game";  // next to the session file while game mode is on: what to restore (kept over a reboot)
@@ -384,6 +385,7 @@ void break_hide();
 enum BreakView { BV_NONE, BV_PROMPT, BV_FULL, BV_DONE };
 void break_show(BreakView v);
 void break_escape();
+bool break_key(uint32_t key);
 extern wl_surface* bsurf;
 extern std::string alert_app;
 extern bool alert_timer;
@@ -4992,7 +4994,8 @@ const wl_keyboard_listener kbd_lis = {
     .enter = [](void*, wl_keyboard*, uint32_t, wl_surface*, wl_array*) {},
     .leave = [](void*, wl_keyboard*, uint32_t, wl_surface*) {},
     .key = [](void*, wl_keyboard*, uint32_t, uint32_t, uint32_t key, uint32_t state) {
-        if (key == KEY_ESC && state == WL_KEYBOARD_KEY_STATE_PRESSED) { break_escape(); panel_close(); tools_close(); }
+        if (state != WL_KEYBOARD_KEY_STATE_PRESSED || break_key(key)) return;
+        if (key == KEY_ESC) { break_escape(); panel_close(); tools_close(); }
     },
     .modifiers = [](void*, wl_keyboard*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {},
     .repeat_info = [](void*, wl_keyboard*, int32_t, int32_t) {},
@@ -5214,7 +5217,8 @@ struct Sheets {
     }
 } flash, break_dim;
 
-// ── break alert: overlay layer, so it shows over fullscreen apps and games; never takes the keyboard ──
+// ── break alert: overlay layer, so it shows over fullscreen apps and games; the card takes the keyboard only over a
+// fullscreen app or in game mode (where the pointer is often locked), the full-screen break always ──
 wl_surface* bsurf;
 zwlr_layer_surface_v1* blsurf;
 Buf bbufs[2];
@@ -5224,6 +5228,7 @@ pa_time_event* break_timer;
 std::string alert_app;  // the card shows this app's daily limit instead of a break
 bool alert_timer;       // the card says the countdown ran out
 BreakView break_view;  // what the surface shows for breaks
+bool break_keys;       // the card took the keyboard (a fullscreen app in front): Enter / Space and Esc answer it
 std::vector<BHit> bhits;
 
 void paint_break(cairo_t* cr) {
@@ -5474,6 +5479,7 @@ void break_hide() {
     alert_timer = false;
     if (break_timer) { api->time_free(break_timer); break_timer = nullptr; }
     break_dim.hide();
+    break_keys = false;
     if (!bsurf) return;
     if (ptr_surf == bsurf) ptr_surf = nullptr;
     zwlr_layer_surface_v1_destroy(blsurf);
@@ -5494,7 +5500,25 @@ const zwlr_layer_surface_v1_listener blsurf_lis = {
     .closed = [](void*, zwlr_layer_surface_v1*) { break_hide(); },
 };
 
+// Is the focused window fullscreen (it covers its whole screen)? niri's replies to FocusedWindow / FocusedOutput.
+bool fullscreen_from(const std::string& win, const std::string& out) {
+    try {
+        json w = json::parse(win, nullptr, false), o = json::parse(out, nullptr, false);
+        if (!w.is_object() || !o.is_object() || !w["Ok"].is_object() || !o["Ok"].is_object()) return false;
+        auto& fw = w["Ok"]["FocusedWindow"];
+        auto& lg = o["Ok"]["FocusedOutput"]["logical"];
+        if (!fw.is_object() || !lg.is_object() || !fw["layout"].is_object() || !fw["layout"]["window_size"].is_array()) return false;
+        auto& ws = fw["layout"]["window_size"];
+        return ws[0].get<int>() >= lg.value("width", 1 << 30) && ws[1].get<int>() >= lg.value("height", 1 << 30);
+    } catch (const json::exception&) { return false; }
+}
+
+// A game or video in fullscreen may hold the pointer and every key: the card then takes the keyboard (the app lets go
+// of the pointer with it), so it can be clicked, or answered with Enter / Esc.
+bool fullscreen_in_front() { return fullscreen_from(niri_call("\"FocusedWindow\""), niri_call("\"FocusedOutput\"")); }
+
 void break_tick();
+void break_act(bool primary);
 void break_show(BreakView v) {
     if (!lsh || bsurf) return;
     break_view = v;
@@ -5511,6 +5535,7 @@ void break_show(BreakView v) {
                                                      ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
         if (v == BV_FULL) zwlr_layer_surface_v1_set_keyboard_interactivity(blsurf, 1);  // typing goes nowhere; Esc ends it early
     } else {
+        if ((break_keys = game || fullscreen_in_front())) zwlr_layer_surface_v1_set_keyboard_interactivity(blsurf, 1);  // game mode: windowed games lock the pointer too
         zwlr_layer_surface_v1_set_anchor(blsurf, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP);
         zwlr_layer_surface_v1_set_size(blsurf, int(cfg.break_w * S), int(cfg.break_h * S));
         zwlr_layer_surface_v1_set_margin(blsurf, int((cfg.bar_h[style] + cfg.break_gap) * S), 0, 0, 0);
@@ -5847,31 +5872,41 @@ void limit_tick() {
     if (theme.break_sound) spawn(txt.break_sound_cmd.c_str(), "--id", txt.break_sound_id.c_str());
 }
 
-void break_click() {
-    for (auto& h : bhits) {
-        if (px < h.x0 || px > h.x1 || py < h.y0 || py > h.y1) continue;
-        if (alert_timer) {
-            if (h.snooze) { cd_start(tmr, cfg.timer_more_min * 60000LL, wall_ms()); timer_changed(); }
-            break_hide();
-            return;
-        }
-        if (!alert_app.empty()) {
-            if (h.snooze) limit_snooze[alert_app] = wall_ms() + cfg.limit_more_min * 60000LL;
-            else limit_ignored.insert(alert_app);
-            break_hide();
-            limits_save();
-            return;
-        }
-        int64_t now = wall_ms();
-        if (break_view == BV_PROMPT) {
-            if (h.snooze) break_start(breaks, now, theme.break_len * 1000LL);
-            else break_wait(breaks, now, theme.break_wait * 60000LL, theme.break_waits);
-        } else if (break_view == BV_FULL) break_end_early(breaks);
-        else breaks.done_until = 0;
-        break_save();
-        break_tick();
+// A card's button: primary = the accent one (Start, 15 more min, +5 min), else the plain one.
+void break_act(bool primary) {
+    if (alert_timer) {
+        if (primary) { cd_start(tmr, cfg.timer_more_min * 60000LL, wall_ms()); timer_changed(); }
+        break_hide();
         return;
     }
+    if (!alert_app.empty()) {
+        if (primary) limit_snooze[alert_app] = wall_ms() + cfg.limit_more_min * 60000LL;
+        else limit_ignored.insert(alert_app);
+        break_hide();
+        limits_save();
+        return;
+    }
+    int64_t now = wall_ms();
+    if (break_view == BV_PROMPT) {
+        if (primary) break_start(breaks, now, theme.break_len * 1000LL);
+        else break_wait(breaks, now, theme.break_wait * 60000LL, theme.break_waits);
+    } else if (break_view == BV_FULL) break_end_early(breaks);
+    else breaks.done_until = 0;
+    break_save();
+    break_tick();
+}
+
+void break_click() {
+    for (auto& h : bhits)
+        if (px >= h.x0 && px <= h.x1 && py >= h.y0 && py <= h.y1) { break_act(h.snooze); return; }
+}
+
+bool break_key(uint32_t key) {  // Enter / Space: the accent button, Esc: the other one, if the card shows it
+    if (!break_keys || !bsurf || mono_ms() - break_t0 < cfg.break_key_ms) return false;
+    bool primary = key == KEY_ENTER || key == KEY_KPENTER || key == KEY_SPACE;
+    if (!primary && key != KEY_ESC) return false;
+    for (auto& h : bhits) if (h.snooze == primary) { break_act(primary); return true; }
+    return false;
 }
 
 void show_osd(Osd kind) {
@@ -6248,6 +6283,12 @@ int poll_func(pollfd* fds, unsigned long n, int timeout, void*) {
 }
 
 void selftest() {
+    {  // a fullscreen window covers its screen; a maximized one leaves the bar
+        std::string out = R"({"Ok":{"FocusedOutput":{"name":"eDP-1","logical":{"x":0,"y":0,"width":1920,"height":1080,"scale":1.0}}}})";
+        assert(fullscreen_from(R"({"Ok":{"FocusedWindow":{"id":1,"layout":{"window_size":[1920,1080]}}}})", out));
+        assert(!fullscreen_from(R"({"Ok":{"FocusedWindow":{"id":1,"layout":{"window_size":[1920,1036]}}}})", out));
+        assert(!fullscreen_from(R"({"Ok":{"FocusedWindow":null}})", out) && !fullscreen_from("", out) && !fullscreen_from(out, "{}"));
+    }
     {  // each screen's bar: its own workspaces, one active
         workspaces = {{1, 1, true, true, false, "eDP-1"}, {2, 2, false, false, true, "eDP-1"}, {3, 1, true, false, false, "HDMI-A-1"}};
         auto dots = [](const std::string& out) {
