@@ -13,6 +13,7 @@
 #include "preview.hpp"
 #include "font.hpp"
 #include "theme.hpp"
+#include "hidpi.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -292,8 +293,10 @@ struct Output {
     wl_output* out;
     wl_surface* surf = nullptr;
     ext_session_lock_surface_v1* ls = nullptr;
-    int w = 0, h = 0;    // logical size (pixels / S)
+    int w = 0, h = 0;    // logical size (surface size / S)
+    int sw = 0, sh = 0;  // surface size; its buffer is bw x bh (more on a scaled screen)
     int bw = 0, bh = 0;  // buffer size in pixels
+    Scale sc;            // the screen's scale (hidpi.hpp)
     bool configured = false;
     cairo_surface_t* bg = nullptr;  // blurred wallpaper at output size
     Buf bufs[2];
@@ -368,7 +371,8 @@ void paint(Output& o, cairo_t* cr) {
     uint32_t s = pal.surface;
     cairo_set_source_rgba(cr, (s >> 16 & 255) / 255.0, (s >> 8 & 255) / 255.0, (s & 255) / 255.0, cfg.dim);
     cairo_paint(cr);
-    cairo_scale(cr, S, S);  // everything after this is in logical units
+    double k = o.sw > 0 ? double(o.bw) / o.sw : 1;  // the screen's scale (1 in a preview)
+    cairo_scale(cr, S * k, S * k);  // everything after this is in logical units
 
     PangoLayout* L = pango_cairo_create_layout(cr);
     char tb[64], db[128];
@@ -564,17 +568,24 @@ void draw(Output& o) {
     cairo_surface_destroy(cs);
     wl_surface_attach(o.surf, b->b, 0, 0);
     wl_surface_damage_buffer(o.surf, 0, 0, o.bw, o.bh);
+    scale_show(o.sc, o.sw, o.sh);
     wl_surface_commit(o.surf);
     b->busy = true;
+}
+
+void fit_buffer(Output& o) {  // buffer for the surface size at the screen's scale; a new size blurs the wallpaper again
+    int bw = o.sc.px(o.sw), bh = o.sc.px(o.sh);
+    if (o.bg && (bw != o.bw || bh != o.bh)) { cairo_surface_destroy(o.bg); o.bg = nullptr; }
+    o.bw = bw; o.bh = bh;
+    dirty = true;
 }
 
 const ext_session_lock_surface_v1_listener ls_lis = {
     .configure = [](void* d, ext_session_lock_surface_v1* s, uint32_t serial, uint32_t w, uint32_t h) {
         auto* o = static_cast<Output*>(d);
         ext_session_lock_surface_v1_ack_configure(s, serial);
-        if (o->bg && (int(w) != o->bw || int(h) != o->bh)) { cairo_surface_destroy(o->bg); o->bg = nullptr; }
-        o->bw = w; o->bh = h; o->w = int(w / S); o->h = int(h / S); o->configured = true;
-        dirty = true;
+        o->sw = w; o->sh = h; o->w = int(w / S); o->h = int(h / S); o->configured = true;
+        fit_buffer(*o);
     },
 };
 
@@ -582,6 +593,7 @@ void add_lock_surface(Output& o) {
     o.surf = wl_compositor_create_surface(comp);
     o.ls = ext_session_lock_v1_get_lock_surface(lock, o.surf, o.out);
     ext_session_lock_surface_v1_add_listener(o.ls, &ls_lis, &o);
+    scale_attach(o.sc, o.surf, [](Scale& sc) { fit_buffer(*static_cast<Output*>(sc.data)); }, &o);
 }
 
 const ext_session_lock_v1_listener lock_lis = {
@@ -706,6 +718,7 @@ const wl_seat_listener seat_lis = {
 const wl_registry_listener reg_lis = {
     .global = [](void*, wl_registry* r, uint32_t name, const char* iface, uint32_t ver) {
         std::string i = iface;
+        if (hidpi_global(r, name, iface)) return;
         if (i == wl_compositor_interface.name) comp = (wl_compositor*)wl_registry_bind(r, name, &wl_compositor_interface, 4);
         else if (i == wl_shm_interface.name) shm = (wl_shm*)wl_registry_bind(r, name, &wl_shm_interface, 1);
         else if (i == ext_session_lock_manager_v1_interface.name)

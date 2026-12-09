@@ -9,8 +9,8 @@ CXXFLAGS ?= -O2 -pipe
 CXXFLAGS += -std=c++20 -I../common -Wall -Wextra -Wno-missing-field-initializers -Ibuild $(shell pkg-config --cflags $(PKGS))
 LDLIBS   := $(shell pkg-config --libs $(PKGS))
 
-nbar: nbar.cpp $(wildcard ../common/*.hpp) build/wlr-layer-shell-unstable-v1-client-protocol.h build/xdg-shell-client-protocol.h build/ext-idle-notify-v1-client-protocol.h build/wlr-screencopy-unstable-v1-client-protocol.h build/proto.o
-	$(CXX) $(CXXFLAGS) -o $@ nbar.cpp build/proto.o $(LDLIBS)
+nbar: nbar.cpp $(wildcard ../common/*.hpp) build/wlr-layer-shell-unstable-v1-client-protocol.h build/xdg-shell-client-protocol.h build/ext-idle-notify-v1-client-protocol.h build/wlr-screencopy-unstable-v1-client-protocol.h build/proto.o build/fractional-scale-v1-client-protocol.h build/viewporter-client-protocol.h build/hidpi.o
+	$(CXX) $(CXXFLAGS) -o $@ nbar.cpp build/proto.o build/hidpi.o $(LDLIBS)
 
 build/wlr-layer-shell-unstable-v1-client-protocol.h: $(PROTO)
 	mkdir -p build && wayland-scanner client-header $< $@
@@ -47,3 +47,5 @@ clean:
 	rm -rf build nbar
 
 .PHONY: test install clean
+
+include ../common/hidpi.mk

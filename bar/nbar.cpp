@@ -25,6 +25,7 @@
 #include "session.hpp"
 #include "wellbeing.hpp"
 #include "preview.hpp"
+#include "hidpi.hpp"
 #include "output.hpp"
 #include "xdg-shell-client-protocol.h"
 #define namespace namespace_  // the generated header uses a C++ keyword as a parameter name
@@ -526,6 +527,8 @@ struct Bar {
     int BW = 0, BH = 0;  // buffer in pixels
     bool configured = false;
     Buf bufs[2];
+    Scale scale;         // its screen's scale (hidpi.hpp): SW x SH is its logical size, BW x BH its buffer
+    int SW = 0, SH = 0;
     std::vector<Hit> hits;
     wl_surface *csurf = nullptr, *esurf = nullptr;  // hot corner, left edge
     zwlr_layer_surface_v1 *clsurf = nullptr, *elsurf = nullptr;
@@ -534,6 +537,9 @@ struct Bar {
 std::list<Bar> bars;  // a list: listeners keep pointers into it
 Bar* popup_bar;       // the bar the open popup hangs off
 Bar* panel_bar;       // the screen the side panel is on
+// Each surface's screen scale (hidpi.hpp) and logical size; its buffer (…BW x …BH) is that size times the scale.
+Scale psc, nsc, tsc, osc, vsc, bksc;  // popup, side panel, tools, OSD, game overlay, break
+int PSW, PSH, NSW, NSH, TSW, TSH, OSW, OSH, VSW, VSH, BKSW, BKSH;
 
 Bar* bar_of(wl_surface* s) {
     for (auto& b : bars) if (s && b.surf == s) return &b;
@@ -595,6 +601,7 @@ void close_popup() {
     if (popup_from_panel) { popup_from_panel = false; panel_close_later(); }  // pointer may be outside the panel now
     if (ppop) xdg_popup_destroy(ppop);
     if (pxs) xdg_surface_destroy(pxs);
+    scale_detach(psc);
     if (psurf) wl_surface_destroy(psurf);
     ppop = nullptr; pxs = nullptr; psurf = nullptr;
     popup_bar = nullptr;
@@ -606,6 +613,7 @@ void close_popup() {
 void bar_destroy(Bar& b) {
     if (popup_bar == &b) close_popup();
     if (b.lsurf) zwlr_layer_surface_v1_destroy(b.lsurf);
+    scale_detach(b.scale);
     if (b.surf) wl_surface_destroy(b.surf);
     b.lsurf = nullptr; b.surf = nullptr; b.configured = false;
     for (auto& f : b.bufs) buf_free(f);
@@ -618,10 +626,11 @@ const zwlr_layer_surface_v1_listener lsurf_lis = {
     .configure = [](void* d, zwlr_layer_surface_v1* s, uint32_t serial, uint32_t w, uint32_t h) {
         zwlr_layer_surface_v1_ack_configure(s, serial);
         auto* b = static_cast<Bar*>(d);
-        b->BW = w; b->BH = h; b->W = int(w / S); b->H = int(h / S); b->configured = true; dirty = true;
+        b->SW = w; b->SH = h; b->BW = b->scale.px(w); b->BH = b->scale.px(h);
+        b->W = int(w / S); b->H = int(h / S); b->configured = true; dirty = true;
         if (style == FIXED) {  // opaque hint lets the compositor skip blending
             wl_region* r = wl_compositor_create_region(comp);
-            wl_region_add(r, 0, 0, b->BW, b->BH);
+            wl_region_add(r, 0, 0, b->SW, b->SH);
             wl_surface_set_opaque_region(b->surf, r);
             wl_region_destroy(r);
         }
@@ -640,6 +649,7 @@ void bar_create(Bar& b) {  // shortcut: scale 1 (HiDPI screens get the bar at th
     zwlr_layer_surface_v1_set_margin(b.lsurf, top, side, 0, side);
     zwlr_layer_surface_v1_set_exclusive_zone(b.lsurf, h);
     zwlr_layer_surface_v1_add_listener(b.lsurf, &lsurf_lis, &b);
+    scale_attach(b.scale, b.surf, [](Scale& x) { auto* b = static_cast<Bar*>(x.data); b->BW = x.px(b->SW); b->BH = x.px(b->SH); dirty = true; }, &b);
     wl_surface_commit(b.surf);
 }
 
@@ -2802,11 +2812,13 @@ void draw() {
         if (!b) { pending_draw = true; continue; }
         cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, bar.BW, bar.BH, bar.BW * 4);
         cairo_t* cr = cairo_create(cs);
+        cairo_scale(cr, double(bar.BW) / bar.SW, double(bar.BH) / bar.SH);  // the screen's scale; paint_bar adds S
         paint_bar(cr, bar);
         cairo_destroy(cr);
         cairo_surface_destroy(cs);
         wl_surface_attach(bar.surf, b->b, 0, 0);
         wl_surface_damage_buffer(bar.surf, 0, 0, bar.BW, bar.BH);
+        scale_show(bar.scale, bar.SW, bar.SH);
         wl_surface_commit(bar.surf);
         b->busy = true;
     }
@@ -3559,6 +3571,7 @@ void draw_popup() {
     if (!b) { pending_draw = true; return; }
     cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, PBW, PBH, PBW * 4);
     cairo_t* cr = cairo_create(cs);
+    cairo_scale(cr, double(PBW) / PSW, double(PBH) / PSH);  // the screen's scale
     double v = anim_v(popup_t0, cfg.pop_anim_ms);  // drops into place from just above
     paint_faded(cr, v, 0, -(1 - v) * cfg.pop_rise_px * PS, [](cairo_t* c) { paint_popup(c); });
     cairo_destroy(cr);
@@ -3567,6 +3580,7 @@ void draw_popup() {
 
     wl_surface_attach(psurf, b->b, 0, 0);
     wl_surface_damage_buffer(psurf, 0, 0, PBW, PBH);
+    scale_show(psc, PSW, PSH);
     wl_surface_commit(psurf);
     b->busy = true;
 }
@@ -3581,8 +3595,8 @@ const xdg_surface_listener pxs_lis = {
 
 const xdg_popup_listener ppop_lis = {
     .configure = [](void*, xdg_popup*, int32_t, int32_t, int32_t w, int32_t h) {
-        if (w > 0) { PBW = w; PW = int(w / PS); }
-        if (h > 0) { PBH = h; PH = int(h / PS); }
+        if (w > 0) { PSW = w; PBW = psc.px(w); PW = int(w / PS); }
+        if (h > 0) { PSH = h; PBH = psc.px(h); PH = int(h / PS); }
     },
     .popup_done = [](void*, xdg_popup*) { close_popup(); },
     .repositioned = [](void*, xdg_popup*, uint32_t) {},
@@ -3593,7 +3607,7 @@ uint32_t reposition_token;
 
 xdg_positioner* popup_positioner() {
     xdg_positioner* p = xdg_wm_base_create_positioner(wm);
-    xdg_positioner_set_size(p, PBW, PBH);  // positioner works in surface pixels
+    xdg_positioner_set_size(p, PSW, PSH);  // positioner works in surface pixels
     if (popup_from_panel) {  // left of the panel, level with the tile that opened it
         xdg_positioner_set_anchor_rect(p, 0, int(panel_anchor_y0 * S), 1, std::max(1, int((panel_anchor_y1 - panel_anchor_y0) * S)));
         xdg_positioner_set_anchor(p, XDG_POSITIONER_ANCHOR_TOP_LEFT);
@@ -3602,7 +3616,7 @@ xdg_positioner* popup_positioner() {
         xdg_positioner_set_offset(p, -int(cfg.popup_offset * S), 0);
         return p;
     }
-    xdg_positioner_set_anchor_rect(p, int(popup_anchor.x0 * S), 0, std::max(1, int((popup_anchor.x1 - popup_anchor.x0) * S)), popup_bar ? popup_bar->BH : 1);
+    xdg_positioner_set_anchor_rect(p, int(popup_anchor.x0 * S), 0, std::max(1, int((popup_anchor.x1 - popup_anchor.x0) * S)), popup_bar ? popup_bar->SH : 1);
     xdg_positioner_set_anchor(p, XDG_POSITIONER_ANCHOR_BOTTOM);
     xdg_positioner_set_gravity(p, XDG_POSITIONER_GRAVITY_BOTTOM);
     xdg_positioner_set_constraint_adjustment(p, XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_X);
@@ -3620,8 +3634,10 @@ void popup_fit() {
         if (!popup_from_panel) room -= (cfg.bar_top[style] + cfg.bar_h[style] + cfg.popup_offset) * S;
         PS = std::max(0.1, std::min(S, room / PH));
     }
-    PBW = int(PW * PS);
-    PBH = int(PH * PS);
+    PSW = int(PW * PS);
+    PSH = int(PH * PS);
+    PBW = psc.px(PSW);
+    PBH = psc.px(PSH);
 }
 
 void popup_resize() {
@@ -3659,6 +3675,7 @@ void open_popup(Pop kind, const Hit& h, uint32_t serial, bool from_panel = false
     psurf = wl_compositor_create_surface(comp);
     pxs = xdg_wm_base_get_xdg_surface(wm, psurf);
     xdg_surface_add_listener(pxs, &pxs_lis, nullptr);
+    scale_attach(psc, psurf, [](Scale&) { PBW = psc.px(PSW); PBH = psc.px(PSH); pdirty = true; });
     xdg_positioner* p = popup_positioner();
     ppop = xdg_surface_get_popup(pxs, nullptr, p);
     xdg_positioner_destroy(p);
@@ -3767,6 +3784,7 @@ void panel_close() {  // glides out, then goes
 void panel_destroy() {
     panel_closing = false;
     if (nlsurf) zwlr_layer_surface_v1_destroy(nlsurf);
+    scale_detach(nsc);
     if (nsurf) wl_surface_destroy(nsurf);
     nlsurf = nullptr; nsurf = nullptr;
     for (auto& b : nbufs) buf_free(b);
@@ -3776,7 +3794,7 @@ void panel_destroy() {
 const zwlr_layer_surface_v1_listener nlsurf_lis = {
     .configure = [](void*, zwlr_layer_surface_v1* s, uint32_t serial, uint32_t w, uint32_t h) {
         zwlr_layer_surface_v1_ack_configure(s, serial);
-        NBW = w; NBH = h; NW = int(w / S); NH = int(h / S); nconfigured = ndirty = true;
+        NSW = w; NSH = h; NBW = nsc.px(w); NBH = nsc.px(h); NW = int(w / S); NH = int(h / S); nconfigured = ndirty = true;
     },
     .closed = [](void*, zwlr_layer_surface_v1*) { panel_destroy(); },
 };
@@ -3797,13 +3815,14 @@ void panel_open_now(wl_output* where) {  // where: the screen it opens on
     Bar* on = panel_bar = bar_on(where);
     nlsurf = zwlr_layer_shell_v1_get_layer_surface(lsh, nsurf, on ? on->info.out : nullptr, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "nbar-panel");
     zwlr_layer_surface_v1_set_anchor(nlsurf, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM);
-    zwlr_layer_surface_v1_set_size(nlsurf, int(panel_width(on ? on->BW : 0) * S), 0);
+    zwlr_layer_surface_v1_set_size(nlsurf, int(panel_width(on ? on->SW : 0) * S), 0);
     int g = int(cfg.panel_gap * S);
     zwlr_layer_surface_v1_set_margin(nlsurf, g, g, g, 0);
     zwlr_layer_surface_v1_set_exclusive_zone(nlsurf, 0);  // 0: placed below the bar
     if (zwlr_layer_surface_v1_get_version(nlsurf) >= ZWLR_LAYER_SURFACE_V1_SET_KEYBOARD_INTERACTIVITY_SINCE_VERSION)
         zwlr_layer_surface_v1_set_keyboard_interactivity(nlsurf, 2);  // on demand: Esc after a click closes it
     zwlr_layer_surface_v1_add_listener(nlsurf, &nlsurf_lis, nullptr);
+    scale_attach(nsc, nsurf, [](Scale&) { NBW = nsc.px(NSW); NBH = nsc.px(NSH); ndirty = true; });
     wl_surface_commit(nsurf);
     read_bt();
     read_notif_history();
@@ -4135,6 +4154,7 @@ void draw_panel() {
     if (!b) { pending_draw = true; return; }
     cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, NBW, NBH, NBW * 4);
     cairo_t* cr = cairo_create(cs);
+    cairo_scale(cr, double(NBW) / NSW, double(NBH) / NSH);  // the screen's scale
     double v = panel_v();
     paint_faded(cr, v, (1 - v) * cfg.panel_slide_px * S, 0, [](cairo_t* c) { paint_panel(c); });
     cairo_destroy(cr);
@@ -4142,6 +4162,7 @@ void draw_panel() {
     if (moving) frame_sets(nsurf, &ndirty);
     wl_surface_attach(nsurf, b->b, 0, 0);
     wl_surface_damage_buffer(nsurf, 0, 0, NBW, NBH);
+    scale_show(nsc, NSW, NSH);
     wl_surface_commit(nsurf);
     b->busy = true;
 }
@@ -4445,6 +4466,7 @@ void ov_size(int& w, int& h) {
 
 void ov_hide() {
     if (vlsurf) zwlr_layer_surface_v1_destroy(vlsurf);
+    scale_detach(vsc);
     if (vsurf) wl_surface_destroy(vsurf);
     vlsurf = nullptr; vsurf = nullptr; vconfigured = false;
     for (auto& b : vbufs) buf_free(b);
@@ -4455,7 +4477,7 @@ void ov_hide() {
 const zwlr_layer_surface_v1_listener vlsurf_lis = {
     .configure = [](void*, zwlr_layer_surface_v1* s, uint32_t serial, uint32_t w, uint32_t h) {
         zwlr_layer_surface_v1_ack_configure(s, serial);
-        VBW = w; VBH = h; vconfigured = vdirty = true;
+        VSW = w; VSH = h; VBW = vsc.px(w); VBH = vsc.px(h); vconfigured = vdirty = true;
     },
     .closed = [](void*, zwlr_layer_surface_v1*) { ov_hide(); },
 };
@@ -4485,6 +4507,7 @@ void ov_show() {  // (re)create where theme.conf says
     zwlr_layer_surface_v1_set_size(vlsurf, pw, ph);
     zwlr_layer_surface_v1_set_exclusive_zone(vlsurf, -1);
     zwlr_layer_surface_v1_add_listener(vlsurf, &vlsurf_lis, nullptr);
+    scale_attach(vsc, vsurf, [](Scale&) { VBW = vsc.px(VSW); VBH = vsc.px(VSH); vdirty = true; });
     wl_region* r = wl_compositor_create_region(comp);  // empty input region: clicks go to the game
     wl_surface_set_input_region(vsurf, r);
     wl_region_destroy(r);
@@ -4575,16 +4598,18 @@ void draw_overlay() {
     vdirty = false;
     if (!vconfigured || !vsurf) return;
     OvGeo g = ov_geo();
-    if (int(std::ceil(g.w) * S) != VBW || int(std::ceil(g.h) * S) != VBH) { ov_show(); return; }  // items / size changed
+    if (int(std::ceil(g.w) * S) != VSW || int(std::ceil(g.h) * S) != VSH) { ov_show(); return; }  // items / size changed
     Buf* b = get_buf(shm, vbufs, VBW, VBH);
     if (!b) { pending_draw = true; return; }
     cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, VBW, VBH, VBW * 4);
     cairo_t* cr = cairo_create(cs);
+    cairo_scale(cr, double(VBW) / VSW, double(VBH) / VSH);  // the screen's scale
     paint_overlay(cr);
     cairo_destroy(cr);
     cairo_surface_destroy(cs);
     wl_surface_attach(vsurf, b->b, 0, 0);
     wl_surface_damage_buffer(vsurf, 0, 0, VBW, VBH);
+    scale_show(vsc, VSW, VSH);
     wl_surface_commit(vsurf);
     b->busy = true;
 }
@@ -4713,6 +4738,7 @@ void tools_close() {  // glides out, then goes
 void tools_destroy() {
     tools_closing = false;
     if (tlsurf) zwlr_layer_surface_v1_destroy(tlsurf);
+    scale_detach(tsc);
     if (tsurf) wl_surface_destroy(tsurf);
     tlsurf = nullptr; tsurf = nullptr;
     for (auto& b : tbufs) buf_free(b);
@@ -4758,7 +4784,7 @@ const zwlr_layer_surface_v1_listener tlsurf_lis = {
         double need = draw_tools(mc, cfg.tools_w, 1e5);
         cairo_destroy(mc);
         TS = std::max(0.1, std::min(S, h / need));
-        TBW = w; TBH = h; TW = int(w / TS); TH = int(h / TS); tconfigured = tdirty = true;
+        TSW = w; TSH = h; TBW = tsc.px(w); TBH = tsc.px(h); TW = int(w / TS); TH = int(h / TS); tconfigured = tdirty = true;
     },
     .closed = [](void*, zwlr_layer_surface_v1*) { tools_destroy(); },
 };
@@ -4784,6 +4810,7 @@ void tools_open_now(wl_output* where) {  // where: the screen it opens on
     if (zwlr_layer_surface_v1_get_version(tlsurf) >= ZWLR_LAYER_SURFACE_V1_SET_KEYBOARD_INTERACTIVITY_SINCE_VERSION)
         zwlr_layer_surface_v1_set_keyboard_interactivity(tlsurf, 2);  // on demand: Esc after a click closes it
     zwlr_layer_surface_v1_add_listener(tlsurf, &tlsurf_lis, nullptr);
+    scale_attach(tsc, tsurf, [](Scale&) { TBW = tsc.px(TSW); TBH = tsc.px(TSH); tdirty = true; });
     wl_surface_commit(tsurf);
 }
 
@@ -4846,7 +4873,7 @@ void draw_tools_surface() {
     cairo_set_source_rgba(cr, 0, 0, 0, 0);
     cairo_paint(cr);
     cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
-    cairo_scale(cr, TS, TS);
+    cairo_scale(cr, double(TBW) / TSW * TS, double(TBH) / TSH * TS);  // the screen's scale, then the panel's
     double v = tools_v();
     paint_faded(cr, v, -(1 - v) * cfg.panel_slide_px, 0, [](cairo_t* c) { draw_tools(c, TW, TH); });  // glides in from the left
     cairo_destroy(cr);
@@ -4854,6 +4881,7 @@ void draw_tools_surface() {
     if (tools_closing ? anim_on(tools_close_t0, cfg.panel_close_ms) : anim_on(tools_t0, cfg.panel_anim_ms)) frame_sets(tsurf, &tdirty);
     wl_surface_attach(tsurf, b->b, 0, 0);
     wl_surface_damage_buffer(tsurf, 0, 0, TBW, TBH);
+    scale_show(tsc, TSW, TSH);
     wl_surface_commit(tsurf);
     b->busy = true;
 }
@@ -4986,6 +5014,7 @@ const xdg_wm_base_listener wm_lis = {
 const wl_registry_listener reg_lis = {
     .global = [](void*, wl_registry* r, uint32_t name, const char* iface, uint32_t ver) {
         std::string i = iface;
+        if (hidpi_global(r, name, iface)) return;
         if (i == wl_compositor_interface.name) comp = (wl_compositor*)wl_registry_bind(r, name, &wl_compositor_interface, 4);
         else if (i == wl_shm_interface.name) shm = (wl_shm*)wl_registry_bind(r, name, &wl_shm_interface, 1);
         else if (i == ext_idle_notifier_v1_interface.name) idle_notifier = (ext_idle_notifier_v1*)wl_registry_bind(r, name, &ext_idle_notifier_v1_interface, 1);
@@ -5088,6 +5117,7 @@ pa_time_event* osd_timer;
 
 void hide_osd() {
     if (olsurf) zwlr_layer_surface_v1_destroy(olsurf);
+    scale_detach(osc);
     if (osurf) wl_surface_destroy(osurf);
     olsurf = nullptr; osurf = nullptr; oconfigured = false;
     for (auto& b : obufs) buf_free(b);
@@ -5096,7 +5126,7 @@ void hide_osd() {
 const zwlr_layer_surface_v1_listener olsurf_lis = {
     .configure = [](void*, zwlr_layer_surface_v1* s, uint32_t serial, uint32_t w, uint32_t h) {
         zwlr_layer_surface_v1_ack_configure(s, serial);
-        OBW = w; OBH = h; OW = int(w / S); OH = int(h / S); oconfigured = true; odirty = true;
+        OSW = w; OSH = h; OBW = osc.px(w); OBH = osc.px(h); OW = int(w / S); OH = int(h / S); oconfigured = true; odirty = true;
     },
     .closed = [](void*, zwlr_layer_surface_v1*) { hide_osd(); },
 };
@@ -5104,7 +5134,9 @@ const zwlr_layer_surface_v1_listener olsurf_lis = {
 // ── sheets: one plain full-screen colour per screen (the flash; the other screens during a full-screen break) ──
 struct BHit { double x0, y0, x1, y1; bool snooze; };  // a break button; snooze: the accent one (Start, 15 more min, +5 min)
 struct Sheets {
-    struct One { wl_surface* surf; zwlr_layer_surface_v1* ls; Buf bufs[2]; uint32_t w = 0, h = 0; Sheets* set; std::vector<BHit> hits; };
+    struct One {  // w x h: logical size; bw x bh: its buffer at the screen's scale
+        wl_surface* surf; zwlr_layer_surface_v1* ls; Buf bufs[2]; uint32_t w = 0, h = 0, bw = 0, bh = 0; Sheets* set; std::vector<BHit> hits; Scale scale;
+    };
     std::list<One> all;
     uint32_t c = 0;
     double a = 0;
@@ -5117,10 +5149,11 @@ struct Sheets {
 
     void paint(One& o) {
         if (!o.w) return;
-        Buf* b = get_buf(shm, o.bufs, o.w, o.h);
+        Buf* b = get_buf(shm, o.bufs, o.bw, o.bh);
         if (!b) return;
-        cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, o.w, o.h, o.w * 4);
+        cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, o.bw, o.bh, o.bw * 4);
         cairo_t* cr = cairo_create(cs);
+        cairo_scale(cr, double(o.bw) / o.w, double(o.bh) / o.h);  // the screen's scale
         cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
         cairo_set_source_rgba(cr, (c >> 16 & 255) / 255.0, (c >> 8 & 255) / 255.0, (c & 255) / 255.0, painter ? 0 : a);
         cairo_paint(cr);
@@ -5129,7 +5162,8 @@ struct Sheets {
         cairo_destroy(cr);
         cairo_surface_destroy(cs);
         wl_surface_attach(o.surf, b->b, 0, 0);
-        wl_surface_damage_buffer(o.surf, 0, 0, o.w, o.h);
+        wl_surface_damage_buffer(o.surf, 0, 0, o.bw, o.bh);
+        scale_show(o.scale, o.w, o.h);
         wl_surface_commit(o.surf);
         b->busy = true;
     }
@@ -5137,6 +5171,7 @@ struct Sheets {
 
     static void drop(One& o) {
         zwlr_layer_surface_v1_destroy(o.ls);
+        scale_detach(o.scale);
         wl_surface_destroy(o.surf);
         for (auto& b : o.bufs) buf_free(b);
         o.set->all.remove_if([&](const One& x) { return &x == &o; });
@@ -5149,7 +5184,7 @@ struct Sheets {
             .configure = [](void* d, zwlr_layer_surface_v1* l, uint32_t serial, uint32_t w, uint32_t h) {
                 zwlr_layer_surface_v1_ack_configure(l, serial);
                 auto* o = static_cast<One*>(d);
-                o->w = w; o->h = h;
+                o->w = w; o->h = h; o->bw = o->scale.px(w); o->bh = o->scale.px(h);
                 o->set->paint(*o);
             },
             .closed = [](void* d, zwlr_layer_surface_v1*) { drop(*static_cast<One*>(d)); },
@@ -5164,6 +5199,11 @@ struct Sheets {
                                                        ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
             zwlr_layer_surface_v1_set_exclusive_zone(o.ls, -1);
             zwlr_layer_surface_v1_add_listener(o.ls, &lis, &o);
+            scale_attach(o.scale, o.surf, [](Scale& x) {
+                auto* o = static_cast<One*>(x.data);
+                o->bw = x.px(o->w); o->bh = x.px(o->h);
+                o->set->paint(*o);
+            }, &o);
             if (!input) {
                 wl_region* rg = wl_compositor_create_region(comp);
                 wl_surface_set_input_region(o.surf, rg);
@@ -5414,6 +5454,7 @@ void draw_break() {
     if (!b) { pending_draw = true; return; }
     cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, BKBW, BKBH, BKBW * 4);
     cairo_t* cr = cairo_create(cs);
+    cairo_scale(cr, double(BKBW) / BKSW, double(BKBH) / BKSH);  // the screen's scale
     double v = anim_v(break_t0, cfg.card_anim_ms);
     bool card = break_view == BV_PROMPT || !alert_app.empty() || alert_timer;  // the card drops in; the full screen fades in
     paint_faded(cr, v, 0, card ? -(1 - v) * cfg.card_rise_px * S : 0, [](cairo_t* c) { paint_break(c); });
@@ -5422,6 +5463,7 @@ void draw_break() {
     if (anim_on(break_t0, cfg.card_anim_ms)) frame_sets(bsurf, &bdirty);
     wl_surface_attach(bsurf, b->b, 0, 0);
     wl_surface_damage_buffer(bsurf, 0, 0, BKBW, BKBH);
+    scale_show(bksc, BKSW, BKSH);
     wl_surface_commit(bsurf);
     b->busy = true;
     break_dim.paint_all();  // the other screens' copies
@@ -5435,6 +5477,7 @@ void break_hide() {
     if (!bsurf) return;
     if (ptr_surf == bsurf) ptr_surf = nullptr;
     zwlr_layer_surface_v1_destroy(blsurf);
+    scale_detach(bksc);
     wl_surface_destroy(bsurf);
     bsurf = nullptr;
     blsurf = nullptr;
@@ -5446,7 +5489,7 @@ void break_hide() {
 const zwlr_layer_surface_v1_listener blsurf_lis = {
     .configure = [](void*, zwlr_layer_surface_v1* s, uint32_t serial, uint32_t w, uint32_t h) {
         zwlr_layer_surface_v1_ack_configure(s, serial);
-        BKBW = w; BKBH = h; BKW = int(w / S); BKH = int(h / S); bconfigured = bdirty = true;
+        BKSW = w; BKSH = h; BKBW = bksc.px(w); BKBH = bksc.px(h); BKW = int(w / S); BKH = int(h / S); bconfigured = bdirty = true;
     },
     .closed = [](void*, zwlr_layer_surface_v1*) { break_hide(); },
 };
@@ -5474,6 +5517,7 @@ void break_show(BreakView v) {
     }
     zwlr_layer_surface_v1_set_exclusive_zone(blsurf, -1);
     zwlr_layer_surface_v1_add_listener(blsurf, &blsurf_lis, nullptr);
+    scale_attach(bksc, bsurf, [](Scale&) { BKBW = bksc.px(BKSW); BKBH = bksc.px(BKSH); bdirty = true; });
     wl_surface_commit(bsurf);
     auto next = [](timeval& t) {  // the countdown once a second; "Break done" fades in 20 steps a second
         gettimeofday(&t, nullptr);
@@ -5843,6 +5887,7 @@ void show_osd(Osd kind) {
         zwlr_layer_surface_v1_set_margin(olsurf, 0, 0, int(cfg.osd_bottom * S), 0);
         zwlr_layer_surface_v1_set_exclusive_zone(olsurf, -1);
         zwlr_layer_surface_v1_add_listener(olsurf, &olsurf_lis, nullptr);
+        scale_attach(osc, osurf, [](Scale&) { OBW = osc.px(OSW); OBH = osc.px(OSH); odirty = true; });
         wl_region* r = wl_compositor_create_region(comp);  // empty input region: clicks pass through
         wl_surface_set_input_region(osurf, r);
         wl_region_destroy(r);
@@ -5918,6 +5963,7 @@ void draw_osd() {
     if (!b) { pending_draw = true; return; }
     cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, OBW, OBH, OBW * 4);
     cairo_t* cr = cairo_create(cs);
+    cairo_scale(cr, double(OBW) / OSW, double(OBH) / OSH);  // the screen's scale
     double v = anim_v(osd_t0, cfg.pop_anim_ms);
     paint_faded(cr, v, 0, (1 - v) * cfg.card_rise_px * S, [](cairo_t* c) { paint_osd(c); });
     cairo_destroy(cr);
@@ -5925,6 +5971,7 @@ void draw_osd() {
     if (anim_on(osd_t0, cfg.pop_anim_ms)) frame_sets(osurf, &odirty);
     wl_surface_attach(osurf, b->b, 0, 0);
     wl_surface_damage_buffer(osurf, 0, 0, OBW, OBH);
+    scale_show(osc, OSW, OSH);
     wl_surface_commit(osurf);
     b->busy = true;
 }
@@ -6229,7 +6276,7 @@ void selftest() {
         lap.info.h = 720;
         popup_fit();
         double room = 720 - 2 * cfg.screen_margin * S - (cfg.bar_top[style] + cfg.bar_h[style] + cfg.popup_offset) * S;
-        assert(PS < S && PBH <= room + 1 && PBW == int(PW * PS));
+        assert(PS < S && PSH <= room + 1 && PSW == int(PW * PS));
         popup_bar = nullptr;
         S = 1;
         bars.clear();

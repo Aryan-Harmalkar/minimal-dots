@@ -17,6 +17,7 @@
 #include "preview.hpp"
 #include "font.hpp"
 #include "theme.hpp"
+#include "hidpi.hpp"
 #include "xdg.hpp"
 #include "output.hpp"
 #include "wlr-screencopy-unstable-v1-client-protocol.h"
@@ -185,6 +186,7 @@ wl_shm* shm;
 std::list<OutputInfo> outputs;
 wl_output* output;  // the screen we shoot: the focused one
 int out_x, out_y;   // its place on the desktop
+int out_lw;         // its logical width (a scaled screen: fewer than its capture pixels)
 wl_seat* seat;
 zwlr_layer_shell_v1* lsh;
 zwlr_screencopy_manager_v1* scm;
@@ -324,7 +326,9 @@ std::string render_node() {
 void record(Rect r, int lock_fd) {
     std::string path = new_path(cfg.videos_dir, ".mp4");
     std::string dev = render_node();
-    std::vector<std::string> args = {cfg.recorder, "-y", "-g", rec_geometry(r, out_x, out_y), "--audio=" + cfg.rec_audio, "-f", path};
+    double k = out_lw > 0 ? double(cap.w) / out_lw : 1;  // capture pixels to the desktop's (logical) ones
+    Rect lr{int(r.x / k), int(r.y / k), int(r.w / k), int(r.h / k)};
+    std::vector<std::string> args = {cfg.recorder, "-y", "-g", rec_geometry(lr, out_x, out_y), "--audio=" + cfg.rec_audio, "-f", path};
     if (dev.empty()) args.insert(args.end(), {"-c", cfg.rec_soft_codec});
     else args.insert(args.end(), {"-c", cfg.rec_codec, "-d", dev});
     std::vector<char*> argv;
@@ -380,18 +384,21 @@ bool configured, dirty, running = true, dragging;
 double drag_x, drag_y, px, py;
 enum Result { NONE, REGION, FULL, WINDOW } result = NONE;
 double S = 1;  // ui scale for hints and labels only; the frozen screen stays 1:1
-Rect sel;
+double K = 1;  // buffer pixels per surface pixel: the screen's scale (the buffer is the capture, pixel for pixel)
+Scale sc;      // the overlay's screen scale (hidpi.hpp)
+int SW, SH;    // the overlay's size in logical px; W x H is its buffer, in capture pixels
+Rect sel;      // capture pixels
 
 Buf bufs[2];
 
 // Positions are screen pixels; h, pad and pt are theme units, multiplied by the ui scale S here.
 void pill(cairo_t* cr, PangoLayout* L, double cx, double y, double h, double pad, const std::string& text, double pt) {
-    h *= S; pad *= S; pt *= S;
+    h *= S * K; pad *= S * K; pt *= S * K;
     set_font(L, pt);
     pango_layout_set_text(L, text.c_str(), -1);
     int tw, th;
     pango_layout_get_pixel_size(L, &tw, &th);
-    double room = W - 2.0 * cfg.screen_margin * S;
+    double room = W - 2.0 * cfg.screen_margin * S * K;
     if (tw + 2 * pad > room) {  // a narrow screen: the whole pill smaller, never cut off
         double k = room / (tw + 2 * pad);
         h *= k; pad *= k; pt *= k;
@@ -422,20 +429,20 @@ void paint(cairo_t* cr) {
         cairo_set_source_surface(cr, frozen, 0, 0);
         cairo_paint(cr);
         cairo_restore(cr);
-        double bw = cfg.border_w * S;
+        double bw = cfg.border_w * S * K;
         cairo_rectangle(cr, r.x - bw / 2, r.y - bw / 2, r.w + bw, r.h + bw);
         rgb(cr, pal.accent);
         cairo_set_line_width(cr, bw);
         cairo_stroke(cr);
         char label[64];
         snprintf(label, sizeof label, txt.size_fmt.c_str(), r.w, r.h);
-        double gap = cfg.label_gap * S, lh = cfg.label_h * S;
+        double gap = cfg.label_gap * S * K, lh = cfg.label_h * S * K;
         double ly = r.y + r.h + gap;
         if (ly + lh > H) ly = r.y - gap - lh;  // no room below: put it above
         pill(cr, L, r.x + r.w / 2.0, std::max(0.0, ly), cfg.label_h, cfg.label_pad, label, cfg.label_pt);
     } else {
         const std::string& h = mode == OCR ? txt.hint_ocr : mode == RECORD ? txt.hint_record : txt.hint;
-        pill(cr, L, W / 2.0, cfg.hint_top * S, cfg.hint_h, cfg.hint_pad, h, cfg.hint_pt);
+        pill(cr, L, W / 2.0, cfg.hint_top * S * K, cfg.hint_h, cfg.hint_pad, h, cfg.hint_pt);
     }
     g_object_unref(L);
 }
@@ -452,6 +459,7 @@ void draw() {
     cairo_surface_destroy(cs);
     wl_surface_attach(surf, b->b, 0, 0);
     wl_surface_damage_buffer(surf, 0, 0, W, H);
+    scale_show(sc, SW, SH);
     wl_surface_commit(surf);
     b->busy = true;
 }
@@ -496,12 +504,12 @@ const wl_keyboard_listener kb_lis = {
 wp_cursor_shape_device_v1* shape_dev;
 const wl_pointer_listener ptr_lis = {
     .enter = [](void*, wl_pointer*, uint32_t serial, wl_surface*, wl_fixed_t x, wl_fixed_t y) {
-        px = wl_fixed_to_double(x); py = wl_fixed_to_double(y);
+        px = wl_fixed_to_double(x) * K; py = wl_fixed_to_double(y) * K;
         if (shape_dev) wp_cursor_shape_device_v1_set_shape(shape_dev, serial, WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_CROSSHAIR);
     },
     .leave = [](void*, wl_pointer*, uint32_t, wl_surface*) {},
     .motion = [](void*, wl_pointer*, uint32_t, wl_fixed_t x, wl_fixed_t y) {
-        px = wl_fixed_to_double(x); py = wl_fixed_to_double(y);
+        px = wl_fixed_to_double(x) * K; py = wl_fixed_to_double(y) * K;
         if (dragging) dirty = true;
     },
     .button = [](void*, wl_pointer*, uint32_t, uint32_t, uint32_t button, uint32_t st) {
@@ -544,7 +552,10 @@ const wl_seat_listener seat_lis = {
 const zwlr_layer_surface_v1_listener lsurf_lis = {
     .configure = [](void*, zwlr_layer_surface_v1* s, uint32_t serial, uint32_t w, uint32_t h) {
         zwlr_layer_surface_v1_ack_configure(s, serial);
-        W = w; H = h; configured = true; dirty = true;
+        SW = w; SH = h;
+        if (sc.vp) { W = cap.w; H = cap.h; } else { W = w; H = h; }  // with a viewport: the capture, 1:1 and sharp
+        K = double(W) / std::max(1, SW);
+        configured = true; dirty = true;
     },
     .closed = [](void*, zwlr_layer_surface_v1*) { done(NONE); },
 };
@@ -552,6 +563,7 @@ const zwlr_layer_surface_v1_listener lsurf_lis = {
 const wl_registry_listener reg_lis = {
     .global = [](void*, wl_registry* r, uint32_t name, const char* iface, uint32_t ver) {
         std::string i = iface;
+        if (hidpi_global(r, name, iface)) return;
         if (i == wl_compositor_interface.name) comp = (wl_compositor*)wl_registry_bind(r, name, &wl_compositor_interface, 4);
         else if (i == wl_shm_interface.name) shm = (wl_shm*)wl_registry_bind(r, name, &wl_shm_interface, 1);
         else if (i == wl_output_interface.name) bind_output(outputs.emplace_back(), r, name, ver);
@@ -578,12 +590,14 @@ void select_area() {
     zwlr_layer_surface_v1_set_exclusive_zone(lsurf, -1);
     zwlr_layer_surface_v1_set_keyboard_interactivity(lsurf, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
     zwlr_layer_surface_v1_add_listener(lsurf, &lsurf_lis, nullptr);
+    scale_attach(sc, surf);
     wl_surface_commit(surf);
     while (running) {
         if (dirty) draw();
         if (wl_display_dispatch(dpy) < 0) break;
     }
     zwlr_layer_surface_v1_destroy(lsurf);
+    scale_detach(sc);
     wl_surface_destroy(surf);
     wl_display_roundtrip(dpy);  // overlay gone before anything else (window picker, recording) starts
 }
@@ -662,8 +676,10 @@ int main(int argc, char** argv) {
     wl_display_roundtrip(dpy);
     wl_display_roundtrip(dpy);  // the screens' names and places
     std::string focused;  // niri's focused screen, else the first
-    if (json f = niri("FocusedOutput"); f.is_object() && f.contains("Ok") && f["Ok"]["FocusedOutput"].is_object())
+    if (json f = niri("FocusedOutput"); f.is_object() && f.contains("Ok") && f["Ok"]["FocusedOutput"].is_object()) {
         focused = f["Ok"]["FocusedOutput"].value("name", "");
+        if (auto& lg = f["Ok"]["FocusedOutput"]["logical"]; lg.is_object()) out_lw = lg.value("width", 0);
+    }
     const OutputInfo* pick = outputs.empty() ? nullptr : &outputs.front();
     for (auto& o : outputs) if (o.name == focused) pick = &o;
     if (pick) { output = pick->out; out_x = pick->x; out_y = pick->y; }

@@ -6,8 +6,8 @@ CXXFLAGS ?= -O2 -pipe
 CXXFLAGS += -std=c++20 -Wall -Wextra -Wno-missing-field-initializers -I../common -Ibuild $(shell pkg-config --cflags $(PKGS))
 LDLIBS   := $(shell pkg-config --libs $(PKGS))
 
-nlock: nlock.cpp $(wildcard ../common/*.hpp) build/ext-session-lock-v1-client-protocol.h build/proto.o
-	$(CXX) $(CXXFLAGS) -o $@ nlock.cpp build/proto.o $(LDLIBS)
+nlock: nlock.cpp $(wildcard ../common/*.hpp) build/ext-session-lock-v1-client-protocol.h build/proto.o build/fractional-scale-v1-client-protocol.h build/viewporter-client-protocol.h build/hidpi.o
+	$(CXX) $(CXXFLAGS) -o $@ nlock.cpp build/proto.o build/hidpi.o $(LDLIBS)
 
 build/ext-session-lock-v1-client-protocol.h: $(PROTO)
 	mkdir -p build && wayland-scanner client-header $< $@
@@ -27,3 +27,5 @@ clean:
 	rm -rf build nlock
 
 .PHONY: test install clean
+
+include ../common/hidpi.mk

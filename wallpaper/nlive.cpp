@@ -17,6 +17,7 @@
 #include "battery.hpp"
 #include "theme.hpp"
 #include "output.hpp"
+#include "hidpi.hpp"
 #define SCENES_GL
 #include "scenes.hpp"
 #define namespace namespace_  // the generated header uses a C++ keyword as a parameter name
@@ -190,8 +191,9 @@ struct Screen {
     zwlr_layer_surface_v1* ls = nullptr;
     wl_egl_window* ewin = nullptr;
     EGLSurface esurf = EGL_NO_SURFACE;
-    int w = 0, h = 0;  // scale 1 (see the shortcut in nwall)
+    int w = 0, h = 0;  // logical size; the EGL window is scale.px(w) x scale.px(h)
     bool configured = false, resized = false, pending = false;  // pending: its last frame not shown yet
+    Scale scale;       // the screen's scale (hidpi.hpp)
 };
 std::list<Screen> screens;  // a list: the listeners keep pointers into it
 int W, H;                   // the biggest screen: what a video is converted to cover
@@ -200,6 +202,7 @@ void screen_drop(Screen& s) {
     if (s.esurf != EGL_NO_SURFACE) eglDestroySurface(edpy, s.esurf);
     if (s.ewin) wl_egl_window_destroy(s.ewin);
     if (s.ls) zwlr_layer_surface_v1_destroy(s.ls);
+    scale_detach(s.scale);
     if (s.surf) wl_surface_destroy(s.surf);
     release_output(s.info);
     screens.remove_if([&](const Screen& x) { return &x == &s; });
@@ -209,6 +212,7 @@ void screen_drop(Screen& s) {
 const wl_registry_listener reg_lis = {
     .global = [](void*, wl_registry* r, uint32_t name, const char* iface, uint32_t ver) {
         std::string i = iface;
+        if (hidpi_global(r, name, iface)) return;
         if (i == wl_compositor_interface.name) comp = (wl_compositor*)wl_registry_bind(r, name, &wl_compositor_interface, 4);
         else if (i == wl_output_interface.name) bind_output(screens.emplace_back().info, r, name, ver);
         else if (i == wl_seat_interface.name && !seat) seat = (wl_seat*)wl_registry_bind(r, name, &wl_seat_interface, std::min(ver, 5u));
@@ -259,7 +263,7 @@ bool egl_init() {
     EGLSurface first = EGL_NO_SURFACE;
     for (auto& s : screens) {
         if (!s.configured) continue;
-        s.ewin = wl_egl_window_create(s.surf, s.w, s.h);
+        s.ewin = wl_egl_window_create(s.surf, s.scale.px(s.w), s.scale.px(s.h));
         s.esurf = eglCreateWindowSurface(edpy, econf, (EGLNativeWindowType)s.ewin, nullptr);
         if (s.esurf == EGL_NO_SURFACE || !eglMakeCurrent(edpy, s.esurf, s.esurf, ectx)) return false;
         eglSwapInterval(edpy, 0);  // we pace with frame callbacks; a blocking swap would hang while hidden
@@ -420,17 +424,19 @@ void render() {
     bool drew = false;
     for (auto& s : screens) {
         if (s.pending || s.esurf == EGL_NO_SURFACE) continue;
-        if (s.resized) { wl_egl_window_resize(s.ewin, s.w, s.h, 0, 0); s.resized = false; }
+        int pw = s.scale.px(s.w), ph = s.scale.px(s.h);  // pixels: sharp on a scaled screen
+        if (s.resized) { wl_egl_window_resize(s.ewin, pw, ph, 0, 0); s.resized = false; }
         eglMakeCurrent(edpy, s.esurf, s.esurf, ectx);
-        if (scene_on) scene.draw(s.w, s.h, scene_in, drew ? 0 : dt);  // time moves once per frame
+        if (scene_on) scene.draw(pw, ph, scene_in, drew ? 0 : dt);  // time moves once per frame
         else {
-            mpv_opengl_fbo fbo{0, s.w, s.h, 0};
+            mpv_opengl_fbo fbo{0, pw, ph, 0};
             int flip = 1;
             mpv_render_param p[] = {{MPV_RENDER_PARAM_OPENGL_FBO, &fbo}, {MPV_RENDER_PARAM_FLIP_Y, &flip}, {MPV_RENDER_PARAM_INVALID, nullptr}};
             mpv_render_context_render_p(rctx, p);
         }
         wl_callback_add_listener(wl_surface_frame(s.surf), &frame_lis, &s);
         s.pending = true;
+        scale_show(s.scale, s.w, s.h);  // eglSwapBuffers commits it
         eglSwapBuffers(edpy, s.esurf);
         drew = true;
     }
@@ -586,6 +592,7 @@ int play_main(const std::string& file, bool asleep) {
             ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
         zwlr_layer_surface_v1_set_exclusive_zone(s.ls, -1);
         zwlr_layer_surface_v1_add_listener(s.ls, &lsurf_lis, &s);
+        scale_attach(s.scale, s.surf, [](Scale& x) { static_cast<Screen*>(x.data)->resized = true; want_render = true; }, &s);
         if (!is_scene(file)) {
             wl_region* empty = wl_compositor_create_region(comp);
             wl_surface_set_input_region(s.surf, empty);  // clicks on the desktop go to nwall as before

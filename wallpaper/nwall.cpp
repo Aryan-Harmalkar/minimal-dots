@@ -22,7 +22,7 @@
 #define namespace namespace_  // the generated header uses a C++ keyword as a parameter name
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
 #undef namespace
-#include "viewporter-client-protocol.h"
+#include "hidpi.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -286,7 +286,6 @@ wl_compositor* comp;
 wl_shm* shm;
 zwlr_layer_shell_v1* lsh;
 wl_seat* seat;
-wp_viewporter* viewporter;
 wl_surface* surf;  // the picker's (the daemon has one per screen)
 zwlr_layer_surface_v1* lsurf;
 int W, H;          // the picker's size; in the daemon the picture's (the biggest screen)
@@ -296,11 +295,13 @@ int BW, BH;
 
 bool anim_waiting;  // a transition frame waits for a free buffer
 
+Scale psc;    // the picker's screen scale (hidpi.hpp)
+int SW, SH;   // the picker's size in logical px; BW x BH is its buffer
 const zwlr_layer_surface_v1_listener lsurf_lis = {
     .configure = [](void*, zwlr_layer_surface_v1* s, uint32_t serial, uint32_t w, uint32_t h) {
         zwlr_layer_surface_v1_ack_configure(s, serial);
-        if (int(w) != BW || int(h) != BH || !configured) dirty = true;
-        BW = w; BH = h; W = int(w / S); H = int(h / S); configured = true;
+        if (int(w) != SW || int(h) != SH || !configured) dirty = true;
+        SW = w; SH = h; BW = psc.px(w); BH = psc.px(h); W = int(w / S); H = int(h / S); configured = true;
     },
     .closed = [](void*, zwlr_layer_surface_v1*) { running = false; },
 };
@@ -316,10 +317,10 @@ const wl_seat_listener seat_lis = {
 const wl_registry_listener reg_lis = {
     .global = [](void*, wl_registry* r, uint32_t name, const char* iface, uint32_t ver) {
         std::string i = iface;
+        if (hidpi_global(r, name, iface)) return;
         if (i == wl_compositor_interface.name) comp = (wl_compositor*)wl_registry_bind(r, name, &wl_compositor_interface, 4);
         else if (i == wl_shm_interface.name) shm = (wl_shm*)wl_registry_bind(r, name, &wl_shm_interface, 1);
         else if (i == zwlr_layer_shell_v1_interface.name) lsh = (zwlr_layer_shell_v1*)wl_registry_bind(r, name, &zwlr_layer_shell_v1_interface, std::min(ver, 4u));
-        else if (i == wp_viewporter_interface.name) viewporter = (wp_viewporter*)wl_registry_bind(r, name, &wp_viewporter_interface, 1);
         else if (i == wl_output_interface.name) screen_added(r, name, ver);
         else if (i == wl_seat_interface.name && !seat) {
             seat = (wl_seat*)wl_registry_bind(r, name, &wl_seat_interface, std::min(ver, 5u));
@@ -699,7 +700,7 @@ struct Screen {
     OutputInfo info;
     wl_surface* surf = nullptr;
     zwlr_layer_surface_v1* ls = nullptr;
-    wp_viewport* vp = nullptr;
+    Scale scale;  // the screen's scale and the viewport (hidpi.hpp)
     int w = 0, h = 0;
     bool configured = false, late = false;  // late: plugged in after start
     Buf frames[2];                          // its copies of transition frames; the still is shared by every screen
@@ -720,10 +721,10 @@ void show_on(Screen& s, Buf& b, bool want_frame) {
     wl_region_add(r, 0, 0, s.w, s.h);
     wl_surface_set_opaque_region(s.surf, r);
     wl_region_destroy(r);
-    if (s.vp) {  // shortcut: without wp_viewporter a smaller screen shows the picture's top-left part
+    if (s.scale.vp) {  // shortcut: without wp_viewporter a smaller screen shows the picture's top-left part
         auto [x, y, cw, ch] = cover_crop(b.w, b.h, s.w, s.h);
-        wp_viewport_set_source(s.vp, wl_fixed_from_double(x), wl_fixed_from_double(y), wl_fixed_from_double(cw), wl_fixed_from_double(ch));
-        wp_viewport_set_destination(s.vp, s.w, s.h);
+        wp_viewport_set_source(s.scale.vp, wl_fixed_from_double(x), wl_fixed_from_double(y), wl_fixed_from_double(cw), wl_fixed_from_double(ch));
+        wp_viewport_set_destination(s.scale.vp, s.w, s.h);
     }
     if (want_frame) {  // next transition frame at the display's refresh rate
         // only while it runs: a hidden wallpaper's callbacks come late, and one after the end would start it again
@@ -996,7 +997,8 @@ void sync_live() {
 // The picture's size follows the biggest screen; a change redraws it (no transition: the old frame has the old size).
 void fit_render() {
     int w = 0, h = 0;
-    for (auto& sc : screens) if (sc.configured && sc.w * sc.h > w * h) { w = sc.w; h = sc.h; }
+    for (auto& sc : screens)  // in pixels: a scaled screen gets the picture at its full sharpness
+        if (int pw = sc.scale.px(sc.w), ph = sc.scale.px(sc.h); sc.configured && pw * ph > w * h) { w = pw; h = ph; }
     if (w != W || h != H) {
         if (animating()) anim_end();  // its frames have the old size
         W = w; H = h; dirty = true;
@@ -1021,11 +1023,11 @@ const zwlr_layer_surface_v1_listener screen_lis = {
     },
     .closed = [](void* d, zwlr_layer_surface_v1*) {  // its screen is going: only this surface ends
         auto* sc = static_cast<Screen*>(d);
-        if (sc->vp) wp_viewport_destroy(sc->vp);
+        scale_detach(sc->scale);
         zwlr_layer_surface_v1_destroy(sc->ls);
         wl_surface_destroy(sc->surf);
         for (auto& f : sc->frames) buf_free(f);
-        sc->vp = nullptr; sc->ls = nullptr; sc->surf = nullptr;
+        sc->ls = nullptr; sc->surf = nullptr;
         sc->configured = false;
         fit_render();
     },
@@ -1038,7 +1040,7 @@ void screen_surface(Screen& sc) {
         ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
     zwlr_layer_surface_v1_set_exclusive_zone(sc.ls, -1);  // reach under the bar too
     zwlr_layer_surface_v1_add_listener(sc.ls, &screen_lis, &sc);
-    if (viewporter) sc.vp = wp_viewporter_get_viewport(viewporter, sc.surf);
+    scale_attach(sc.scale, sc.surf, [](Scale&) { fit_render(); dirty = true; });
     wl_surface_commit(sc.surf);
 }
 
@@ -1701,6 +1703,7 @@ void draw_picker() {
     if (!b->b && !buf_alloc(shm, *b, BW, BH)) return;
     cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, BW, BH, BW * 4);
     cairo_t* cr = cairo_create(cs);
+    cairo_scale(cr, double(BW) / SW, double(BH) / SH);  // the screen's scale; paint_picker adds the ui scale
     paint_picker(cr);
     cairo_destroy(cr);
     cairo_surface_destroy(cs);
@@ -1710,6 +1713,7 @@ void draw_picker() {
     }
     wl_surface_attach(surf, b->b, 0, 0);
     wl_surface_damage_buffer(surf, 0, 0, BW, BH);
+    scale_show(psc, SW, SH);
     wl_surface_commit(surf);
     b->busy = true;
 }
@@ -1942,6 +1946,7 @@ int picker_main(bool lock, bool scene) {
     } else zwlr_layer_surface_v1_set_size(lsurf, int(panel_w() * S), int(panel_h() * S));
     zwlr_layer_surface_v1_set_keyboard_interactivity(lsurf, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
     zwlr_layer_surface_v1_add_listener(lsurf, &lsurf_lis, nullptr);
+    scale_attach(psc, surf, [](Scale&) { BW = psc.px(SW); BH = psc.px(SH); dirty = true; });
     wl_surface_commit(surf);
 
     rep_fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);

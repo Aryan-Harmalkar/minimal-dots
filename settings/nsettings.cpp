@@ -14,6 +14,7 @@
 #include "font.hpp"
 #include "image.hpp"
 #include "theme.hpp"
+#include "hidpi.hpp"
 #include "preview.hpp"
 #include "battery.hpp"
 #include "kbd.hpp"
@@ -1695,6 +1696,8 @@ zwlr_layer_surface_v1* lsurf;
 bool configured;
 
 Buf bufs[2];
+Scale sc;    // surf's screen scale (hidpi.hpp)
+int SW, SH;  // surf's size in logical px; BW x BH is its buffer
 
 // The screen the window opened on (niri's focused one then), logical; 0 = unknown.
 int screen_w, screen_h;
@@ -1869,11 +1872,13 @@ void draw() {
     if (!bf) { dirty = true; return; }
     cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)bf->data, CAIRO_FORMAT_ARGB32, BW, BH, BW * 4);
     cr = cairo_create(cs);
+    cairo_scale(cr, double(BW) / SW, double(BH) / SH);  // the screen's scale; paint adds the ui scale
     paint();
     cairo_destroy(cr);
     cairo_surface_destroy(cs);
     wl_surface_attach(surf, bf->b, 0, 0);
     wl_surface_damage_buffer(surf, 0, 0, BW, BH);
+    scale_show(sc, SW, SH);
     wl_surface_commit(surf);
     bf->busy = true;
 
@@ -2074,7 +2079,7 @@ const wl_seat_listener seat_lis = {
 const zwlr_layer_surface_v1_listener lsurf_lis = {
     .configure = [](void*, zwlr_layer_surface_v1* s, uint32_t serial, uint32_t w, uint32_t h) {
         zwlr_layer_surface_v1_ack_configure(s, serial);
-        BW = w; BH = h; W = int(w / S); H = int(h / S); configured = true; dirty = true;
+        SW = w; SH = h; BW = sc.px(w); BH = sc.px(h); W = int(w / S); H = int(h / S); configured = true; dirty = true;
     },
     .closed = [](void*, zwlr_layer_surface_v1*) { running = false; },
 };
@@ -2082,6 +2087,7 @@ const zwlr_layer_surface_v1_listener lsurf_lis = {
 const wl_registry_listener reg_lis = {
     .global = [](void*, wl_registry* r, uint32_t name, const char* iface, uint32_t ver) {
         std::string i = iface;
+        if (hidpi_global(r, name, iface)) return;
         if (i == wl_compositor_interface.name) comp = (wl_compositor*)wl_registry_bind(r, name, &wl_compositor_interface, 4);
         else if (i == wl_shm_interface.name) shm = (wl_shm*)wl_registry_bind(r, name, &wl_shm_interface, 1);
         else if (i == zwlr_layer_shell_v1_interface.name) lsh = (zwlr_layer_shell_v1*)wl_registry_bind(r, name, &zwlr_layer_shell_v1_interface, std::min(ver, 4u));
@@ -2188,6 +2194,7 @@ int main(int argc, char** argv) {
     lsurf = zwlr_layer_shell_v1_get_layer_surface(lsh, surf, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "nsettings");
     zwlr_layer_surface_v1_set_keyboard_interactivity(lsurf, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
     zwlr_layer_surface_v1_add_listener(lsurf, &lsurf_lis, nullptr);
+    scale_attach(sc, surf, [](Scale&) { BW = sc.px(SW); BH = sc.px(SH); dirty = true; });
     S = 0;  // force the first resize
     resize();
     int theme_fd = watch_theme();

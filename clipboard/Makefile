@@ -10,8 +10,8 @@ CXXFLAGS += -std=c++20 -Wall -Wextra -Wno-missing-field-initializers -I../common
 LDLIBS   := $(shell pkg-config --libs $(PKGS))
 HEADERS  := build/ext-data-control-v1-client-protocol.h build/wlr-layer-shell-unstable-v1-client-protocol.h
 
-nclip: nclip.cpp $(wildcard ../common/*.hpp) $(HEADERS) build/proto.o
-	$(CXX) $(CXXFLAGS) -o $@ nclip.cpp build/proto.o $(LDLIBS)
+nclip: nclip.cpp $(wildcard ../common/*.hpp) $(HEADERS) build/proto.o build/fractional-scale-v1-client-protocol.h build/viewporter-client-protocol.h build/hidpi.o
+	$(CXX) $(CXXFLAGS) -o $@ nclip.cpp build/proto.o build/hidpi.o $(LDLIBS)
 
 build/ext-data-control-v1-client-protocol.h: $(DATA)
 	mkdir -p build && wayland-scanner client-header $< $@
@@ -40,3 +40,5 @@ clean:
 	rm -rf build nclip
 
 .PHONY: test install clean
+
+include ../common/hidpi.mk

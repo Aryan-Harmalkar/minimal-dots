@@ -14,8 +14,8 @@ CXXFLAGS += -std=c++20 -Wall -Wextra -Wno-missing-field-initializers -I../common
 LDLIBS   := $(shell pkg-config --libs $(PKGS))
 HEADERS  := $(patsubst %.xml,build/%-client-protocol.h,$(notdir $(LAYER) $(COPY) $(SHAPE)))
 
-nshot: nshot.cpp $(wildcard ../common/*.hpp) $(HEADERS) build/proto.o
-	$(CXX) $(CXXFLAGS) -o $@ nshot.cpp build/proto.o $(LDLIBS)
+nshot: nshot.cpp $(wildcard ../common/*.hpp) $(HEADERS) build/proto.o build/fractional-scale-v1-client-protocol.h build/viewporter-client-protocol.h build/hidpi.o
+	$(CXX) $(CXXFLAGS) -o $@ nshot.cpp build/proto.o build/hidpi.o $(LDLIBS)
 
 build/%-client-protocol.h:
 	mkdir -p build && wayland-scanner client-header $(filter %/$*.xml,$(PROTOS)) $@
@@ -35,3 +35,5 @@ clean:
 	rm -rf build nshot
 
 .PHONY: test install clean
+
+include ../common/hidpi.mk

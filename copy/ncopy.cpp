@@ -16,6 +16,7 @@
 #include "wheel.hpp"
 #include "font.hpp"
 #include "theme.hpp"
+#include "hidpi.hpp"
 #include "xdg.hpp"
 #define namespace namespace_  // the generated header uses a C++ keyword as a parameter name
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
@@ -1304,6 +1305,8 @@ bool configured;
 int BW, BH;
 
 Buf bufs[2];
+Scale hidpi;  // surf's screen scale (hidpi.hpp)
+int SW, SH;  // surf's size in logical px; BW x BH is its buffer
 void draw() {
     dirty = false;
     if (!configured) return;
@@ -1315,12 +1318,13 @@ void draw() {
     cairo_set_source_rgba(c, 0, 0, 0, 0);
     cairo_paint(c);
     cairo_set_operator(c, CAIRO_OPERATOR_OVER);
-    cairo_scale(c, S, S);
-    draw_view(c, int(BW / S), int(BH / S));
+    cairo_scale(c, double(BW) / SW * S, double(BH) / SH * S);  // the screen's scale, then the ui scale
+    draw_view(c, int(SW / S), int(SH / S));
     cairo_destroy(c);
     cairo_surface_destroy(cs);
     wl_surface_attach(surf, b->b, 0, 0);
     wl_surface_damage_buffer(surf, 0, 0, BW, BH);
+    scale_show(hidpi, SW, SH);
     wl_surface_commit(surf);
     b->busy = true;
 }
@@ -1388,7 +1392,7 @@ const wl_seat_listener seat_lis = {
 const zwlr_layer_surface_v1_listener lsurf_lis = {
     .configure = [](void*, zwlr_layer_surface_v1* s, uint32_t serial, uint32_t w, uint32_t h) {
         zwlr_layer_surface_v1_ack_configure(s, serial);
-        BW = w; BH = h; configured = true; dirty = true;
+        SW = w; SH = h; BW = hidpi.px(w); BH = hidpi.px(h); configured = true; dirty = true;
     },
     .closed = [](void*, zwlr_layer_surface_v1*) { running = false; },
 };
@@ -1396,6 +1400,7 @@ const zwlr_layer_surface_v1_listener lsurf_lis = {
 const wl_registry_listener reg_lis = {
     .global = [](void*, wl_registry* r, uint32_t name, const char* iface, uint32_t ver) {
         std::string i = iface;
+        if (hidpi_global(r, name, iface)) return;
         if (i == wl_compositor_interface.name) comp = (wl_compositor*)wl_registry_bind(r, name, &wl_compositor_interface, 4);
         else if (i == wl_shm_interface.name) shm = (wl_shm*)wl_registry_bind(r, name, &wl_shm_interface, 1);
         else if (i == zwlr_layer_shell_v1_interface.name) lsh = (zwlr_layer_shell_v1*)wl_registry_bind(r, name, &zwlr_layer_shell_v1_interface, std::min(ver, 4u));
@@ -1556,6 +1561,7 @@ int main(int argc, char** argv) {
     zwlr_layer_surface_v1_set_size(lsurf, int(cfg.win_w * S), int(cfg.win_h * S));
     zwlr_layer_surface_v1_set_keyboard_interactivity(lsurf, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
     zwlr_layer_surface_v1_add_listener(lsurf, &lsurf_lis, nullptr);
+    scale_attach(hidpi, surf, [](Scale&) { BW = hidpi.px(SW); BH = hidpi.px(SH); dirty = true; });
     wl_surface_commit(surf);
 
     while (running) {

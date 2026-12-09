@@ -10,6 +10,7 @@
 #include "preview.hpp"
 #include "font.hpp"
 #include "theme.hpp"
+#include "hidpi.hpp"
 #include "xdg.hpp"
 #define namespace namespace_  // the generated header uses a C++ keyword as a parameter name
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
@@ -160,6 +161,8 @@ double S = 1;    // ui scale from the theme; W/H are logical, BW/BH the buffer i
 int BW, BH;
 
 Buf bufs[2];
+Scale sc;    // surf's screen scale (hidpi.hpp)
+int SW, SH;  // surf's size in logical px; BW x BH is its buffer
 
 // One row when it fits the screen's width, else as few even rows as fit (6: 3 + 3, then 2 + 2 + 2 …).
 int per_row() {
@@ -252,11 +255,13 @@ void draw() {
     if (!b) { dirty = true; return; }
     cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, BW, BH, BW * 4);
     cairo_t* cr = cairo_create(cs);
+    cairo_scale(cr, double(BW) / SW, double(BH) / SH);  // the screen's scale; paint adds the ui scale
     paint(cr);
     cairo_destroy(cr);
     cairo_surface_destroy(cs);
     wl_surface_attach(surf, b->b, 0, 0);
     wl_surface_damage_buffer(surf, 0, 0, BW, BH);
+    scale_show(sc, SW, SH);
     wl_surface_commit(surf);
     b->busy = true;
 }
@@ -344,7 +349,7 @@ const wl_seat_listener seat_lis = {
 const zwlr_layer_surface_v1_listener lsurf_lis = {
     .configure = [](void*, zwlr_layer_surface_v1* s, uint32_t serial, uint32_t w, uint32_t h) {
         zwlr_layer_surface_v1_ack_configure(s, serial);
-        BW = w; BH = h; W = int(w / S); H = int(h / S); configured = true; dirty = true;
+        SW = w; SH = h; BW = sc.px(w); BH = sc.px(h); W = int(w / S); H = int(h / S); configured = true; dirty = true;
     },
     .closed = [](void*, zwlr_layer_surface_v1*) { running = false; },
 };
@@ -352,6 +357,7 @@ const zwlr_layer_surface_v1_listener lsurf_lis = {
 const wl_registry_listener reg_lis = {
     .global = [](void*, wl_registry* r, uint32_t name, const char* iface, uint32_t ver) {
         std::string i = iface;
+        if (hidpi_global(r, name, iface)) return;
         if (i == wl_compositor_interface.name) comp = (wl_compositor*)wl_registry_bind(r, name, &wl_compositor_interface, 4);
         else if (i == wl_shm_interface.name) shm = (wl_shm*)wl_registry_bind(r, name, &wl_shm_interface, 1);
         else if (i == zwlr_layer_shell_v1_interface.name) lsh = (zwlr_layer_shell_v1*)wl_registry_bind(r, name, &zwlr_layer_shell_v1_interface, std::min(ver, 4u));
@@ -422,6 +428,7 @@ int main(int argc, char** argv) {
     zwlr_layer_surface_v1_set_exclusive_zone(lsurf, -1);
     zwlr_layer_surface_v1_set_keyboard_interactivity(lsurf, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
     zwlr_layer_surface_v1_add_listener(lsurf, &lsurf_lis, nullptr);
+    scale_attach(sc, surf, [](Scale&) { BW = sc.px(SW); BH = sc.px(SH); dirty = true; });
     wl_surface_commit(surf);
 
     int tick = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);  // to drop an expired confirmation
@@ -448,6 +455,7 @@ int main(int argc, char** argv) {
         }
     }
     zwlr_layer_surface_v1_destroy(lsurf);  // close the menu before locking or suspending
+    scale_detach(sc);
     wl_surface_destroy(surf);
     wl_display_roundtrip(dpy);
     if (chosen != ACTION_COUNT) run(chosen);
