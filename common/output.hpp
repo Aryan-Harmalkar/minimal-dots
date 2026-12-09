@@ -9,12 +9,16 @@ struct OutputInfo {
     uint32_t id = 0;  // the registry name, matched in global_remove
     wl_output* out = nullptr;
     std::string name;
+    int x = 0, y = 0;                              // position on the desktop (logical)
     int w = 0, h = 0, refresh_mhz = 0, scale = 1;  // current mode in pixels
     void (*changed)(OutputInfo&) = nullptr;        // after each "done": name and mode are known (or changed)
 };
 
 inline const wl_output_listener output_info_lis = {
-    .geometry = [](void*, wl_output*, int32_t, int32_t, int32_t, int32_t, int32_t, const char*, const char*, int32_t) {},
+    .geometry = [](void* d, wl_output*, int32_t x, int32_t y, int32_t, int32_t, int32_t, const char*, const char*, int32_t) {
+        auto* o = static_cast<OutputInfo*>(d);
+        o->x = x; o->y = y;
+    },
     .mode = [](void* d, wl_output*, uint32_t flags, int32_t w, int32_t h, int32_t mhz) {
         if (!(flags & WL_OUTPUT_MODE_CURRENT)) return;
         auto* o = static_cast<OutputInfo*>(d);

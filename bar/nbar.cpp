@@ -24,6 +24,7 @@
 #include "kbd.hpp"
 #include "session.hpp"
 #include "wellbeing.hpp"
+#include "output.hpp"
 #include "xdg-shell-client-protocol.h"
 #define namespace namespace_  // the generated header uses a C++ keyword as a parameter name
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
@@ -32,6 +33,7 @@
 #undef namespace
 
 #include <algorithm>
+#include <list>
 #include <cassert>
 #include <chrono>
 #include <cstring>
@@ -505,12 +507,46 @@ zwlr_layer_shell_v1* lsh;
 xdg_wm_base* wm;
 wl_seat* seat;
 wl_pointer* ptr;
-wl_surface* surf;
-zwlr_layer_surface_v1* lsurf;
-int W, H;    // logical size (pixels / S)
-int BW, BH;  // bar buffer in pixels
 double S = 1;  // ui scale from the theme (bar, popups, OSD)
-bool configured, hidden, pending_draw;
+bool hidden, pending_draw;
+
+struct Hit { int x0, x1; int act; uint64_t arg; };
+// One bar per screen, each with its own hot corner (top right) and left-edge strip.
+struct Bar {
+    OutputInfo info;
+    wl_surface* surf = nullptr;
+    zwlr_layer_surface_v1* lsurf = nullptr;
+    int W = 0, H = 0;    // logical size (pixels / S)
+    int BW = 0, BH = 0;  // buffer in pixels
+    bool configured = false;
+    Buf bufs[2];
+    std::vector<Hit> hits;
+    wl_surface *csurf = nullptr, *esurf = nullptr;  // hot corner, left edge
+    zwlr_layer_surface_v1 *clsurf = nullptr, *elsurf = nullptr;
+    Buf cbufs[2], ebufs[2];
+};
+std::list<Bar> bars;  // a list: listeners keep pointers into it
+Bar* popup_bar;       // the bar the open popup hangs off
+
+Bar* bar_of(wl_surface* s) {
+    for (auto& b : bars) if (s && b.surf == s) return &b;
+    return nullptr;
+}
+
+// Is o's left (dir -1) or right (dir 1) side the end of the desktop? The hot corner and the left-edge strip only go
+// there: on a side shared with another screen the pointer would cross them on its way over.
+// shortcut: rotated screens count with their unrotated size
+bool desk_edge(const OutputInfo& o, int dir) {
+    int ow = o.w / o.scale, oh = o.h / o.scale;
+    for (auto& b : bars) {
+        const OutputInfo& p = b.info;
+        if (&p == &o || p.w <= 0) continue;
+        int pw = p.w / p.scale, ph = p.h / p.scale;
+        bool touches = dir < 0 ? p.x + pw == o.x : p.x == o.x + ow;
+        if (touches && p.y < o.y + oh && o.y < p.y + ph) return false;
+    }
+    return true;
+}
 Style style = FIXED;
 
 enum Pop { P_NONE, P_MUSIC, P_WIFI, P_NOTIF, P_BT, P_AUDIO, P_CAL, P_SYS, P_TIME, P_DISK, P_TRAY, P_TIMER };
@@ -526,13 +562,11 @@ wl_surface* vsurf;
 zwlr_layer_surface_v1* vlsurf;
 int VBW, VBH;
 bool ov_on, vconfigured, vdirty;
-int out_w, out_h, out_scale = 1;  // first output's current mode and scale, for the overlay position and FPS
-wl_output* first_output;
 zwlr_screencopy_manager_v1* scm;
 
 // side panel (hot corner top right, Mod+Shift+C) and its hot-corner surface
-wl_surface *nsurf, *csurf;
-zwlr_layer_surface_v1 *nlsurf, *clsurf;
+wl_surface* nsurf;
+zwlr_layer_surface_v1* nlsurf;
 int NW, NH, NBW, NBH;          // panel logical / pixels
 bool nconfigured, ndirty, panel_open;
 bool popup_from_panel;         // the open popup hangs off the panel (Wi-Fi / Bluetooth lists)
@@ -542,7 +576,7 @@ void panel_close_later();
 pa_mainloop* ml;
 pa_mainloop_api* api;
 
-Buf bufs[2], pbufs[2], obufs[2], nbufs[2], cbufs[2], vbufs[2];
+Buf pbufs[2], obufs[2], nbufs[2], vbufs[2];
 
 enum Osd { OSD_VOL, OSD_BRI, OSD_BAT, OSD_GAME };
 void show_osd(Osd kind);
@@ -555,46 +589,53 @@ void close_popup() {
     if (pxs) xdg_surface_destroy(pxs);
     if (psurf) wl_surface_destroy(psurf);
     ppop = nullptr; pxs = nullptr; psurf = nullptr;
+    popup_bar = nullptr;
     pconfigured = false;
     for (auto& b : pbufs) buf_free(b);
     if (pop != P_NONE) { pop = P_NONE; dirty = true; }
 }
 
-void destroy_surface() {
-    close_popup();
-    if (lsurf) zwlr_layer_surface_v1_destroy(lsurf);
-    if (surf) wl_surface_destroy(surf);
-    lsurf = nullptr; surf = nullptr; configured = false;
-    for (auto& b : bufs) buf_free(b);
+void bar_destroy(Bar& b) {
+    if (popup_bar == &b) close_popup();
+    if (b.lsurf) zwlr_layer_surface_v1_destroy(b.lsurf);
+    if (b.surf) wl_surface_destroy(b.surf);
+    b.lsurf = nullptr; b.surf = nullptr; b.configured = false;
+    for (auto& f : b.bufs) buf_free(f);
+    b.hits.clear();
 }
 
+void destroy_surface() { for (auto& b : bars) bar_destroy(b); }
+
 const zwlr_layer_surface_v1_listener lsurf_lis = {
-    .configure = [](void*, zwlr_layer_surface_v1* s, uint32_t serial, uint32_t w, uint32_t h) {
+    .configure = [](void* d, zwlr_layer_surface_v1* s, uint32_t serial, uint32_t w, uint32_t h) {
         zwlr_layer_surface_v1_ack_configure(s, serial);
-        BW = w; BH = h; W = int(w / S); H = int(h / S); configured = true; dirty = true;
+        auto* b = static_cast<Bar*>(d);
+        b->BW = w; b->BH = h; b->W = int(w / S); b->H = int(h / S); b->configured = true; dirty = true;
         if (style == FIXED) {  // opaque hint lets the compositor skip blending
             wl_region* r = wl_compositor_create_region(comp);
-            wl_region_add(r, 0, 0, BW, BH);
-            wl_surface_set_opaque_region(surf, r);
+            wl_region_add(r, 0, 0, b->BW, b->BH);
+            wl_surface_set_opaque_region(b->surf, r);
             wl_region_destroy(r);
         }
     },
-    .closed = [](void*, zwlr_layer_surface_v1*) { destroy_surface(); },
+    .closed = [](void* d, zwlr_layer_surface_v1*) { bar_destroy(*static_cast<Bar*>(d)); },
 };
 
-void create_surface() {
-    // shortcut: one surface on the compositor's chosen output at scale 1, add per-output surfaces for multi-monitor/HiDPI
-    surf = wl_compositor_create_surface(comp);
-    lsurf = zwlr_layer_shell_v1_get_layer_surface(lsh, surf, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_TOP, "nbar");
-    zwlr_layer_surface_v1_set_anchor(lsurf, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP |
+void bar_create(Bar& b) {  // shortcut: scale 1 (HiDPI screens get the bar at their logical size)
+    if (b.surf || !lsh) return;
+    b.surf = wl_compositor_create_surface(comp);
+    b.lsurf = zwlr_layer_shell_v1_get_layer_surface(lsh, b.surf, b.info.out, ZWLR_LAYER_SHELL_V1_LAYER_TOP, "nbar");
+    zwlr_layer_surface_v1_set_anchor(b.lsurf, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP |
         ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
     int h = int(cfg.bar_h[style] * S), top = int(cfg.bar_top[style] * S), side = int(cfg.bar_side[style] * S);
-    zwlr_layer_surface_v1_set_size(lsurf, 0, h);
-    zwlr_layer_surface_v1_set_margin(lsurf, top, side, 0, side);
-    zwlr_layer_surface_v1_set_exclusive_zone(lsurf, h);
-    zwlr_layer_surface_v1_add_listener(lsurf, &lsurf_lis, nullptr);
-    wl_surface_commit(surf);
+    zwlr_layer_surface_v1_set_size(b.lsurf, 0, h);
+    zwlr_layer_surface_v1_set_margin(b.lsurf, top, side, 0, side);
+    zwlr_layer_surface_v1_set_exclusive_zone(b.lsurf, h);
+    zwlr_layer_surface_v1_add_listener(b.lsurf, &lsurf_lis, &b);
+    wl_surface_commit(b.surf);
 }
+
+void create_surface() { for (auto& b : bars) bar_create(b); }
 
 // ── small helpers ────────────────────────────────────────────────────────────
 std::string read_line(const std::string& path) {
@@ -2549,8 +2590,6 @@ struct Seg { std::string text; Act act = NONE; uint64_t arg = 0; bool dot = fals
             std::string compact;   // shorter text used before anything is hidden
 };
 using Group = std::vector<Seg>;
-struct Hit { int x0, x1; Act act; uint64_t arg; };
-std::vector<Hit> hits;
 
 enum PAct { PA_PREV, PA_PLAY, PA_NEXT, PA_SEEK, PA_WIFI_TOGGLE, PA_CONNECT, PA_FORGET, PA_SETTINGS, PA_DND, PA_CLEAR, PA_BT_POWER, PA_BT_DEV, PA_BT_SETTINGS, PA_SINK, PA_SOURCE, PA_MUTE, PA_VOL, PA_CAL_PREV, PA_CAL_NEXT, PA_CAL_TODAY, PA_ST_DAY,
             PA_TRAY_EXPAND, PA_TRAY_OPEN, PA_TRAY_QUIT, PA_TRAY_ITEM,
@@ -2580,10 +2619,11 @@ bool music_visible() { return mus.status == "Playing" || (pop == P_MUSIC && !mus
 bool saver_hides(const std::string& module);
 bool shows(const std::string& module) { return bar_shows(module) && !saver_hides(module); }  // Settings, then the saver
 
-void build(std::vector<Group>& left, std::vector<Group>& center, std::vector<Group>& right) {
+// One bar's items; its workspaces are its screen's ("" = every screen's).
+void build(std::vector<Group>& left, std::vector<Group>& center, std::vector<Group>& right, const std::string& out = "") {
     Group ws;
     for (auto& w : workspaces)
-        ws.push_back({.act = WS, .arg = w.id, .dot = true, .on = w.active,
+        if (out.empty() || w.output == out) ws.push_back({.act = WS, .arg = w.id, .dot = true, .on = w.active,
                       .c = w.active ? pal.accent : w.occupied ? pal.text : pal.muted});
     if (!ws.empty() && shows("workspaces")) left.push_back(ws);
     if (music_visible() && shows("music")) {
@@ -2658,7 +2698,9 @@ void build(std::vector<Group>& left, std::vector<Group>& center, std::vector<Gro
     if (!sys.empty()) right.push_back(sys);
 }
 
-void paint_bar(cairo_t* cr) {
+void paint_bar(cairo_t* cr, Bar& bar) {
+    int W = bar.W, H = bar.H;
+    auto& hits = bar.hits;
     bool pills = style == MINIMAL;
     int inner = pills ? cfg.pill_pad : 0, ggap = pills ? cfg.pill_gap : cfg.group_gap;
     cairo_scale(cr, S, S);
@@ -2675,7 +2717,7 @@ void paint_bar(cairo_t* cr) {
     pango_layout_set_ellipsize(L, PANGO_ELLIPSIZE_END);
 
     std::vector<Group> sec[3];
-    build(sec[0], sec[1], sec[2]);
+    build(sec[0], sec[1], sec[2], bar.info.name);
     auto width = [&](Group& gr) {
         int w = 2 * inner;
         for (size_t i = 0; i < gr.size(); i++) {
@@ -2734,7 +2776,7 @@ void paint_bar(cairo_t* cr) {
                     auto [w, h] = layout(L, s.text, s.maxw);
                     show(cr, L, sx, (H - h) / 2.0, s.c ? s.c : pal.text);
                 }
-                if (s.act != NONE) hits.push_back({sx - cfg.hit_slop, sx + s.w + cfg.hit_slop, s.act, s.arg});
+                if (s.act != NONE) hits.push_back({sx - cfg.hit_slop, sx + s.w + cfg.hit_slop, int(s.act), s.arg});
                 sx += s.w;
             }
             x += gw + ggap;
@@ -2745,19 +2787,21 @@ void paint_bar(cairo_t* cr) {
 
 void draw() {
     dirty = false;
-    if (!configured || hidden || W <= 0) return;
-    Buf* b = get_buf(shm, bufs, BW, BH);
-    if (!b) { pending_draw = true; return; }
-    cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, BW, BH, BW * 4);
-    cairo_t* cr = cairo_create(cs);
-    paint_bar(cr);
-    cairo_destroy(cr);
-    cairo_surface_destroy(cs);
-
-    wl_surface_attach(surf, b->b, 0, 0);
-    wl_surface_damage_buffer(surf, 0, 0, BW, BH);
-    wl_surface_commit(surf);
-    b->busy = true;
+    if (hidden) return;
+    for (auto& bar : bars) {
+        if (!bar.configured || bar.W <= 0) continue;
+        Buf* b = get_buf(shm, bar.bufs, bar.BW, bar.BH);
+        if (!b) { pending_draw = true; continue; }
+        cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, bar.BW, bar.BH, bar.BW * 4);
+        cairo_t* cr = cairo_create(cs);
+        paint_bar(cr, bar);
+        cairo_destroy(cr);
+        cairo_surface_destroy(cs);
+        wl_surface_attach(bar.surf, b->b, 0, 0);
+        wl_surface_damage_buffer(bar.surf, 0, 0, bar.BW, bar.BH);
+        wl_surface_commit(bar.surf);
+        b->busy = true;
+    }
 }
 
 // ── popups ───────────────────────────────────────────────────────────────────
@@ -3550,7 +3594,7 @@ xdg_positioner* popup_positioner() {
         xdg_positioner_set_offset(p, -int(cfg.popup_offset * S), 0);
         return p;
     }
-    xdg_positioner_set_anchor_rect(p, int(popup_anchor.x0 * S), 0, std::max(1, int((popup_anchor.x1 - popup_anchor.x0) * S)), BH);
+    xdg_positioner_set_anchor_rect(p, int(popup_anchor.x0 * S), 0, std::max(1, int((popup_anchor.x1 - popup_anchor.x0) * S)), popup_bar ? popup_bar->BH : 1);
     xdg_positioner_set_anchor(p, XDG_POSITIONER_ANCHOR_BOTTOM);
     xdg_positioner_set_gravity(p, XDG_POSITIONER_GRAVITY_BOTTOM);
     xdg_positioner_set_constraint_adjustment(p, XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_X);
@@ -3574,10 +3618,12 @@ int popup_width(Pop kind) {
     return kind == P_MUSIC ? cfg.music_w : kind == P_NOTIF ? cfg.notif_w : kind == P_BT ? cfg.bt_w : kind == P_AUDIO ? cfg.audio_w : kind == P_CAL ? 2 * cfg.popup_pad + 7 * cfg.cal_cell : kind == P_SYS ? cfg.sys_w : kind == P_TIME ? cfg.st_w : kind == P_DISK ? cfg.sys_w : kind == P_TRAY ? cfg.tray_w : kind == P_TIMER ? cfg.timer_w : cfg.wifi_w;
 }
 
-void open_popup(Pop kind, const Hit& h, uint32_t serial, bool from_panel = false) {
+// From the bar (b: the one clicked) or from the side panel.
+void open_popup(Pop kind, const Hit& h, uint32_t serial, bool from_panel = false, Bar* b = nullptr) {
     bool same = pop == kind;
     close_popup();
-    zwlr_layer_surface_v1* parent = from_panel ? nlsurf : lsurf;
+    popup_bar = from_panel ? nullptr : b;
+    zwlr_layer_surface_v1* parent = from_panel ? nlsurf : b ? b->lsurf : nullptr;
     if (same || !wm || !parent) return;  // tapping the same module again closes it
     popup_from_panel = from_panel;
     pop = kind;
@@ -3617,6 +3663,19 @@ void open_popup(Pop kind, const Hit& h, uint32_t serial, bool from_panel = false
     dirty = true;
 }
 
+// The screen with the focused workspace (where keyboard-opened things go): its bar, else the first.
+Bar* focused_bar() {
+    for (auto& w : workspaces)
+        if (w.focused)
+            for (auto& b : bars) if (b.info.name == w.output) return &b;
+    return bars.empty() ? nullptr : &bars.front();
+}
+
+Bar* bar_on(wl_output* o) {
+    for (auto& b : bars) if (b.info.out == o) return &b;
+    return focused_bar();
+}
+
 // ── side panel ───────────────────────────────────────────────────────────────
 enum NAct { NA_WIFI, NA_WIFI_MORE, NA_BT, NA_BT_MORE, NA_DND, NA_AWAKE, NA_GAME, NA_POWER, NA_SAVER, NA_BREAKS, NA_TIMER, NA_CAM, NA_MIC, NA_VOL, NA_BRI, NA_PREV, NA_PLAY, NA_NEXT,
             NA_CLEAR, NA_SETTINGS, NA_POWERMENU, NA_SOUND, NA_CAL, NA_SYS, NA_TIME, NA_KBD, NA_DISK };
@@ -3642,8 +3701,8 @@ std::string break_sub() {  // the tile: minutes to the next break, "Now" during 
     return b;
 }
 
-int panel_width() {  // % of the screen (the bar spans it), in logical units
-    return int(std::clamp(BW * theme.panel_width / 100.0 / S, cfg.panel_min_w, cfg.panel_max_w));
+int panel_width(int bar_px) {  // % of the screen (the bar spans it, bar_px wide), in logical units
+    return int(std::clamp(bar_px * theme.panel_width / 100.0 / S, cfg.panel_min_w, cfg.panel_max_w));
 }
 
 void vol_set(int pct) {
@@ -3702,7 +3761,7 @@ const zwlr_layer_surface_v1_listener nlsurf_lis = {
     .closed = [](void*, zwlr_layer_surface_v1*) { panel_destroy(); },
 };
 
-void panel_open_now() {
+void panel_open_now(wl_output* where) {  // where: the screen it opens on
     if (panel_closing) {  // back in from where it was
         panel_closing = false;
         panel_t0 = mono_ms() - int64_t(cfg.panel_anim_ms * 0.4);
@@ -3715,9 +3774,10 @@ void panel_open_now() {
     panel_t0 = mono_ms();
     panel_scroll = 0;
     nsurf = wl_compositor_create_surface(comp);
-    nlsurf = zwlr_layer_shell_v1_get_layer_surface(lsh, nsurf, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "nbar-panel");
+    Bar* on = bar_on(where);
+    nlsurf = zwlr_layer_shell_v1_get_layer_surface(lsh, nsurf, on ? on->info.out : nullptr, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "nbar-panel");
     zwlr_layer_surface_v1_set_anchor(nlsurf, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM);
-    zwlr_layer_surface_v1_set_size(nlsurf, int(panel_width() * S), 0);
+    zwlr_layer_surface_v1_set_size(nlsurf, int(panel_width(on ? on->BW : 0) * S), 0);
     int g = int(cfg.panel_gap * S);
     zwlr_layer_surface_v1_set_margin(nlsurf, g, g, g, 0);
     zwlr_layer_surface_v1_set_exclusive_zone(nlsurf, 0);  // 0: placed below the bar
@@ -3731,7 +3791,10 @@ void panel_open_now() {
     tick_sys();
 }
 
-void panel_toggle() { if (panel_open && !panel_closing) panel_close(); else panel_open_now(); }
+void panel_toggle() {  // the shortcut: on the focused screen
+    Bar* f = focused_bar();
+    if (panel_open && !panel_closing) panel_close(); else panel_open_now(f ? f->info.out : nullptr);
+}
 
 void panel_close_later() {  // the pointer left: close unless it comes back (or is in a list the panel opened)
     if (!panel_open) return;
@@ -3753,35 +3816,46 @@ void panel_close_later() {  // the pointer left: close unless it comes back (or 
 void panel_stay() { if (panel_timer) { api->time_free(panel_timer); panel_timer = nullptr; } }
 
 // Hot corner: a tiny transparent overlay surface in the top-right corner; entering it opens the panel.
+// Hot corner and left edge: tiny empty overlay surfaces; entering one opens the panel there.
+void clear_surface(wl_surface* s, Buf* set, uint32_t w, uint32_t h) {  // attach a fully transparent buffer
+    Buf* b = get_buf(shm, set, std::max(1u, w), std::max(1u, h));
+    if (!b) return;
+    memset(b->data, 0, b->size);
+    wl_surface_attach(s, b->b, 0, 0);
+    wl_surface_damage_buffer(s, 0, 0, b->w, b->h);
+    wl_surface_commit(s);
+    b->busy = true;
+}
+
+void corner_drop(Bar& b) {
+    if (!b.csurf) return;
+    zwlr_layer_surface_v1_destroy(b.clsurf);
+    wl_surface_destroy(b.csurf);
+    b.clsurf = nullptr; b.csurf = nullptr;
+    for (auto& f : b.cbufs) buf_free(f);
+}
+
 const zwlr_layer_surface_v1_listener clsurf_lis = {
-    .configure = [](void*, zwlr_layer_surface_v1* s, uint32_t serial, uint32_t w, uint32_t h) {
+    .configure = [](void* d, zwlr_layer_surface_v1* s, uint32_t serial, uint32_t w, uint32_t h) {
         zwlr_layer_surface_v1_ack_configure(s, serial);
-        Buf* b = get_buf(shm, cbufs, std::max(1u, w), std::max(1u, h));
-        if (!b) return;
-        memset(b->data, 0, b->size);
-        wl_surface_attach(csurf, b->b, 0, 0);
-        wl_surface_damage_buffer(csurf, 0, 0, b->w, b->h);
-        wl_surface_commit(csurf);
-        b->busy = true;
+        auto* b = static_cast<Bar*>(d);
+        clear_surface(b->csurf, b->cbufs, w, h);
     },
-    .closed = [](void*, zwlr_layer_surface_v1*) {},
+    .closed = [](void* d, zwlr_layer_surface_v1*) { corner_drop(*static_cast<Bar*>(d)); },
 };
 
-void corner_update() {  // follow theme panel.hot_corner
-    bool want = theme.panel_corner && lsh && comp;
-    if (want && !csurf) {
-        csurf = wl_compositor_create_surface(comp);
-        clsurf = zwlr_layer_shell_v1_get_layer_surface(lsh, csurf, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "nbar-corner");
-        zwlr_layer_surface_v1_set_anchor(clsurf, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
-        zwlr_layer_surface_v1_set_size(clsurf, cfg.corner_px, cfg.corner_px);
-        zwlr_layer_surface_v1_set_exclusive_zone(clsurf, -1);
-        zwlr_layer_surface_v1_add_listener(clsurf, &clsurf_lis, nullptr);
-        wl_surface_commit(csurf);
-    } else if (!want && csurf) {
-        zwlr_layer_surface_v1_destroy(clsurf);
-        wl_surface_destroy(csurf);
-        clsurf = nullptr; csurf = nullptr;
-        for (auto& b : cbufs) buf_free(b);
+void corner_update() {  // follow theme panel.hot_corner, on every screen whose top right is a real corner
+    for (auto& b : bars) {
+        bool want = theme.panel_corner && lsh && comp && desk_edge(b.info, 1);
+        if (want && !b.csurf) {
+            b.csurf = wl_compositor_create_surface(comp);
+            b.clsurf = zwlr_layer_shell_v1_get_layer_surface(lsh, b.csurf, b.info.out, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "nbar-corner");
+            zwlr_layer_surface_v1_set_anchor(b.clsurf, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+            zwlr_layer_surface_v1_set_size(b.clsurf, cfg.corner_px, cfg.corner_px);
+            zwlr_layer_surface_v1_set_exclusive_zone(b.clsurf, -1);
+            zwlr_layer_surface_v1_add_listener(b.clsurf, &clsurf_lis, &b);
+            wl_surface_commit(b.csurf);
+        } else if (!want) corner_drop(b);
     }
 }
 
@@ -4223,9 +4297,17 @@ const zwlr_screencopy_frame_v1_listener fps_lis = {
     },
 };
 
+std::string ov_screen;  // the overlay's screen (the focused one when it opened): its frames are counted
+
+const OutputInfo* ov_output() {
+    for (auto& b : bars) if (b.info.name == ov_screen) return &b.info;
+    return nullptr;
+}
+
 void fps_request() {
-    if (!fps_on || !scm || !first_output || fps_frame || out_w <= 0) return;
-    fps_frame = zwlr_screencopy_manager_v1_capture_output_region(scm, 0, first_output, out_w / out_scale / 2, out_h / out_scale / 2, 1, 1);
+    const OutputInfo* o = ov_output();
+    if (!fps_on || !scm || !o || fps_frame || o->w <= 0) return;
+    fps_frame = zwlr_screencopy_manager_v1_capture_output_region(scm, 0, o->out, o->w / o->scale / 2, o->h / o->scale / 2, 1, 1);
     zwlr_screencopy_frame_v1_add_listener(fps_frame, &fps_lis, nullptr);
 }
 
@@ -4365,13 +4447,16 @@ void ov_show() {  // (re)create where theme.conf says
     int w, h;
     ov_size(w, h);
     int pw = int(w * S), ph = int(h * S), m = int(cfg.ov_margin * S);
+    Bar* f = focused_bar();  // where the game is
+    ov_screen = f ? f->info.name : "";
+    const OutputInfo* o = ov_output();
     vsurf = wl_compositor_create_surface(comp);
-    vlsurf = zwlr_layer_shell_v1_get_layer_surface(lsh, vsurf, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "nbar-overlay");
+    vlsurf = zwlr_layer_shell_v1_get_layer_surface(lsh, vsurf, o ? o->out : nullptr, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "nbar-overlay");
     const std::string& at = theme.ov_pos;
     uint32_t T = ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP, B = ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM, Lf = ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT, R = ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT;
-    if (at == "custom" && out_w > 0) {
+    if (at == "custom" && o && o->w > 0) {
         zwlr_layer_surface_v1_set_anchor(vlsurf, T | Lf);
-        zwlr_layer_surface_v1_set_margin(vlsurf, (out_h - ph) * theme.ov_y / 100, 0, 0, (out_w - pw) * theme.ov_x / 100);
+        zwlr_layer_surface_v1_set_margin(vlsurf, (o->h - ph) * theme.ov_y / 100, 0, 0, (o->w - pw) * theme.ov_x / 100);
     } else {
         uint32_t a = at == "top-right" ? T | R : at == "bottom-left" ? B | Lf : at == "bottom-right" ? B | R : at == "top" ? T : T | Lf;
         zwlr_layer_surface_v1_set_anchor(vlsurf, a);
@@ -4489,8 +4574,8 @@ wl_surface* ptr_surf;
 double px, py;
 Wheel wheel;
 
-const Hit* hit_at(double x) {
-    for (auto& h : hits) if (x >= h.x0 && x <= h.x1) return &h;
+const Hit* hit_at(const Bar& b, double x) {
+    for (auto& h : b.hits) if (x >= h.x0 && x <= h.x1) return &h;
     return nullptr;
 }
 
@@ -4544,34 +4629,35 @@ void popup_click() {
     }
 }
 
-void bar_click(uint32_t button, uint32_t serial) {
+void bar_click(Bar& b, uint32_t button, uint32_t serial) {
     panel_close();
-    const Hit* h = hit_at(px);
+    const Hit* h = hit_at(b, px);
     if (!h) return;
+    auto pop_up = [&](Pop p) { open_popup(p, *h, serial, false, &b); };
     switch (h->act) {
     case WS: niri_focus(h->arg); break;
-    case MUSIC: if (button == BTN_RIGHT) mpris_call("Next"); else open_popup(P_MUSIC, *h, serial); break;
-    case NET: open_popup(P_WIFI, *h, serial); break;
-    case NOTIF: open_popup(P_NOTIF, *h, serial); break;
-    case BT: open_popup(P_BT, *h, serial); break;
-    case CLOCK: open_popup(P_CAL, *h, serial); break;
-    case SYS: open_popup(P_SYS, *h, serial); break;
+    case MUSIC: if (button == BTN_RIGHT) mpris_call("Next"); else pop_up(P_MUSIC); break;
+    case NET: pop_up(P_WIFI); break;
+    case NOTIF: pop_up(P_NOTIF); break;
+    case BT: pop_up(P_BT); break;
+    case CLOCK: pop_up(P_CAL); break;
+    case SYS: pop_up(P_SYS); break;
     case GAME: game_toggle(); break;
-    case TIME: open_popup(P_TIME, *h, serial); break;
-    case TIMER: open_popup(P_TIMER, *h, serial); break;
-    case VOL: if (button == BTN_RIGHT) volume_mute(); else open_popup(P_AUDIO, *h, serial); break;
+    case TIME: pop_up(P_TIME); break;
+    case TIMER: pop_up(P_TIMER); break;
+    case VOL: if (button == BTN_RIGHT) volume_mute(); else pop_up(P_AUDIO); break;
     case POWER: power_cycle(); break;
     case REC: if (rec_pid > 0) kill(rec_pid, SIGUSR1); break;  // nshot stops the recorder (and kills it if it hangs)
     case COPY: spawn(cfg.tools_cmd[5]); break;
-    case TRAY: open_popup(P_TRAY, *h, serial); break;
+    case TRAY: pop_up(P_TRAY); break;
     default: break;
     }
 }
 
 // ── tools panel: left edge pushed into edge_hits times within edge_window_ms ──
-wl_surface *esurf, *tsurf;
-zwlr_layer_surface_v1 *elsurf, *tlsurf;
-Buf ebufs[2], tbufs[2];
+wl_surface* tsurf;
+zwlr_layer_surface_v1* tlsurf;
+Buf tbufs[2];
 int TW, TH, TBW, TBH;
 bool tconfigured, tdirty, tools_open;
 int64_t tools_t0;
@@ -4650,7 +4736,7 @@ const zwlr_layer_surface_v1_listener tlsurf_lis = {
     .closed = [](void*, zwlr_layer_surface_v1*) { tools_destroy(); },
 };
 
-void tools_open_now() {
+void tools_open_now(wl_output* where) {  // where: the screen it opens on
     if (tools_closing) {
         tools_closing = false;
         tools_t0 = mono_ms() - int64_t(cfg.panel_anim_ms * 0.4);
@@ -4662,7 +4748,7 @@ void tools_open_now() {
     tools_open = true;
     tools_t0 = mono_ms();
     tsurf = wl_compositor_create_surface(comp);
-    tlsurf = zwlr_layer_shell_v1_get_layer_surface(lsh, tsurf, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "nbar-tools");
+    tlsurf = zwlr_layer_shell_v1_get_layer_surface(lsh, tsurf, where, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "nbar-tools");
     zwlr_layer_surface_v1_set_anchor(tlsurf, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM);
     zwlr_layer_surface_v1_set_size(tlsurf, int(cfg.tools_w * S), 0);
     int g = int(cfg.panel_gap * S);
@@ -4744,45 +4830,47 @@ void draw_tools_surface() {
     b->busy = true;
 }
 
+void edge_drop(Bar& b) {
+    if (!b.esurf) return;
+    zwlr_layer_surface_v1_destroy(b.elsurf);
+    wl_surface_destroy(b.esurf);
+    b.elsurf = nullptr; b.esurf = nullptr;
+    for (auto& f : b.ebufs) buf_free(f);
+}
+
 const zwlr_layer_surface_v1_listener elsurf_lis = {  // the strip: an empty, fully transparent buffer
-    .configure = [](void*, zwlr_layer_surface_v1* s, uint32_t serial, uint32_t w, uint32_t h) {
+    .configure = [](void* d, zwlr_layer_surface_v1* s, uint32_t serial, uint32_t w, uint32_t h) {
         zwlr_layer_surface_v1_ack_configure(s, serial);
-        Buf* b = get_buf(shm, ebufs, std::max(1u, w), std::max(1u, h));
-        if (!b) return;
-        memset(b->data, 0, b->size);
-        wl_surface_attach(esurf, b->b, 0, 0);
-        wl_surface_damage_buffer(esurf, 0, 0, b->w, b->h);
-        wl_surface_commit(esurf);
-        b->busy = true;
+        auto* b = static_cast<Bar*>(d);
+        clear_surface(b->esurf, b->ebufs, w, h);
     },
-    .closed = [](void*, zwlr_layer_surface_v1*) {},
+    .closed = [](void* d, zwlr_layer_surface_v1*) { edge_drop(*static_cast<Bar*>(d)); },
 };
 
-void edge_update() {  // follow theme tools.left_edge
-    bool want = theme.tools_edge && lsh && comp;
-    if (want && !esurf) {
-        esurf = wl_compositor_create_surface(comp);
-        elsurf = zwlr_layer_shell_v1_get_layer_surface(lsh, esurf, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "nbar-edge");
-        zwlr_layer_surface_v1_set_anchor(elsurf, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM);
-        zwlr_layer_surface_v1_set_size(elsurf, cfg.edge_px, 0);
-        zwlr_layer_surface_v1_set_margin(elsurf, cfg.edge_margin, 0, cfg.edge_margin, 0);
-        zwlr_layer_surface_v1_set_exclusive_zone(elsurf, -1);
-        zwlr_layer_surface_v1_add_listener(elsurf, &elsurf_lis, nullptr);
-        wl_surface_commit(esurf);
-    } else if (!want && esurf) {
-        zwlr_layer_surface_v1_destroy(elsurf);
-        wl_surface_destroy(esurf);
-        elsurf = nullptr; esurf = nullptr;
-        for (auto& b : ebufs) buf_free(b);
+void edge_update() {  // follow theme tools.left_edge, on every screen whose left side is the desktop's end
+    for (auto& b : bars) {
+        bool want = theme.tools_edge && lsh && comp && desk_edge(b.info, -1);
+        if (want && !b.esurf) {
+            b.esurf = wl_compositor_create_surface(comp);
+            b.elsurf = zwlr_layer_shell_v1_get_layer_surface(lsh, b.esurf, b.info.out, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "nbar-edge");
+            zwlr_layer_surface_v1_set_anchor(b.elsurf, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM);
+            zwlr_layer_surface_v1_set_size(b.elsurf, cfg.edge_px, 0);
+            zwlr_layer_surface_v1_set_margin(b.elsurf, cfg.edge_margin, 0, cfg.edge_margin, 0);
+            zwlr_layer_surface_v1_set_exclusive_zone(b.elsurf, -1);
+            zwlr_layer_surface_v1_add_listener(b.elsurf, &elsurf_lis, &b);
+            wl_surface_commit(b.esurf);
+        } else if (!want) edge_drop(b);
     }
 }
 
 const wl_pointer_listener ptr_lis = {
     .enter = [](void*, wl_pointer*, uint32_t, wl_surface* s, wl_fixed_t x, wl_fixed_t y) {
         ptr_surf = s; px = wl_fixed_to_double(x) / S; py = wl_fixed_to_double(y) / S;
-        if (s && s == csurf && !game) panel_open_now();  // hot corner
+        for (auto& b : bars) {  // a screen's hot corner / left edge opens the panel on that screen
+            if (s && s == b.csurf && !game) panel_open_now(b.info.out);
+            if (s && s == b.esurf && !game && edge_hit(mono_ms())) tools_open_now(b.info.out);
+        }
         if (s && s == nsurf) panel_stay();
-        if (s && s == esurf && !game && edge_hit(mono_ms())) tools_open_now();
         if (s && s == tsurf && tools_timer && tools_pending < 0) { api->time_free(tools_timer); tools_timer = nullptr; }
     },
     .leave = [](void*, wl_pointer*, uint32_t, wl_surface* s) {
@@ -4809,7 +4897,7 @@ const wl_pointer_listener ptr_lis = {
         else if (ptr_surf == tsurf) { for (auto& h : thits) if (py >= h.y0 && py < h.y1) { tools_run(h.tool); break; } }
         else if (ptr_surf == psurf) popup_click();
         else if (ptr_surf == bsurf) break_click();
-        else if (ptr_surf == surf) bar_click(button, serial);
+        else if (Bar* b = bar_of(ptr_surf)) bar_click(*b, button, serial);
     },
     .axis = [](void*, wl_pointer*, uint32_t, uint32_t axis, wl_fixed_t v) {
         if (axis != WL_POINTER_AXIS_VERTICAL_SCROLL) return;
@@ -4822,8 +4910,9 @@ const wl_pointer_listener ptr_lis = {
             if (int n = wheel.steps(wl_fixed_to_double(v), cfg.scroll_step)) { cal_offset += n; pdirty = true; }
             return;
         }
-        if (ptr_surf != surf) return;
-        const Hit* h = hit_at(px);
+        Bar* b = bar_of(ptr_surf);
+        if (!b) return;
+        const Hit* h = hit_at(*b, px);
         if (!h || (h->act != VOL && h->act != BRI)) return;
         auto step = h->act == VOL ? volume_step : brightness_step;
         for (int n = wheel.steps(wl_fixed_to_double(v), cfg.scroll_step); n; n -= n > 0 ? 1 : -1) step(n > 0 ? -1 : 1);
@@ -4872,17 +4961,15 @@ const wl_registry_listener reg_lis = {
         else if (i == xdg_wm_base_interface.name) {
             wm = (xdg_wm_base*)wl_registry_bind(r, name, &xdg_wm_base_interface, std::min(ver, 3u));
             xdg_wm_base_add_listener(wm, &wm_lis, nullptr);
-        } else if (i == wl_output_interface.name && !out_w) {
-            static const wl_output_listener out_lis = {
-                .geometry = [](void*, wl_output*, int32_t, int32_t, int32_t, int32_t, int32_t, const char*, const char*, int32_t) {},
-                .mode = [](void*, wl_output*, uint32_t flags, int32_t w, int32_t h, int32_t) { if (flags & WL_OUTPUT_MODE_CURRENT) { out_w = w; out_h = h; } },
-                .done = [](void*, wl_output*) {},
-                .scale = [](void*, wl_output*, int32_t f) { out_scale = std::max(1, f); },
-                .name = [](void*, wl_output*, const char*) {},
-                .description = [](void*, wl_output*, const char*) {},
+        } else if (i == wl_output_interface.name) {  // a screen: its bar (+ corner / edge) once it is known
+            Bar& b = bars.emplace_back();
+            b.info.changed = [](OutputInfo&) {  // known, moved or plugged in later: bars, corners and edges follow
+                if (!api) return;  // still starting: main makes them
+                if (!hidden) create_surface();
+                corner_update();
+                edge_update();
             };
-            first_output = (wl_output*)wl_registry_bind(r, name, &wl_output_interface, std::min(ver, 4u));
-            wl_output_add_listener(first_output, &out_lis, nullptr);
+            bind_output(b.info, r, name, ver);
         } else if (i == zwlr_screencopy_manager_v1_interface.name) {
             scm = (zwlr_screencopy_manager_v1*)wl_registry_bind(r, name, &zwlr_screencopy_manager_v1_interface, std::min(ver, 3u));
         } else if (i == wl_seat_interface.name && !seat) {
@@ -4890,7 +4977,19 @@ const wl_registry_listener reg_lis = {
             wl_seat_add_listener(seat, &seat_lis, nullptr);
         }
     },
-    .global_remove = [](void*, wl_registry*, uint32_t) {},
+    .global_remove = [](void*, wl_registry*, uint32_t name) {  // a screen went: its bar, corner and edge go with it
+        for (auto it = bars.begin(); it != bars.end(); ++it) {
+            if (it->info.id != name) continue;
+            bar_destroy(*it);
+            corner_drop(*it);
+            edge_drop(*it);
+            release_output(it->info);
+            bars.erase(it);
+            corner_update();  // a side it shared is the desktop's end again
+            edge_update();
+            return;
+        }
+    },
 };
 
 // ── style (kept in theme.conf, shared with nsettings) + signals ──────────────
@@ -4967,6 +5066,70 @@ const zwlr_layer_surface_v1_listener olsurf_lis = {
     },
     .closed = [](void*, zwlr_layer_surface_v1*) { hide_osd(); },
 };
+
+// ── sheets: one plain full-screen colour per screen (the flash; the other screens during a full-screen break) ──
+struct Sheets {
+    struct One { wl_surface* surf; zwlr_layer_surface_v1* ls; Buf bufs[2]; uint32_t w = 0, h = 0; Sheets* set; };
+    std::list<One> all;
+    uint32_t c = 0;
+    double a = 0;
+
+    void paint(One& o) {
+        if (!o.w) return;
+        Buf* b = get_buf(shm, o.bufs, o.w, o.h);
+        if (!b) return;
+        cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, o.w, o.h, o.w * 4);
+        cairo_t* cr = cairo_create(cs);
+        cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+        cairo_set_source_rgba(cr, (c >> 16 & 255) / 255.0, (c >> 8 & 255) / 255.0, (c & 255) / 255.0, a);
+        cairo_paint(cr);
+        cairo_destroy(cr);
+        cairo_surface_destroy(cs);
+        wl_surface_attach(o.surf, b->b, 0, 0);
+        wl_surface_damage_buffer(o.surf, 0, 0, o.w, o.h);
+        wl_surface_commit(o.surf);
+        b->busy = true;
+    }
+    void paint_all() { for (auto& o : all) paint(o); }
+
+    static void drop(One& o) {
+        zwlr_layer_surface_v1_destroy(o.ls);
+        wl_surface_destroy(o.surf);
+        for (auto& b : o.bufs) buf_free(b);
+        o.set->all.remove_if([&](const One& x) { return &x == &o; });
+    }
+    void hide() { while (!all.empty()) drop(all.front()); }
+
+    // On every screen but `skip`; input: takes the clicks (else they go through).
+    void show(const char* ns, bool input, const std::string& skip = "") {
+        static const zwlr_layer_surface_v1_listener lis = {
+            .configure = [](void* d, zwlr_layer_surface_v1* l, uint32_t serial, uint32_t w, uint32_t h) {
+                zwlr_layer_surface_v1_ack_configure(l, serial);
+                auto* o = static_cast<One*>(d);
+                o->w = w; o->h = h;
+                o->set->paint(*o);
+            },
+            .closed = [](void* d, zwlr_layer_surface_v1*) { drop(*static_cast<One*>(d)); },
+        };
+        for (auto& b : bars) {
+            if (!lsh || b.info.name == skip) continue;
+            One& o = all.emplace_back();
+            o.set = this;
+            o.surf = wl_compositor_create_surface(comp);
+            o.ls = zwlr_layer_shell_v1_get_layer_surface(lsh, o.surf, b.info.out, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, ns);
+            zwlr_layer_surface_v1_set_anchor(o.ls, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
+                                                       ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+            zwlr_layer_surface_v1_set_exclusive_zone(o.ls, -1);
+            zwlr_layer_surface_v1_add_listener(o.ls, &lis, &o);
+            if (!input) {
+                wl_region* rg = wl_compositor_create_region(comp);
+                wl_surface_set_input_region(o.surf, rg);
+                wl_region_destroy(rg);
+            }
+            wl_surface_commit(o.surf);
+        }
+    }
+} flash, break_dim;
 
 // ── break alert: overlay layer, so it shows over fullscreen apps and games; never takes the keyboard ──
 wl_surface* bsurf;
@@ -5161,6 +5324,7 @@ void break_hide() {
     alert_app.clear();
     alert_timer = false;
     if (break_timer) { api->time_free(break_timer); break_timer = nullptr; }
+    break_dim.hide();
     if (!bsurf) return;
     if (ptr_surf == bsurf) ptr_surf = nullptr;
     zwlr_layer_surface_v1_destroy(blsurf);
@@ -5186,7 +5350,13 @@ void break_show(BreakView v) {
     break_view = v;
     bsurf = wl_compositor_create_surface(comp);
     break_t0 = mono_ms();
-    blsurf = zwlr_layer_shell_v1_get_layer_surface(lsh, bsurf, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "nbar-break");
+    Bar* f = focused_bar();  // the card / page on the screen in use; a full break dims the others too
+    blsurf = zwlr_layer_shell_v1_get_layer_surface(lsh, bsurf, f ? f->info.out : nullptr, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "nbar-break");
+    if (v == BV_FULL) {
+        break_dim.c = pal.background;
+        break_dim.a = cfg.break_full_alpha;
+        break_dim.show("nbar-break", true, f ? f->info.name : "");
+    }
     if (v != BV_PROMPT) {
         zwlr_layer_surface_v1_set_anchor(blsurf, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
                                                      ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
@@ -5301,63 +5471,26 @@ void break_escape() {  // Esc during the full-screen break: ended early
     break_tick();
 }
 
-// ── screen flash (break prompt with the sound off) ──
-wl_surface* fsurf;
-zwlr_layer_surface_v1* flsurf;
-Buf fbufs[2];
-int FBW, FBH, flash_step;
+// ── screen flash (break prompt with the sound off): every screen ──
+int flash_step;
 pa_time_event* flash_ev;
 
 void flash_paint(bool on) {
-    if (!fsurf || !FBW) return;
-    Buf* b = get_buf(shm, fbufs, FBW, FBH);
-    if (!b) return;
-    cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, FBW, FBH, FBW * 4);
-    cairo_t* cr = cairo_create(cs);
-    cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
-    cairo_set_source_rgba(cr, (pal.accent >> 16 & 255) / 255.0, (pal.accent >> 8 & 255) / 255.0, (pal.accent & 255) / 255.0, on ? cfg.flash_alpha : 0);
-    cairo_paint(cr);
-    cairo_destroy(cr);
-    cairo_surface_destroy(cs);
-    wl_surface_attach(fsurf, b->b, 0, 0);
-    wl_surface_damage_buffer(fsurf, 0, 0, FBW, FBH);
-    wl_surface_commit(fsurf);
-    b->busy = true;
+    flash.c = pal.accent;
+    flash.a = on ? cfg.flash_alpha : 0;
+    flash.paint_all();
 }
 
 void flash_end() {
     if (flash_ev) { api->time_free(flash_ev); flash_ev = nullptr; }
-    if (!fsurf) return;
-    zwlr_layer_surface_v1_destroy(flsurf);
-    wl_surface_destroy(fsurf);
-    fsurf = nullptr;
-    flsurf = nullptr;
-    for (auto& b : fbufs) buf_free(b);
-    FBW = FBH = 0;
+    flash.hide();
 }
 
-const zwlr_layer_surface_v1_listener flsurf_lis = {
-    .configure = [](void*, zwlr_layer_surface_v1* s, uint32_t serial, uint32_t w, uint32_t h) {
-        zwlr_layer_surface_v1_ack_configure(s, serial);
-        FBW = w;
-        FBH = h;
-        flash_paint(flash_step % 2 == 0);
-    },
-    .closed = [](void*, zwlr_layer_surface_v1*) { flash_end(); },
-};
-
 void flash_screen() {  // on, off, on, off: twice, then gone; clicks go through
-    if (!lsh || fsurf) return;
-    fsurf = wl_compositor_create_surface(comp);
-    flsurf = zwlr_layer_shell_v1_get_layer_surface(lsh, fsurf, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "nbar-flash");
-    zwlr_layer_surface_v1_set_anchor(flsurf, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
-                                                 ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
-    zwlr_layer_surface_v1_set_exclusive_zone(flsurf, -1);
-    zwlr_layer_surface_v1_add_listener(flsurf, &flsurf_lis, nullptr);
-    wl_region* rg = wl_compositor_create_region(comp);
-    wl_surface_set_input_region(fsurf, rg);
-    wl_region_destroy(rg);
-    wl_surface_commit(fsurf);
+    if (!lsh || !flash.all.empty()) return;
+    flash.c = pal.accent;
+    flash.a = cfg.flash_alpha;
+    flash.show("nbar-flash", false);
     flash_step = 0;
     timeval tv;
     gettimeofday(&tv, nullptr);
@@ -5962,6 +6095,28 @@ int poll_func(pollfd* fds, unsigned long n, int timeout, void*) {
 }
 
 void selftest() {
+    {  // each screen's bar: its own workspaces, one active
+        workspaces = {{1, 1, true, true, false, "eDP-1"}, {2, 2, false, false, true, "eDP-1"}, {3, 1, true, false, false, "HDMI-A-1"}};
+        auto dots = [](const std::string& out) {
+            std::vector<Group> l, c, r;
+            build(l, c, r, out);
+            int n = 0, on = 0;
+            for (auto& g : l) for (auto& sg : g) if (sg.act == WS) { n++; on += sg.on; }
+            return std::pair{n, on};
+        };
+        assert(dots("HDMI-A-1") == std::pair(1, 1) && dots("eDP-1") == std::pair(2, 1) && dots("") == std::pair(3, 2));
+        workspaces.clear();
+    }
+    {  // external screen left of the laptop: corner and edge only on the desktop's outer sides
+        Bar& ext = bars.emplace_back();
+        ext.info = {.x = -1920, .w = 1920, .h = 1080};
+        Bar& lap = bars.emplace_back();
+        lap.info = {.w = 1920, .h = 1080};
+        assert(!desk_edge(lap.info, -1) && desk_edge(lap.info, 1) && desk_edge(ext.info, -1) && !desk_edge(ext.info, 1));
+        lap.info.y = 1080;  // below it instead: nothing shared sideways
+        assert(desk_edge(lap.info, -1) && desk_edge(ext.info, 1));
+        bars.clear();
+    }
     Usage u;
     std::map<std::string, uint64_t> t = {{"wlan0", 1000}};
     assert(apply_usage(u, t, "b1", "2026-11-27", "2026-11") == 0);  // first sight: baseline only
@@ -6155,14 +6310,14 @@ void preview(const std::string& dir) {
     tray[0]->entries = {{1, "Open Telegram", true, false}, {2, "Mute notifications", true, true}, {3, "Quit Telegram", true, false}};
     tray_expanded = tray[0]->key;
 
+    static Bar pb;  // a bar without a screen: every workspace
     for (int st = 0; st < STYLE_COUNT; st++) {  // the bar, full width, each style
         style = Style(st);
-        W = sw - 2 * cfg.bar_side[style];
-        H = cfg.bar_h[style];
-        png(std::string("bar-") + style_names[st], W, H, [](cairo_t* cr) { paint_bar(cr); });
+        pb.W = sw - 2 * cfg.bar_side[style];
+        pb.H = cfg.bar_h[style];
+        png(std::string("bar-") + style_names[st], pb.W, pb.H, [](cairo_t* cr) { paint_bar(cr, pb); });
     }
     style = FIXED;
-    BW = int(sw * S);
     tmr.sw_acc = 754300;  // 12:34.3, paused, three laps
     tmr.laps = {612000, 301500, 62300};
     tmr.lap_n = 3;
@@ -6181,7 +6336,7 @@ void preview(const std::string& dir) {
     png("popup-timer-countdown", PW, PH, [](cairo_t* cr) { paint_popup(cr); });
     pop = P_NONE;
     panel_t0 = 0;
-    NW = panel_width();
+    NW = panel_width(int(sw * S));
     NH = sh - cfg.bar_h[style];
     png("panel", NW, NH, [](cairo_t* cr) { paint_panel(cr); });
     for (int rec = 0; rec < 2; rec++) {
@@ -6266,6 +6421,7 @@ int main(int argc, char** argv) {
     if (!dpy) { fprintf(stderr, "nbar: cannot connect to wayland\n"); return 1; }
     wl_registry_add_listener(wl_display_get_registry(dpy), &reg_lis, nullptr);
     wl_display_roundtrip(dpy);
+    wl_display_roundtrip(dpy);  // the screens' names and places: where corners and edges go
     if (!comp || !shm || !lsh) { fprintf(stderr, "nbar: compositor lacks wl_shm or layer-shell\n"); return 1; }
 
     ml = pa_mainloop_new();
