@@ -24,6 +24,7 @@
 #include "kbd.hpp"
 #include "session.hpp"
 #include "wellbeing.hpp"
+#include "preview.hpp"
 #include "output.hpp"
 #include "xdg-shell-client-protocol.h"
 #define namespace namespace_  // the generated header uses a C++ keyword as a parameter name
@@ -5277,23 +5278,36 @@ void paint_break(cairo_t* cr) {
     }
     int64_t len = std::max<int64_t>(1000, theme.break_len * 1000LL), left = std::clamp<int64_t>(breaks.end - now, 0, len);
     std::string digits = "<span weight=\"light\">" + fmt_clock(left + 999, false) + "</span>";
-    set_font(L, cfg.break_count_pt * k * 1.4);
-    auto [nw, nh] = layout(L, digits);
-    double r = std::max<double>(cfg.break_ring_r, std::hypot(nw / 2.0, nh / 2.0) + 4 * cfg.break_ring_w);  // fits the digits
-    set_font(L, cfg.small_pt * k);
-    double lh = layout(L, label(txt.break_full_title)).second;
+    int n = breaks.taken + breaks.skipped;  // a tip that fits the length, a different one each break
+    const std::string& tip = theme.break_len >= cfg.break_move_s ? txt.break_tips_body[n % 4] : txt.break_tips_eyes[n % 3];
+    char sb[96];  // today's count at the bottom, End early just above it
+    snprintf(sb, sizeof sb, txt.break_stats_fmt.c_str(), breaks.taken, breaks.skipped);
+    // A short or narrow screen: the whole page (ring, digits, text, button) shrinks until nothing overlaps.
+    double ring_min = cfg.break_ring_r, r = 0, lh = 0, stats_h = 0;
+    std::pair<int, int> num;
+    for (int pass = 0; pass < 3; pass++) {
+        set_font(L, cfg.break_count_pt * k * 1.4);
+        num = layout(L, digits);
+        r = std::max(ring_min, std::hypot(num.first / 2.0, num.second / 2.0) + 4 * cfg.break_ring_w);  // fits the digits
+        set_font(L, cfg.small_pt * k);
+        lh = layout(L, label(txt.break_full_title)).second;
+        stats_h = layout(L, esc(sb)).second;
+        set_font(L, cfg.popup_pt * k);
+        auto [tw, th] = layout(L, esc(tip));
+        double below = r + 4 * cfg.break_gap + th + cfg.break_btn_h * k + stats_h;  // the ring's centre to the bottom margin
+        double f = std::min((BKH / 2.0 - cfg.break_bottom) / below, (BKW - 2.0 * cfg.break_pad) / std::max(1, tw));
+        if (f >= 1) break;
+        k *= f;
+        ring_min *= f;
+    }
+    auto [nw, nh] = num;
     centred(label(txt.break_full_title), cfg.small_pt * k, false, pal.muted, cy - r - 2 * cfg.break_gap - lh);
     ring(cx, cy, r, double(left) / len);
     set_font(L, cfg.break_count_pt * k * 1.4);
     layout(L, digits);
     show(cr, L, cx - nw / 2.0, cy - nh / 2.0, pal.text);
-    int n = breaks.taken + breaks.skipped;  // a tip that fits the length, a different one each break
-    const std::string& tip = theme.break_len >= cfg.break_move_s ? txt.break_tips_body[n % 4] : txt.break_tips_eyes[n % 3];
     centred(esc(tip), cfg.popup_pt * k, false, pal.text, cy + r + 2 * cfg.break_gap);
-    char sb[96];  // today's count at the bottom, End early just above it
-    snprintf(sb, sizeof sb, txt.break_stats_fmt.c_str(), breaks.taken, breaks.skipped);
-    set_font(L, cfg.small_pt * k);
-    double stats_h = layout(L, esc(sb)).second, sy = BKH - cfg.break_bottom - stats_h;
+    double sy = BKH - cfg.break_bottom - stats_h;
     centred(esc(sb), cfg.small_pt * k, false, pal.muted, sy);
     set_font(L, cfg.popup_pt * k);
     auto [ew, eh] = layout(L, esc(txt.break_end_early));
@@ -6250,8 +6264,9 @@ void preview(const std::string& dir) {
     load_theme();
     fit_sizes();
     S = ui_scale("bar");
-    int sw = 1920, sh = 1080;  // the focused screen, logical
-    if (json o = json::parse(niri_call("\"FocusedOutput\""), nullptr, false); o.is_object() && o.contains("Ok") && o["Ok"]["FocusedOutput"].is_object()) {
+    auto [sw, sh] = preview_screen();  // pixels: $NIRI_DOTS_PREVIEW_SCREEN, else the focused screen
+    if (json o = json::parse(niri_call("\"FocusedOutput\""), nullptr, false);
+        !getenv("NIRI_DOTS_PREVIEW_SCREEN") && o.is_object() && o.contains("Ok") && o["Ok"]["FocusedOutput"].is_object()) {
         auto& lg = o["Ok"]["FocusedOutput"]["logical"];
         if (lg.is_object()) { sw = lg.value("width", sw); sh = lg.value("height", sh); }
     }
@@ -6313,7 +6328,7 @@ void preview(const std::string& dir) {
     static Bar pb;  // a bar without a screen: every workspace
     for (int st = 0; st < STYLE_COUNT; st++) {  // the bar, full width, each style
         style = Style(st);
-        pb.W = sw - 2 * cfg.bar_side[style];
+        pb.W = int(sw / S) - 2 * cfg.bar_side[style];  // logical, as on screen
         pb.H = cfg.bar_h[style];
         png(std::string("bar-") + style_names[st], pb.W, pb.H, [](cairo_t* cr) { paint_bar(cr, pb); });
     }
@@ -6336,8 +6351,8 @@ void preview(const std::string& dir) {
     png("popup-timer-countdown", PW, PH, [](cairo_t* cr) { paint_popup(cr); });
     pop = P_NONE;
     panel_t0 = 0;
-    NW = panel_width(int(sw * S));
-    NH = sh - cfg.bar_h[style];
+    NW = panel_width(sw);
+    NH = int(sh / S) - cfg.bar_h[style];
     png("panel", NW, NH, [](cairo_t* cr) { paint_panel(cr); });
     for (int rec = 0; rec < 2; rec++) {
         rec_text = rec ? "00:42" : "";

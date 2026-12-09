@@ -57,6 +57,7 @@ struct Config {
     double icon_pt = 14;     // glyph icons
     int width = 560;
     int margin_top = 180;    // distance from the top of the screen
+    int screen_margin = 24;  // a short screen: at least this much free around it (the margin and then the size give way)
     int pad = 12;
     int input_h = 46;
     int rows = 8;
@@ -706,7 +707,8 @@ int main(int argc, char** argv) {
     if (!take_lock()) return 0;
     load_theme();
     fit_sizes();
-    S = ui_scale("launcher");
+    auto [sw, sh] = focused_screen();  // where it opens
+    S = fit_scale(ui_scale("launcher"), cfg.width, surface_h(), sw, sh, cfg.screen_margin);
 
     dpy = wl_display_connect(nullptr);
     if (!dpy) { fprintf(stderr, "nlaunch: cannot connect to wayland\n"); return 1; }
@@ -718,7 +720,7 @@ int main(int argc, char** argv) {
     lsurf = zwlr_layer_shell_v1_get_layer_surface(lsh, surf, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "nlaunch");
     zwlr_layer_surface_v1_set_anchor(lsurf, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP);
     zwlr_layer_surface_v1_set_size(lsurf, int(cfg.width * S), int(surface_h() * S));
-    zwlr_layer_surface_v1_set_margin(lsurf, int(cfg.margin_top * S), 0, 0, 0);
+    zwlr_layer_surface_v1_set_margin(lsurf, fit_top(int(cfg.margin_top * S), int(surface_h() * S), sh, cfg.screen_margin), 0, 0, 0);
     zwlr_layer_surface_v1_set_keyboard_interactivity(lsurf, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
     zwlr_layer_surface_v1_add_listener(lsurf, &lsurf_lis, nullptr);
     wl_surface_commit(surf);

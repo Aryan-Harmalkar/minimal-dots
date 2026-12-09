@@ -106,6 +106,7 @@ struct Strings {
 
 struct Config {
     int win_w = 860, win_h = 600;
+    int screen_margin = 24;  // a small screen: the window shrinks to keep this much free around it
     int pad = 28, gap = 18, radius = 18, card_radius = 14, line_w = 1;
     int row_h = 40, list_row_h = 34, header_h = 30, from_rows = 5, btn_h = 32, btn_pad = 16, seg_h = 30, seg_pad = 14;
     int side_w = 190, check_w = 30, icon_w = 28, size_w = 90, bar_h = 8, stat_h = 56;
@@ -1540,7 +1541,8 @@ int main(int argc, char** argv) {
     if (lock >= 0 && (ftruncate(lock, 0) != 0 || pwrite(lock, pid.data(), pid.size(), 0) < 0)) perror("ncopy: lock");
     load_theme();
     fit_sizes();
-    S = ui_scale("settings");
+    auto [sw, sh] = focused_screen();  // where it opens
+    S = fit_scale(ui_scale("settings"), cfg.win_w, cfg.win_h, sw, sh, cfg.screen_margin);
     quality = theme.compress_quality;
     if (read_status(status) && !finished(status.phase) && status.pid > 0 && kill(status.pid, 0) == 0) view = PROGRESS;  // reopened while running
 

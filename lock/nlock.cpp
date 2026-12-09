@@ -749,7 +749,7 @@ void selftest() {
     puts("selftest ok");
 }
 
-// `nlock --preview DIR`: idle, typing, wrong password and caps lock on a 1920×1080 output, over your lock
+// `nlock --preview DIR`: idle, typing, wrong password and caps lock on one output (preview_screen), over your lock
 // wallpaper. Never locks anything: no Wayland, no PAM.
 void preview(const std::string& dir) {
     load_theme();
@@ -760,8 +760,7 @@ void preview(const std::string& dir) {
         if (e.path().filename().string().starts_with("BAT")) { bat_dir = e.path(); break; }
     read_battery();
     Output o{};
-    o.bw = 1920;
-    o.bh = 1080;
+    std::tie(o.bw, o.bh) = preview_screen();
     o.w = int(o.bw / S);
     o.h = int(o.bh / S);
     o.bg = blurred_wallpaper(o.bw, o.bh);

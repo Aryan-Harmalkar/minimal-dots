@@ -10,6 +10,11 @@ int main() {
     std::filesystem::remove_all(d);
     load_theme();  // no file: defaults
     assert(pal.accent == 0x7aa2f7 && theme.scale == 1.0 && ui_scale("bar") == 1.0);
+    assert(fit_scale(1.2, 860, 600, 1920, 1080, 24) == 1.2);                    // room enough: unchanged
+    assert(std::abs(fit_scale(1.0, 860, 600, 800, 600, 24) - 752.0 / 860) < 1e-9);    // a narrow screen: width decides
+    assert(std::abs(fit_scale(1.2, 860, 700, 1366, 768, 24) - 720.0 / 700) < 1e-9);  // a short screen: height decides
+    assert(fit_scale(1.2, 860, 600, 0, 0, 24) == 1.2);                          // outside niri: unchanged
+    assert(fit_top(216, 540, 1080, 24) == 216 && fit_top(216, 588, 768, 24) == 156 && fit_top(216, 760, 768, 24) == 24);
     std::filesystem::create_directories(d + "/niri-dots");
     { std::ofstream f(theme_path()); f << "# comment\naccent = #bb9af7   # purple\nscale = 1.25\nscale.bar = 1.2\nscale.lock = 9\nwarn = nonsense\nfont = Inter\nbar.style = minimal\n"; }
     load_theme();

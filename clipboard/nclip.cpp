@@ -63,6 +63,7 @@ struct Config {
     std::string secret_mime = "x-kde-passwordManagerHint";  // set by KeePassXC, Bitwarden, … on passwords
     double text_pt = 11, small_pt = 9, icon_pt = 13;
     int width = 600, margin_top = 180;
+    int screen_margin = 24;  // a short screen: at least this much free around it (the margin and then the size give way)
     int pad = 12, input_h = 46, rows = 8, row_h = 44;
     int thumb_w = 56, thumb_h = 32;  // image previews
     int gap = 12, radius = 14, row_radius = 8, caret_w = 2, line_w = 1;
@@ -741,7 +742,8 @@ int picker_main() {
     load_theme();
 
     fit_sizes();
-    S = ui_scale("clipboard");
+    auto [sw, sh] = focused_screen();  // where it opens
+    S = fit_scale(ui_scale("clipboard"), cfg.width, surface_h(), sw, sh, cfg.screen_margin);
     dpy = wl_display_connect(nullptr);
     if (!dpy) { fprintf(stderr, "nclip: cannot connect to wayland\n"); return 1; }
     wl_registry_add_listener(wl_display_get_registry(dpy), &picker_reg, nullptr);
@@ -752,7 +754,7 @@ int picker_main() {
     lsurf = zwlr_layer_shell_v1_get_layer_surface(lsh, surf, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "nclip");
     zwlr_layer_surface_v1_set_anchor(lsurf, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP);
     zwlr_layer_surface_v1_set_size(lsurf, int(cfg.width * S), int(surface_h() * S));
-    zwlr_layer_surface_v1_set_margin(lsurf, int(cfg.margin_top * S), 0, 0, 0);
+    zwlr_layer_surface_v1_set_margin(lsurf, fit_top(int(cfg.margin_top * S), int(surface_h() * S), sh, cfg.screen_margin), 0, 0, 0);
     zwlr_layer_surface_v1_set_keyboard_interactivity(lsurf, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
     zwlr_layer_surface_v1_add_listener(lsurf, &lsurf_lis, nullptr);
     wl_surface_commit(surf);

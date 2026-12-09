@@ -9,15 +9,16 @@ out=${XDG_RUNTIME_DIR:?}/niri-dots-preview
 conf=${XDG_CONFIG_HOME:-$HOME/.config}
 programs=${*:-settings/nsettings bar/nbar launcher/nlaunch clipboard/nclip keys/nkeys power/npower notify/nnotify lock/nlock screenshot/nshot wallpaper/nwall copy/ncopy}
 
-# name|font.scale|scale|font — an empty field keeps your value; the first case is what you use now
-cases=${PREVIEW_CASES:-"yours|||
-big-text|1.5|1.2|
-huge-text|2.0|1.0|
-small-text|0.7|1.0|
-plain|1.0|1.0|
-sans|||Adwaita Sans"}
+# name|font.scale|scale|font|screen — an empty field keeps your value (screen: your focused one for the bar, else 1920x1080); the first case is what you use now
+cases=${PREVIEW_CASES:-"yours||||
+big-text|1.5|1.2||
+huge-text|2.0|1.0||
+small-text|0.7|1.0||
+plain|1.0|1.0||
+sans|||Adwaita Sans|
+small-screen||||1366x768"}
 
-printf '%s\n' "$cases" | while IFS='|' read -r name fs ui font; do
+printf '%s\n' "$cases" | while IFS='|' read -r name fs ui font screen; do
     dir=$out/$name
     mkdir -p "$dir/config/niri-dots"
     for link in niri gtk-3.0 gtk-4.0 user-dirs.dirs; do  # read only: niri binds, icon theme, folders
@@ -29,7 +30,8 @@ printf '%s\n' "$cases" | while IFS='|' read -r name fs ui font; do
         d=$dir/$(basename "$p")
         rm -rf "$d"
         mkdir -p "$d"
-        XDG_CONFIG_HOME=$dir/config nice -n 19 "./$p" --preview "$d" >/dev/null 2>&1 || echo "preview failed: $name $p" >&2
+        env XDG_CONFIG_HOME="$dir/config" ${screen:+NIRI_DOTS_PREVIEW_SCREEN=$screen} nice -n 19 "./$p" --preview "$d" >/dev/null 2>&1 ||
+            echo "preview failed: $name $p" >&2
     done
     echo "$name: $dir"
 done

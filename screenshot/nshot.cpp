@@ -607,8 +607,7 @@ void preview(const std::string& dir) {
     load_theme();
     fit_sizes();
     S = ui_scale("screenshot");
-    W = 1920;
-    H = 1080;
+    std::tie(W, H) = preview_screen();
     frozen = cairo_image_surface_create(CAIRO_FORMAT_RGB24, W, H);
     cairo_t* c = cairo_create(frozen);
     cairo_pattern_t* g = cairo_pattern_create_linear(0, 0, W, H);

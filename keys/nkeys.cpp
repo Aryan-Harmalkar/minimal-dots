@@ -600,7 +600,7 @@ window-rule { }
     puts("selftest ok");
 }
 
-// `nkeys --preview DIR`: the shortcuts window for your niri config on a 1920×1080 screen; nothing shown.
+// `nkeys --preview DIR`: the shortcuts window for your niri config on a full screen (preview_screen); nothing shown.
 void preview(const std::string& dir) {
     load_theme();
     fit_sizes();
@@ -608,8 +608,9 @@ void preview(const std::string& dir) {
     std::ifstream cf(config_home() + "/niri/config.kdl");
     sections = parse_binds(cf);
     sections.push_back(system_section());
-    W = int(1920 / S);
-    H = int(1080 / S);
+    auto [sw, sh] = preview_screen();
+    W = int(sw / S);
+    H = int(sh / S);
     preview_png(dir + "/keys.png", W, H, S, [](cairo_t* c) { cr = c; paint(); });
 }
 

@@ -363,13 +363,14 @@ void selftest() {
     puts("selftest ok");
 }
 
-// `npower --preview DIR`: the menu and an armed shut-down, on a 1920×1080 screen; nothing shown.
+// `npower --preview DIR`: the menu and an armed shut-down, on a full screen (preview_screen); nothing shown.
 void preview(const std::string& dir) {
     load_theme();
     fit_sizes();
     S = ui_scale("power");
-    W = int(1920 / S);
-    H = int(1080 / S);
+    auto [sw, sh] = preview_screen();
+    W = int(sw / S);
+    H = int(sh / S);
     preview_png(dir + "/menu.png", W, H, S, [](cairo_t* cr) { paint(cr); });
     sel = armed = POWEROFF;
     preview_png(dir + "/armed.png", W, H, S, [](cairo_t* cr) { paint(cr); });

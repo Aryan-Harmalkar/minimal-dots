@@ -76,6 +76,7 @@ struct Config {
     int mid_w = 800, mid_h = 450;
     double title_pt = 12, name_pt = 9;
     int cols = 4, rows = 3;
+    int screen_margin = 24;  // a small screen: the grid shrinks to keep this much free around it
     int thumb_w = 240, thumb_h = 135;
     int gap = 12, pad = 16;
     int header_h = 36, footer_h = 28;
@@ -1913,7 +1914,8 @@ int picker_main(bool lock, bool scene) {
     picker_input = true;
     load_theme();
     fit_sizes();
-    S = ui_scale("wallpaper");
+    auto [sw, sh] = focused_screen();  // where it opens (strip and fan fill it anyway)
+    S = fit_scale(ui_scale("wallpaper"), panel_w(), panel_h(), sw, sh, cfg.screen_margin);
     if (!connect_wayland()) return 1;
     lists[0] = list_images();
     scene_pick = scene;
@@ -2095,7 +2097,8 @@ int main(int argc, char** argv) {
             open_tab(t);
             preview_png(std::string(argv[2]) + "/tab" + std::to_string(t) + ".png", W, H, S, [](cairo_t* cr) { paint_picker(cr); });
         }
-        int sw = int(1920 / S), sh = int(1080 / S);  // strip and fan, full screen
+        auto [px, py] = preview_screen();
+        int sw = int(px / S), sh = int(py / S);  // strip and fan, full screen
         for (int st = 1; st <= 2; st++) {
             style = st;
             W = sw;

@@ -557,6 +557,26 @@ inline std::string niri_call(const std::string& json) {
 
 inline void niri_request(const std::string& json) { niri_call(json); }  // reply ignored
 
+// The screen a new window opens on (niri's focused output), logical size; {0, 0} outside niri.
+inline std::pair<int, int> focused_screen() {
+    nlohmann::json r = nlohmann::json::parse(niri_call("\"FocusedOutput\""), nullptr, false);
+    if (!r.is_object() || !r.contains("Ok") || !r["Ok"].is_object() || !r["Ok"]["FocusedOutput"].is_object()) return {0, 0};
+    auto& lg = r["Ok"]["FocusedOutput"]["logical"];
+    if (!lg.is_object()) return {0, 0};
+    return {lg.value("width", 0), lg.value("height", 0)};
+}
+
+// UI scale s, smaller if needed so a w x h window (logical) fits an sw x sh screen with `margin` px free all round.
+inline double fit_scale(double s, double w, double h, int sw, int sh, double margin) {
+    if (sw <= 0 || sh <= 0 || w <= 0 || h <= 0) return s;  // screen unknown: as it is
+    return std::max(0.1, std::min({s, (sw - 2 * margin) / w, (sh - 2 * margin) / h}));
+}
+
+// Top margin of a top-anchored window h px tall: the wanted one, less on a short screen, never under `margin`.
+inline int fit_top(int want, int h, int sh, int margin) {
+    return sh > 0 ? std::max(margin, std::min(want, sh - h - margin)) : want;
+}
+
 // Asks niri to re-read its config: it doesn't reliably notice when an include is replaced.
 inline void niri_reload() { niri_request("{\"Action\":{\"LoadConfigFile\":{}}}"); }
 
