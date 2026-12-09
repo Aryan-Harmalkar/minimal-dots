@@ -9,7 +9,17 @@ input {
     }
     touchpad {
         tap
+        dwt   // a palm on the touchpad while typing is not a tap (a click wherever the pointer is)
+        dwtp  // the same while the trackpoint is in use
         natural-scroll
+    }
+}
+
+// niri's own hot corner (top-left, opens the overview) is off: it sits on the bar's workspace dots and opened the
+// overview by accident. Mod+Tab opens it.
+gestures {
+    hot-corners {
+        off
     }
 }
 

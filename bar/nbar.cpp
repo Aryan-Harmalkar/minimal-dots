@@ -223,7 +223,10 @@ struct Config {
     int close_grace_ms = 500;  // a panel still closing this long after its glide is removed anyway
     int panel_close_ms = 160, panel_slide_px = 28, pop_anim_ms = 170, pop_rise_px = 6, card_anim_ms = 240, card_rise_px = 14;
     // tools panel: a 1 px strip on the left edge (clear of the bar and niri's top-left corner) counts pushes
-    int edge_px = 1, edge_margin = 48, edge_hits = 2, edge_window_ms = 3000;
+    int edge_px = 1, edge_margin = 48, edge_hits = 2, edge_window_ms = 1200;
+    // hot corner / edge: the corner opens once the pointer rests in it this long (a fling past it doesn't), and a
+    // panel they opened ignores clicks this long (a click meant for the app underneath doesn't hit a tile or tool)
+    int corner_dwell_ms = 200, zone_click_guard_ms = 450;
     int tools_w = 260, tools_row_h = 44, tools_section_h = 30, tools_spawn_ms = 200;  // spawn after the panel is gone
     const char* tools_cmd[7] = {"nshot", "nshot", "nshot", "nshot", "nshot", "ncopy", "ncopy"};
     const char* tools_args[7][2] = {{}, {"screen"}, {"window"}, {"record", "screen"}, {"record"}, {}, {"compress"}};
@@ -4924,12 +4927,34 @@ void edge_update() {  // follow theme tools.left_edge, on every screen whose lef
 bool break_mirror_click(wl_surface* s);
 double scale_of(wl_surface* s) { return s && s == psurf ? PS : s && s == tsurf ? TS : S; }  // a surface's drawing scale
 
+int64_t zone_opened;              // when a hot corner / edge last opened a panel (its clicks wait zone_click_guard_ms)
+pa_time_event* corner_timer;      // the pointer is resting in a hot corner
+wl_output* corner_out;
+
+void corner_cancel() { if (corner_timer) { api->time_free(corner_timer); corner_timer = nullptr; } }
+
+void corner_wait(wl_output* out) {  // open the panel there if the pointer is still in the corner after corner_dwell_ms
+    corner_cancel();
+    corner_out = out;
+    timeval tv;
+    gettimeofday(&tv, nullptr);
+    tv.tv_usec += cfg.corner_dwell_ms * 1000L;
+    tv.tv_sec += tv.tv_usec / 1000000;
+    tv.tv_usec %= 1000000;
+    corner_timer = api->time_new(api, &tv, [](pa_mainloop_api* a, pa_time_event* e, const timeval*, void*) {
+        a->time_free(e);
+        corner_timer = nullptr;
+        for (auto& b : bars)
+            if (ptr_surf && ptr_surf == b.csurf && b.info.out == corner_out && !game) { zone_opened = mono_ms(); panel_open_now(corner_out); }
+    }, nullptr);
+}
+
 const wl_pointer_listener ptr_lis = {
     .enter = [](void*, wl_pointer*, uint32_t, wl_surface* s, wl_fixed_t x, wl_fixed_t y) {
         ptr_surf = s; px = wl_fixed_to_double(x) / scale_of(s); py = wl_fixed_to_double(y) / scale_of(s);
         for (auto& b : bars) {  // a screen's hot corner / left edge opens the panel on that screen
-            if (s && s == b.csurf && !game) panel_open_now(b.info.out);
-            if (s && s == b.esurf && !game && edge_hit(mono_ms())) tools_open_now(b.info.out);
+            if (s && s == b.csurf && !game) corner_wait(b.info.out);
+            if (s && s == b.esurf && !game && edge_hit(mono_ms())) { zone_opened = mono_ms(); tools_open_now(b.info.out); }
         }
         if (s && s == nsurf) panel_stay();
         if (s && s == tsurf && tools_timer && tools_pending < 0) { api->time_free(tools_timer); tools_timer = nullptr; }
@@ -4937,6 +4962,7 @@ const wl_pointer_listener ptr_lis = {
     .leave = [](void*, wl_pointer*, uint32_t, wl_surface* s) {
         if (seeking) seek_commit();
         ptr_surf = nullptr;
+        corner_cancel();  // left the corner (or anything) before the dwell: no panel
         if (s && s == nsurf && !ndrag.on) panel_close_later();
         if (s && s == tsurf && tools_pending < 0) tools_close_later();
     },
@@ -4954,6 +4980,7 @@ const wl_pointer_listener ptr_lis = {
             return;
         }
         if (!ptr_surf) return;
+        if ((ptr_surf == nsurf || ptr_surf == tsurf) && mono_ms() - zone_opened < cfg.zone_click_guard_ms) return;  // just slid in under the pointer
         if (ptr_surf == nsurf) panel_click(px, py + panel_scroll, serial);  // hits are in scrolled coordinates
         else if (ptr_surf == tsurf) { for (auto& h : thits) if (py >= h.y0 && py < h.y1) { tools_run(h.tool); break; } }
         else if (ptr_surf == psurf) popup_click();
