@@ -16,16 +16,19 @@
 #include <wayland-egl.h>
 #include "battery.hpp"
 #include "theme.hpp"
+#include "output.hpp"
 #define SCENES_GL
 #include "scenes.hpp"
 #define namespace namespace_  // the generated header uses a C++ keyword as a parameter name
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
 #undef namespace
 
+#include <algorithm>
 #include <cassert>
 #include <cerrno>
 #include <dlfcn.h>
 #include <filesystem>
+#include <list>
 #include <map>
 #include <malloc.h>
 #include <poll.h>
@@ -174,41 +177,58 @@ wl_display* dpy;
 wl_compositor* comp;
 wl_seat* seat;  // scenes only: the cursor and clicks on the desktop
 zwlr_layer_shell_v1* lsh;
-wl_surface* surf;
-wl_egl_window* ewin;
 EGLDisplay edpy = EGL_NO_DISPLAY;
-EGLSurface esurf;
+EGLConfig econf;
 EGLContext ectx;
-int W, H;  // surface size; scale 1 (see the shortcut in nwall)
-int refresh_hz;  // first output's current mode
-bool configured, resized, running = true;
+bool running = true;
+
+// One surface per screen, all drawn from the one player: the video is decoded once, each screen gets it scaled to
+// its own size. Screens plugged in later come with a restart by nwall (so the video stays above its still).
+struct Screen {
+    OutputInfo info;
+    wl_surface* surf = nullptr;
+    zwlr_layer_surface_v1* ls = nullptr;
+    wl_egl_window* ewin = nullptr;
+    EGLSurface esurf = EGL_NO_SURFACE;
+    int w = 0, h = 0;  // scale 1 (see the shortcut in nwall)
+    bool configured = false, resized = false, pending = false;  // pending: its last frame not shown yet
+};
+std::list<Screen> screens;  // a list: the listeners keep pointers into it
+int W, H;                   // the biggest screen: what a video is converted to cover
+
+void screen_drop(Screen& s) {
+    if (s.esurf != EGL_NO_SURFACE) eglDestroySurface(edpy, s.esurf);
+    if (s.ewin) wl_egl_window_destroy(s.ewin);
+    if (s.ls) zwlr_layer_surface_v1_destroy(s.ls);
+    if (s.surf) wl_surface_destroy(s.surf);
+    release_output(s.info);
+    screens.remove_if([&](const Screen& x) { return &x == &s; });
+    if (screens.empty()) running = false;  // nothing left to draw on
+}
 
 const wl_registry_listener reg_lis = {
     .global = [](void*, wl_registry* r, uint32_t name, const char* iface, uint32_t ver) {
         std::string i = iface;
         if (i == wl_compositor_interface.name) comp = (wl_compositor*)wl_registry_bind(r, name, &wl_compositor_interface, 4);
-        else if (i == wl_output_interface.name && !refresh_hz) {
-            static const wl_output_listener out_lis = {
-                .geometry = [](void*, wl_output*, int32_t, int32_t, int32_t, int32_t, int32_t, const char*, const char*, int32_t) {},
-                .mode = [](void*, wl_output*, uint32_t flags, int32_t, int32_t, int32_t mhz) { if (flags & WL_OUTPUT_MODE_CURRENT) refresh_hz = (mhz + 500) / 1000; },
-                .done = [](void*, wl_output*) {}, .scale = [](void*, wl_output*, int32_t) {},
-                .name = [](void*, wl_output*, const char*) {}, .description = [](void*, wl_output*, const char*) {},
-            };
-            wl_output_add_listener((wl_output*)wl_registry_bind(r, name, &wl_output_interface, std::min(ver, 4u)), &out_lis, nullptr);
-        }
+        else if (i == wl_output_interface.name) bind_output(screens.emplace_back().info, r, name, ver);
         else if (i == wl_seat_interface.name && !seat) seat = (wl_seat*)wl_registry_bind(r, name, &wl_seat_interface, std::min(ver, 5u));
         else if (i == zwlr_layer_shell_v1_interface.name) lsh = (zwlr_layer_shell_v1*)wl_registry_bind(r, name, &zwlr_layer_shell_v1_interface, std::min(ver, 4u));
     },
-    .global_remove = [](void*, wl_registry*, uint32_t) {},
+    .global_remove = [](void*, wl_registry*, uint32_t name) {
+        for (auto& s : screens) if (s.info.id == name) { screen_drop(s); return; }
+    },
 };
 
 const zwlr_layer_surface_v1_listener lsurf_lis = {
-    .configure = [](void*, zwlr_layer_surface_v1* s, uint32_t serial, uint32_t w, uint32_t h) {
-        zwlr_layer_surface_v1_ack_configure(s, serial);
-        if (int(w) != W || int(h) != H) resized = true;
-        W = w; H = h; configured = true;
+    .configure = [](void* d, zwlr_layer_surface_v1* l, uint32_t serial, uint32_t w, uint32_t h) {
+        zwlr_layer_surface_v1_ack_configure(l, serial);
+        auto* s = static_cast<Screen*>(d);
+        if (int(w) != s->w || int(h) != s->h) s->resized = true;
+        s->w = w; s->h = h; s->configured = true;
+        W = H = 0;
+        for (auto& x : screens) if (x.configured && x.w * x.h > W * H) { W = x.w; H = x.h; }
     },
-    .closed = [](void*, zwlr_layer_surface_v1*) { running = false; },
+    .closed = [](void* d, zwlr_layer_surface_v1*) { screen_drop(*static_cast<Screen*>(d)); },
 };
 
 // glvnd tries every EGL vendor in turn and NVIDIA's comes first: merely probing it wakes a sleeping dGPU (and loads
@@ -232,15 +252,21 @@ bool egl_init() {
     if (edpy == EGL_NO_DISPLAY || !eglInitialize(edpy, nullptr, nullptr) || !eglBindAPI(EGL_OPENGL_ES_API)) return false;
     const EGLint attr[] = {EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
                            EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_NONE};
-    EGLConfig conf;
     EGLint n = 0;
-    if (!eglChooseConfig(edpy, attr, &conf, 1, &n) || n < 1) return false;
-    ectx = gles_context(edpy, conf);
-    ewin = wl_egl_window_create(surf, W, H);
-    esurf = eglCreateWindowSurface(edpy, conf, (EGLNativeWindowType)ewin, nullptr);
-    if (ectx == EGL_NO_CONTEXT || esurf == EGL_NO_SURFACE || !eglMakeCurrent(edpy, esurf, esurf, ectx)) return false;
-    eglSwapInterval(edpy, 0);  // we pace with frame callbacks; a blocking swap would hang while hidden
-    return true;
+    if (!eglChooseConfig(edpy, attr, &econf, 1, &n) || n < 1) return false;
+    ectx = gles_context(edpy, econf);
+    if (ectx == EGL_NO_CONTEXT) return false;
+    EGLSurface first = EGL_NO_SURFACE;
+    for (auto& s : screens) {
+        if (!s.configured) continue;
+        s.ewin = wl_egl_window_create(s.surf, s.w, s.h);
+        s.esurf = eglCreateWindowSurface(edpy, econf, (EGLNativeWindowType)s.ewin, nullptr);
+        if (s.esurf == EGL_NO_SURFACE || !eglMakeCurrent(edpy, s.esurf, s.esurf, ectx)) return false;
+        eglSwapInterval(edpy, 0);  // we pace with frame callbacks; a blocking swap would hang while hidden
+        s.resized = false;
+        if (first == EGL_NO_SURFACE) first = s.esurf;
+    }
+    return first != EGL_NO_SURFACE && eglMakeCurrent(edpy, first, first, ectx);
 }
 
 // ── pause reasons ────────────────────────────────────────────────────────────
@@ -269,7 +295,8 @@ void set_pause(int reason, bool on) {
 struct Win { int64_t ws = -1; double w = 0, h = 0; };
 std::map<int64_t, Win> wins;
 std::map<int64_t, int64_t> ws_active_win;  // workspace -> its active window (-1 none)
-int64_t active_ws = -1;
+std::map<int64_t, std::string> ws_output;   // workspace -> its screen
+std::map<std::string, int64_t> active_on;   // screen -> the workspace showing on it
 
 void read_win(const json& w) {
     Win& x = wins[w.value("id", int64_t(-1))];
@@ -277,15 +304,28 @@ void read_win(const json& w) {
     if (auto& l = w["layout"]; l.is_object() && l["tile_size"].is_array()) { x.w = l["tile_size"][0]; x.h = l["tile_size"][1]; }
 }
 
-// shortcut: one output; with several, the active workspace of the output under the wallpaper should count.
-bool covered() {
+// Is the workspace showing on a w x h screen covered?
+bool screen_covered(const std::string& out, int w, int h) {
+    auto a = active_on.find(out);
+    if (a == active_on.end()) return false;
+    int64_t ws = a->second;
     if (theme.live_pause == "any") {
-        for (auto& [id, w] : wins) if (w.ws == active_ws) return true;
+        for (auto& [id, x] : wins) if (x.ws == ws) return true;
         return false;
     }
-    if (theme.live_pause != "maximized" || !ws_active_win.count(active_ws)) return false;
-    auto it = wins.find(ws_active_win[active_ws]);
-    return it != wins.end() && it->second.ws == active_ws && it->second.w >= cfg.cover * W && it->second.h >= cfg.cover * H;
+    if (theme.live_pause != "maximized" || !ws_active_win.count(ws)) return false;
+    auto it = wins.find(ws_active_win[ws]);
+    return it != wins.end() && it->second.ws == ws && it->second.w >= cfg.cover * w && it->second.h >= cfg.cover * h;
+}
+
+bool covered() {  // the one player pauses only when no screen shows it
+    bool any = false;
+    for (auto& s : screens) {
+        if (!s.configured) continue;
+        if (!screen_covered(s.info.name, s.w, s.h)) return false;
+        any = true;
+    }
+    return any;
 }
 
 void niri_event(const std::string& line) {
@@ -295,12 +335,15 @@ void niri_event(const std::string& line) {
     const json& v = e.begin().value();
     if (kind == "WorkspacesChanged") {
         ws_active_win.clear();
+        ws_output.clear();
+        active_on.clear();
         for (auto& w : v["workspaces"]) {
             int64_t id = w["id"];
             ws_active_win[id] = w["active_window_id"].is_number() ? w["active_window_id"].get<int64_t>() : -1;
-            if (w.value("is_active", false)) active_ws = id;
+            ws_output[id] = w["output"].is_string() ? w["output"].get<std::string>() : "";
+            if (w.value("is_active", false)) active_on[ws_output[id]] = id;
         }
-    } else if (kind == "WorkspaceActivated") active_ws = v["id"];
+    } else if (kind == "WorkspaceActivated") active_on[ws_output[v["id"].get<int64_t>()]] = v["id"];
     else if (kind == "WorkspaceActiveWindowChanged") ws_active_win[v["workspace_id"]] = v["active_window_id"].is_number() ? v["active_window_id"].get<int64_t>() : -1;
     else if (kind == "WindowsChanged") { wins.clear(); for (auto& w : v["windows"]) read_win(w); }
     else if (kind == "WindowOpenedOrChanged") read_win(v["window"]);
@@ -355,33 +398,45 @@ int64_t mono_ms() {
 
 void rgbf(uint32_t c, float* f) { f[0] = (c >> 16 & 255) / 255.0f; f[1] = (c >> 8 & 255) / 255.0f; f[2] = (c & 255) / 255.0f; }
 
+// The frame on every screen that showed the last one (a hidden screen's stays pending until it shows again).
 void render() {
     want_render = false;
-    if (resized) { wl_egl_window_resize(ewin, W, H, 0, 0); resized = false; }
+    double dt = 0;
     if (scene_on) {
         int64_t now = mono_ms();
-        double dt = std::min((now - scene_last) / 1000.0, 0.1);  // after a pause: no jump
+        dt = std::min((now - scene_last) / 1000.0, 0.1);  // after a pause: no jump
         scene_last = now;
         scene_in.t = (now - scene_t0) / 1000.0;
         rgbf(pal.accent, scene_in.accent);
         rgbf(pal.background, scene_in.bg);
-        scene.draw(W, H, scene_in, dt);
-    } else {
-        mpv_opengl_fbo fbo{0, W, H, 0};
-        int flip = 1;
-        mpv_render_param p[] = {{MPV_RENDER_PARAM_OPENGL_FBO, &fbo}, {MPV_RENDER_PARAM_FLIP_Y, &flip}, {MPV_RENDER_PARAM_INVALID, nullptr}};
-        mpv_render_context_render_p(rctx, p);
     }
-    static const wl_callback_listener frame_lis = {.done = [](void*, wl_callback* cb, uint32_t) {
+    static const wl_callback_listener frame_lis = {.done = [](void* d, wl_callback* cb, uint32_t) {
         wl_callback_destroy(cb);
+        for (auto& s : screens) if (&s == d) s.pending = false;  // it may be gone meanwhile
         frame_pending = false;
         arm_hidden(false);
         set_pause(P_HIDDEN, false);
     }};
-    wl_callback_add_listener(wl_surface_frame(surf), &frame_lis, nullptr);
-    frame_pending = true;
+    bool drew = false;
+    for (auto& s : screens) {
+        if (s.pending || s.esurf == EGL_NO_SURFACE) continue;
+        if (s.resized) { wl_egl_window_resize(s.ewin, s.w, s.h, 0, 0); s.resized = false; }
+        eglMakeCurrent(edpy, s.esurf, s.esurf, ectx);
+        if (scene_on) scene.draw(s.w, s.h, scene_in, drew ? 0 : dt);  // time moves once per frame
+        else {
+            mpv_opengl_fbo fbo{0, s.w, s.h, 0};
+            int flip = 1;
+            mpv_render_param p[] = {{MPV_RENDER_PARAM_OPENGL_FBO, &fbo}, {MPV_RENDER_PARAM_FLIP_Y, &flip}, {MPV_RENDER_PARAM_INVALID, nullptr}};
+            mpv_render_context_render_p(rctx, p);
+        }
+        wl_callback_add_listener(wl_surface_frame(s.surf), &frame_lis, &s);
+        s.pending = true;
+        eglSwapBuffers(edpy, s.esurf);
+        drew = true;
+    }
+    frame_pending = std::all_of(screens.begin(), screens.end(), [](const Screen& s) { return s.pending || s.esurf == EGL_NO_SURFACE; });
+    if (!drew) return;
     arm_hidden(true);
-    eglSwapBuffers(edpy, esurf);
     if (rctx) mpv_render_context_report_swap_p(rctx);
 }
 
@@ -451,6 +506,8 @@ bool player_start() {
 std::string convert_if_big(const std::string& file, int sfd) {
     if (is_scene(file)) return file;
     VideoInfo v = video_info(file);
+    int refresh_hz = 0;  // the fastest screen's
+    for (auto& s : screens) refresh_hz = std::max(refresh_hz, (s.info.refresh_mhz + 500) / 1000);
     bool too_fast = refresh_hz > 0 && v.fps > refresh_hz + 0.5;
     if (!too_fast && v.w <= cfg.convert_over * W && v.h <= cfg.convert_over * H) return file;
     fs::path src = file, out = src.parent_path() / (src.stem().string() + ".mp4");
@@ -522,24 +579,29 @@ int play_main(const std::string& file, bool asleep) {
     wl_registry_add_listener(wl_display_get_registry(dpy), &reg_lis, nullptr);
     wl_display_roundtrip(dpy);
     if (!comp || !lsh) return 1;
-    surf = wl_compositor_create_surface(comp);
-    auto* ls = zwlr_layer_shell_v1_get_layer_surface(lsh, surf, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND, "nlive");
-    zwlr_layer_surface_v1_set_anchor(ls, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
-        ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
-    zwlr_layer_surface_v1_set_exclusive_zone(ls, -1);
-    zwlr_layer_surface_v1_add_listener(ls, &lsurf_lis, nullptr);
-    if (!is_scene(file)) {
-        wl_region* empty = wl_compositor_create_region(comp);
-        wl_surface_set_input_region(surf, empty);  // clicks on the desktop go to nwall as before
-        wl_region_destroy(empty);
+    for (auto& s : screens) {
+        s.surf = wl_compositor_create_surface(comp);
+        s.ls = zwlr_layer_shell_v1_get_layer_surface(lsh, s.surf, s.info.out, ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND, "nlive");
+        zwlr_layer_surface_v1_set_anchor(s.ls, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
+            ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+        zwlr_layer_surface_v1_set_exclusive_zone(s.ls, -1);
+        zwlr_layer_surface_v1_add_listener(s.ls, &lsurf_lis, &s);
+        if (!is_scene(file)) {
+            wl_region* empty = wl_compositor_create_region(comp);
+            wl_surface_set_input_region(s.surf, empty);  // clicks on the desktop go to nwall as before
+            wl_region_destroy(empty);
+        }
+        wl_surface_commit(s.surf);
     }
-    wl_surface_commit(surf);
-    while (!configured && wl_display_dispatch(dpy) >= 0) {}
-    wl_region* opaque = wl_compositor_create_region(comp);
-    wl_region_add(opaque, 0, 0, W, H);
-    wl_surface_set_opaque_region(surf, opaque);  // niri can skip drawing the still wallpaper underneath
-    wl_region_destroy(opaque);
-    resized = false;
+    auto unconfigured = [] { return std::any_of(screens.begin(), screens.end(), [](const Screen& s) { return !s.configured; }); };
+    while (running && unconfigured() && wl_display_dispatch(dpy) >= 0) {}
+    if (!running) return 0;
+    for (auto& s : screens) {
+        wl_region* opaque = wl_compositor_create_region(comp);
+        wl_region_add(opaque, 0, 0, s.w, s.h);
+        wl_surface_set_opaque_region(s.surf, opaque);  // niri can skip drawing the still wallpaper underneath
+        wl_region_destroy(opaque);
+    }
     wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     sleep_fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
     hidden_fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
@@ -646,9 +708,12 @@ int scene_poster(const std::string& name, const std::string& out) {
 }
 
 void selftest() {
-    W = 1920; H = 1080;
+    Screen& lap = screens.emplace_back();
+    lap.info.name = "eDP-1";
+    lap.w = 1920; lap.h = 1080; lap.configured = true;
     auto ev = [](const char* s) { niri_event(s); };
-    ev(R"({"WorkspacesChanged":{"workspaces":[{"id":1,"is_active":true,"active_window_id":2},{"id":3,"is_active":false,"active_window_id":null}]}})");
+    ev(R"({"WorkspacesChanged":{"workspaces":[{"id":1,"output":"eDP-1","is_active":true,"active_window_id":2},{"id":3,"output":"eDP-1","is_active":false,"active_window_id":null},)"
+       R"({"id":7,"output":"HDMI-A-1","is_active":true,"active_window_id":null}]}})");
     ev(R"({"WindowsChanged":{"windows":[{"id":2,"workspace_id":1,"layout":{"tile_size":[960.0,1043.0]}}]}})");
     theme.live_pause = "maximized";
     assert(!covered());  // half-width column
@@ -663,6 +728,15 @@ void selftest() {
     assert(covered());
     ev(R"({"WindowClosed":{"id":5}})");
     assert(!covered());
+    ev(R"({"WindowOpenedOrChanged":{"window":{"id":5,"workspace_id":3,"layout":{"tile_size":[400.0,300.0]}}}})");
+    Screen& ext = screens.emplace_back();  // a second screen with an empty workspace: the video still shows there
+    ext.info.name = "HDMI-A-1";
+    ext.w = 2560; ext.h = 1440; ext.configured = true;
+    assert(!covered());
+    ev(R"({"WindowOpenedOrChanged":{"window":{"id":8,"workspace_id":7,"layout":{"tile_size":[300.0,200.0]}}}})");
+    assert(covered());  // both covered
+    ev(R"({"WorkspaceActivated":{"id":1,"focused":true}})");  // the laptop back on workspace 1: its window 2 still counts
+    assert(covered());
     ev("not json");
     puts("selftest ok");
 }
