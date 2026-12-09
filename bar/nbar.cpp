@@ -179,6 +179,7 @@ struct Config {
     int hit_slop = 3;        // extra clickable px around items
     // popups
     int popup_offset = 6;    // gap between bar and popup
+    int screen_margin = 12;  // a short screen: popups and the tools panel shrink to keep this much free
     int popup_pad = 14;
     int popup_radius = 12;
     int music_w = 340;
@@ -284,7 +285,11 @@ struct Config {
     int break_done_ms = 2000, break_fade_ms = 600;  // "Break done" stays this long, fading out at the end
     int flash_ms = 150;              // sound off: the screen flashes twice, this long each way
     double flash_alpha = 0.55, break_ring_r = 130, break_ring_w = 3, break_chip_alpha = 0.16, break_label_spacing = 3;  // ring px; label letter spacing pt
-    int break_bottom = 64;           // full screen: End early and today's count sit this far above the bottom
+    // full screen: one centred column sized to the screen. It is designed for a screen break_ref_h tall (logical);
+    // others scale it by their shorter side within k_min..k_max (a portrait screen wraps the tip instead), and it
+    // never takes more than break_fill of the height. break_lift: the column sits this share above centre.
+    double break_ref_h = 860, break_k_min = 0.55, break_k_max = 1.7, break_fill = 0.82, break_lift = 0.03;
+    double break_tip_slack = 1.12;   // a wrapped tip: each line about the same length, this much room for word ends
     std::string locker = "nlock";  // no break alert while it runs (the overlay layer would cover the lock screen)
     int64_t break_max_step_ms = 120000;  // a longer gap between steps (suspend, shutdown, no bar) is time away, not use
     int64_t break_save_ms = 60000;       // the break clock goes to disk this often (and at every break, skip, snooze, exit)
@@ -528,6 +533,7 @@ struct Bar {
 };
 std::list<Bar> bars;  // a list: listeners keep pointers into it
 Bar* popup_bar;       // the bar the open popup hangs off
+Bar* panel_bar;       // the screen the side panel is on
 
 Bar* bar_of(wl_surface* s) {
     for (auto& b : bars) if (s && b.surf == s) return &b;
@@ -557,6 +563,7 @@ xdg_popup* ppop;
 Pop pop = P_NONE;
 int PW, PH;    // popup, logical
 int PBW, PBH;  // popup buffer in pixels
+double PS = 1;  // popup scale: S, less when the popup would not fit the screen below the bar
 bool pconfigured, pdirty;
 // game overlay surface
 wl_surface* vsurf;
@@ -3486,7 +3493,7 @@ void draw_wifi(cairo_t* cr, PangoLayout* L) {
 }
 
 void paint_popup(cairo_t* cr) {
-    cairo_scale(cr, S, S);
+    cairo_scale(cr, PS, PS);
     cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
     cairo_set_source_rgba(cr, 0, 0, 0, 0);
     cairo_paint(cr);
@@ -3553,7 +3560,7 @@ void draw_popup() {
     cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, PBW, PBH, PBW * 4);
     cairo_t* cr = cairo_create(cs);
     double v = anim_v(popup_t0, cfg.pop_anim_ms);  // drops into place from just above
-    paint_faded(cr, v, 0, -(1 - v) * cfg.pop_rise_px * S, [](cairo_t* c) { paint_popup(c); });
+    paint_faded(cr, v, 0, -(1 - v) * cfg.pop_rise_px * PS, [](cairo_t* c) { paint_popup(c); });
     cairo_destroy(cr);
     cairo_surface_destroy(cs);
     if (anim_on(popup_t0, cfg.pop_anim_ms)) frame_sets(psurf, &pdirty);
@@ -3574,8 +3581,8 @@ const xdg_surface_listener pxs_lis = {
 
 const xdg_popup_listener ppop_lis = {
     .configure = [](void*, xdg_popup*, int32_t, int32_t, int32_t w, int32_t h) {
-        if (w > 0) { PBW = w; PW = int(w / S); }
-        if (h > 0) { PBH = h; PH = int(h / S); }
+        if (w > 0) { PBW = w; PW = int(w / PS); }
+        if (h > 0) { PBH = h; PH = int(h / PS); }
     },
     .popup_done = [](void*, xdg_popup*) { close_popup(); },
     .repositioned = [](void*, xdg_popup*, uint32_t) {},
@@ -3604,12 +3611,25 @@ xdg_positioner* popup_positioner() {
 }
 
 // The audio popup grows / shrinks with its lists (xdg_popup.reposition, xdg-shell v3).
+// The popup's scale and buffer for its PW x PH: S, or less so it fits its screen (below the bar, or beside the panel).
+void popup_fit() {
+    Bar* b = popup_from_panel ? panel_bar : popup_bar;
+    PS = S;
+    if (b && b->info.h > 0) {
+        double room = double(b->info.h) / b->info.scale - 2 * cfg.screen_margin * S;
+        if (!popup_from_panel) room -= (cfg.bar_top[style] + cfg.bar_h[style] + cfg.popup_offset) * S;
+        PS = std::max(0.1, std::min(S, room / PH));
+    }
+    PBW = int(PW * PS);
+    PBH = int(PH * PS);
+}
+
 void popup_resize() {
     if ((pop != P_AUDIO && pop != P_DISK && pop != P_TRAY && pop != P_TIMER) || !ppop || xdg_popup_get_version(ppop) < XDG_POPUP_REPOSITION_SINCE_VERSION) { dirty = true; return; }
     int h = popup_height(pop);
     if (h == PH) { dirty = true; return; }
     PH = h;
-    PBH = int(PH * S);
+    popup_fit();
     xdg_positioner* p = popup_positioner();
     xdg_popup_reposition(ppop, p, ++reposition_token);
     xdg_positioner_destroy(p);
@@ -3635,8 +3655,7 @@ void open_popup(Pop kind, const Hit& h, uint32_t serial, bool from_panel = false
     if (kind == P_TIMER && timer_active(tmr)) timer_tab = cd_active(tmr) ? 1 : 0;  // opens on what is running
     PH = popup_height(kind);
     popup_t0 = mono_ms();
-    PBW = int(PW * S);
-    PBH = int(PH * S);
+    popup_fit();
     psurf = wl_compositor_create_surface(comp);
     pxs = xdg_wm_base_get_xdg_surface(wm, psurf);
     xdg_surface_add_listener(pxs, &pxs_lis, nullptr);
@@ -3775,7 +3794,7 @@ void panel_open_now(wl_output* where) {  // where: the screen it opens on
     panel_t0 = mono_ms();
     panel_scroll = 0;
     nsurf = wl_compositor_create_surface(comp);
-    Bar* on = bar_on(where);
+    Bar* on = panel_bar = bar_on(where);
     nlsurf = zwlr_layer_shell_v1_get_layer_surface(lsh, nsurf, on ? on->info.out : nullptr, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "nbar-panel");
     zwlr_layer_surface_v1_set_anchor(nlsurf, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM);
     zwlr_layer_surface_v1_set_size(nlsurf, int(panel_width(on ? on->BW : 0) * S), 0);
@@ -4660,6 +4679,7 @@ wl_surface* tsurf;
 zwlr_layer_surface_v1* tlsurf;
 Buf tbufs[2];
 int TW, TH, TBW, TBH;
+double TS = 1;  // the tools panel's scale: S, less when its rows would not fit the screen's height
 bool tconfigured, tdirty, tools_open;
 int64_t tools_t0;
 pa_time_event* tools_timer;
@@ -4729,10 +4749,16 @@ void tools_close_later() {
     });
 }
 
+double draw_tools(cairo_t* cr, double W, double H);
 const zwlr_layer_surface_v1_listener tlsurf_lis = {
     .configure = [](void*, zwlr_layer_surface_v1* s, uint32_t serial, uint32_t w, uint32_t h) {
         zwlr_layer_surface_v1_ack_configure(s, serial);
-        TBW = w; TBH = h; TW = int(w / S); TH = int(h / S); tconfigured = tdirty = true;
+        static cairo_surface_t* m = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1, 1);  // measure the rows
+        cairo_t* mc = cairo_create(m);
+        double need = draw_tools(mc, cfg.tools_w, 1e5);
+        cairo_destroy(mc);
+        TS = std::max(0.1, std::min(S, h / need));
+        TBW = w; TBH = h; TW = int(w / TS); TH = int(h / TS); tconfigured = tdirty = true;
     },
     .closed = [](void*, zwlr_layer_surface_v1*) { tools_destroy(); },
 };
@@ -4762,7 +4788,7 @@ void tools_open_now(wl_output* where) {  // where: the screen it opens on
 }
 
 // The panel's content in logical units; also used by --preview-tools.
-void draw_tools(cairo_t* cr, double W, double H) {
+double draw_tools(cairo_t* cr, double W, double H) {  // returns where the content ends
     PangoLayout* L = pango_cairo_create_layout(cr);
     auto text = [&](const std::string& m, double pt, bool bold, double x, double cy, uint32_t c, int align = 0) {
         set_font(L, pt, bold);
@@ -4805,6 +4831,7 @@ void draw_tools(cairo_t* cr, double W, double H) {
     else section(txt.tools_rec, {tools_shows(tools_items[3]) ? 3 : 4});  // the stop row, while either is shown
     section(txt.tools_files, {5, 6});
     g_object_unref(L);
+    return y - cfg.tile_gap + p;
 }
 
 void draw_tools_surface() {
@@ -4819,7 +4846,7 @@ void draw_tools_surface() {
     cairo_set_source_rgba(cr, 0, 0, 0, 0);
     cairo_paint(cr);
     cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
-    cairo_scale(cr, S, S);
+    cairo_scale(cr, TS, TS);
     double v = tools_v();
     paint_faded(cr, v, -(1 - v) * cfg.panel_slide_px, 0, [](cairo_t* c) { draw_tools(c, TW, TH); });  // glides in from the left
     cairo_destroy(cr);
@@ -4864,9 +4891,12 @@ void edge_update() {  // follow theme tools.left_edge, on every screen whose lef
     }
 }
 
+bool break_mirror_click(wl_surface* s);
+double scale_of(wl_surface* s) { return s && s == psurf ? PS : s && s == tsurf ? TS : S; }  // a surface's drawing scale
+
 const wl_pointer_listener ptr_lis = {
     .enter = [](void*, wl_pointer*, uint32_t, wl_surface* s, wl_fixed_t x, wl_fixed_t y) {
-        ptr_surf = s; px = wl_fixed_to_double(x) / S; py = wl_fixed_to_double(y) / S;
+        ptr_surf = s; px = wl_fixed_to_double(x) / scale_of(s); py = wl_fixed_to_double(y) / scale_of(s);
         for (auto& b : bars) {  // a screen's hot corner / left edge opens the panel on that screen
             if (s && s == b.csurf && !game) panel_open_now(b.info.out);
             if (s && s == b.esurf && !game && edge_hit(mono_ms())) tools_open_now(b.info.out);
@@ -4881,7 +4911,7 @@ const wl_pointer_listener ptr_lis = {
         if (s && s == tsurf && tools_pending < 0) tools_close_later();
     },
     .motion = [](void*, wl_pointer*, uint32_t, wl_fixed_t x, wl_fixed_t y) {
-        px = wl_fixed_to_double(x) / S; py = wl_fixed_to_double(y) / S;
+        px = wl_fixed_to_double(x) / scale_of(ptr_surf); py = wl_fixed_to_double(y) / scale_of(ptr_surf);
         if (seeking) seek_update(px);  // drag the progress bar
         vol_drag(px);                  // or a volume slider
         if (ptr_surf && ptr_surf == nsurf) panel_drag(px);
@@ -4899,6 +4929,7 @@ const wl_pointer_listener ptr_lis = {
         else if (ptr_surf == psurf) popup_click();
         else if (ptr_surf == bsurf) break_click();
         else if (Bar* b = bar_of(ptr_surf)) bar_click(*b, button, serial);
+        else break_mirror_click(ptr_surf);  // the break page on another screen
     },
     .axis = [](void*, wl_pointer*, uint32_t, uint32_t axis, wl_fixed_t v) {
         if (axis != WL_POINTER_AXIS_VERTICAL_SCROLL) return;
@@ -4969,6 +5000,7 @@ const wl_registry_listener reg_lis = {
                 if (!hidden) create_surface();
                 corner_update();
                 edge_update();
+                sync_niri_theme();  // another monitor on a port: its place from its size, not the old one's mode
             };
             bind_output(b.info, r, name, ver);
         } else if (i == zwlr_screencopy_manager_v1_interface.name) {
@@ -4981,6 +5013,7 @@ const wl_registry_listener reg_lis = {
     .global_remove = [](void*, wl_registry*, uint32_t name) {  // a screen went: its bar, corner and edge go with it
         for (auto it = bars.begin(); it != bars.end(); ++it) {
             if (it->info.id != name) continue;
+            if (panel_bar == &*it) panel_bar = nullptr;
             bar_destroy(*it);
             corner_drop(*it);
             edge_drop(*it);
@@ -5069,11 +5102,18 @@ const zwlr_layer_surface_v1_listener olsurf_lis = {
 };
 
 // ── sheets: one plain full-screen colour per screen (the flash; the other screens during a full-screen break) ──
+struct BHit { double x0, y0, x1, y1; bool snooze; };  // a break button; snooze: the accent one (Start, 15 more min, +5 min)
 struct Sheets {
-    struct One { wl_surface* surf; zwlr_layer_surface_v1* ls; Buf bufs[2]; uint32_t w = 0, h = 0; Sheets* set; };
+    struct One { wl_surface* surf; zwlr_layer_surface_v1* ls; Buf bufs[2]; uint32_t w = 0, h = 0; Sheets* set; std::vector<BHit> hits; };
     std::list<One> all;
     uint32_t c = 0;
     double a = 0;
+    void (*painter)(cairo_t*, One&) = nullptr;  // draws the sheet instead of the plain colour (fills o.hits)
+
+    One* find(wl_surface* s) {
+        for (auto& o : all) if (s && o.surf == s) return &o;
+        return nullptr;
+    }
 
     void paint(One& o) {
         if (!o.w) return;
@@ -5082,8 +5122,10 @@ struct Sheets {
         cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, o.w, o.h, o.w * 4);
         cairo_t* cr = cairo_create(cs);
         cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
-        cairo_set_source_rgba(cr, (c >> 16 & 255) / 255.0, (c >> 8 & 255) / 255.0, (c & 255) / 255.0, a);
+        cairo_set_source_rgba(cr, (c >> 16 & 255) / 255.0, (c >> 8 & 255) / 255.0, (c & 255) / 255.0, painter ? 0 : a);
         cairo_paint(cr);
+        cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+        if (painter) painter(cr, o);
         cairo_destroy(cr);
         cairo_surface_destroy(cs);
         wl_surface_attach(o.surf, b->b, 0, 0);
@@ -5141,7 +5183,6 @@ bool bconfigured, bdirty;
 pa_time_event* break_timer;
 std::string alert_app;  // the card shows this app's daily limit instead of a break
 bool alert_timer;       // the card says the countdown ran out
-struct BHit { double x0, y0, x1, y1; bool snooze; };  // snooze: the accent button (Start, 15 more min, +5 min)
 BreakView break_view;  // what the surface shows for breaks
 std::vector<BHit> bhits;
 
@@ -5231,12 +5272,15 @@ void paint_break(cairo_t* cr) {
         g_object_unref(L);
         return;
     }
-    // full screen: a calm page, a thin ring around light digits; "Break done" fades out the same way
+    // full screen: one calm column centred on the screen and sized to it, so every display shows the same page;
+    // "Break done" fades out the same way
     double alpha = cfg.break_full_alpha;
     if (v == BV_DONE) alpha *= std::clamp((breaks.done_until - now) / double(cfg.break_fade_ms), 0.0, 1.0);
     set_rgba(pal.background, alpha);
     cairo_paint(cr);
     if (v == BV_DONE) cairo_push_group(cr);
+    k *= std::clamp(std::min(BKH, BKW) / cfg.break_ref_h, cfg.break_k_min, cfg.break_k_max);
+    auto u = [&] { return k / cfg.break_dim_k; };  // spacing, ring and line grow with the text
     auto centred = [&](const std::string& markup, double pt, bool bold, uint32_t c, double y) {
         set_font(L, pt, bold);
         auto [w, h] = layout(L, markup);
@@ -5244,7 +5288,7 @@ void paint_break(cairo_t* cr) {
         return double(h);
     };
     auto ring = [&](double cx, double cy, double r, double part) {  // track, then the part left in the accent
-        cairo_set_line_width(cr, cfg.break_ring_w);
+        cairo_set_line_width(cr, cfg.break_ring_w * u());
         cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
         cairo_new_path(cr);
         cairo_arc(cr, cx, cy, r, 0, 2 * M_PI);
@@ -5260,16 +5304,21 @@ void paint_break(cairo_t* cr) {
         for (auto& ch : t) ch = char(toupper((unsigned char)ch));
         return "<span letter_spacing=\"" + std::to_string(int(cfg.break_label_spacing * 1024)) + "\">" + esc(t) + "</span>";
     };
-    double cx = BKW / 2.0, cy = BKH / 2.0;
+    double cx = BKW / 2.0;
     if (v == BV_DONE) {
         bhits.push_back({0, 0, double(BKW), double(BKH), false});  // a click anywhere closes it
-        double r = cfg.break_ring_r * 0.5;
+        double g = cfg.break_gap * u(), r = cfg.break_ring_r * 0.5 * u();
+        set_font(L, cfg.popup_pt * k, true);
+        double th = layout(L, esc(txt.break_done)).second;
+        set_font(L, cfg.small_pt * k);
+        double sh = layout(L, esc(txt.break_done_sub)).second;
+        double cy = (BKH - (2 * r + 2 * g + th + g / 2 + sh)) / 2 - BKH * cfg.break_lift + r;
         ring(cx, cy, r, 1);
         set_font(L, cfg.title_pt * k);
         auto [iw, ih] = layout(L, txt.break_done_icon);
         show(cr, L, cx - iw / 2.0, cy - ih / 2.0, pal.accent);
-        double y = cy + r + 2 * cfg.break_gap;
-        y += centred(esc(txt.break_done), cfg.popup_pt * k, true, pal.text, y) + cfg.break_gap / 2;
+        double y = cy + r + 2 * g;
+        y += centred(esc(txt.break_done), cfg.popup_pt * k, true, pal.text, y) + g / 2;
         centred(esc(txt.break_done_sub), cfg.small_pt * k, false, pal.muted, y);
         cairo_pop_group_to_source(cr);
         cairo_paint_with_alpha(cr, alpha / cfg.break_full_alpha);
@@ -5280,39 +5329,82 @@ void paint_break(cairo_t* cr) {
     std::string digits = "<span weight=\"light\">" + fmt_clock(left + 999, false) + "</span>";
     int n = breaks.taken + breaks.skipped;  // a tip that fits the length, a different one each break
     const std::string& tip = theme.break_len >= cfg.break_move_s ? txt.break_tips_body[n % 4] : txt.break_tips_eyes[n % 3];
-    char sb[96];  // today's count at the bottom, End early just above it
+    char sb[96];  // today's count under End early
     snprintf(sb, sizeof sb, txt.break_stats_fmt.c_str(), breaks.taken, breaks.skipped);
-    // A short or narrow screen: the whole page (ring, digits, text, button) shrinks until nothing overlaps.
-    double ring_min = cfg.break_ring_r, r = 0, lh = 0, stats_h = 0;
-    std::pair<int, int> num;
+    // the tip: one line, or centred lines no wider than the screen allows (a portrait screen)
+    double tip_w = BKW - 2.0 * cfg.break_pad, tip_box = tip_w;  // the most room; the width it was laid out in
+    auto tip_layout = [&] {
+        set_font(L, cfg.popup_pt * k);
+        pango_layout_set_ellipsize(L, PANGO_ELLIPSIZE_NONE);
+        pango_layout_set_wrap(L, PANGO_WRAP_WORD);
+        pango_layout_set_alignment(L, PANGO_ALIGN_CENTER);
+        int one = layout(L, esc(tip)).first, lines = int(std::ceil(one / tip_w));  // even lines, no word left alone
+        tip_box = lines > 1 ? std::min(tip_w, one / double(lines) * cfg.break_tip_slack) : tip_w;
+        return layout(L, esc(tip), int(tip_box));
+    };
+    auto tip_done = [&] {  // back to single lines that end in "…"
+        pango_layout_set_alignment(L, PANGO_ALIGN_LEFT);
+        pango_layout_set_ellipsize(L, PANGO_ELLIPSIZE_END);
+    };
+    // top to bottom: label, ring with the countdown, tip, End early, today's count; shrunk if a small screen would
+    // not fit it
+    double g = 0, r = 0, lh = 0, th = 0, sh = 0, col_h = 0;
+    std::pair<int, int> num, end;
     for (int pass = 0; pass < 3; pass++) {
+        g = cfg.break_gap * u();
         set_font(L, cfg.break_count_pt * k * 1.4);
         num = layout(L, digits);
-        r = std::max(ring_min, std::hypot(num.first / 2.0, num.second / 2.0) + 4 * cfg.break_ring_w);  // fits the digits
+        r = std::max(cfg.break_ring_r * u(), std::hypot(num.first / 2.0, num.second / 2.0) + 4 * cfg.break_ring_w * u());
         set_font(L, cfg.small_pt * k);
         lh = layout(L, label(txt.break_full_title)).second;
-        stats_h = layout(L, esc(sb)).second;
+        sh = layout(L, esc(sb)).second;
+        th = tip_layout().second;
+        tip_done();
         set_font(L, cfg.popup_pt * k);
-        auto [tw, th] = layout(L, esc(tip));
-        double below = r + 4 * cfg.break_gap + th + cfg.break_btn_h * k + stats_h;  // the ring's centre to the bottom margin
-        double f = std::min((BKH / 2.0 - cfg.break_bottom) / below, (BKW - 2.0 * cfg.break_pad) / std::max(1, tw));
+        end = layout(L, esc(txt.break_end_early));
+        col_h = lh + 2 * g + 2 * r + 2 * g + th + 2 * g + cfg.break_btn_h * k + g + sh;
+        double f = std::min(BKH * cfg.break_fill / col_h, tip_w / std::max(1.0, 2 * r));  // the ring too must fit across
         if (f >= 1) break;
         k *= f;
-        ring_min *= f;
     }
-    auto [nw, nh] = num;
-    centred(label(txt.break_full_title), cfg.small_pt * k, false, pal.muted, cy - r - 2 * cfg.break_gap - lh);
+    double y = (BKH - col_h) / 2 - BKH * cfg.break_lift;
+    y += centred(label(txt.break_full_title), cfg.small_pt * k, false, pal.muted, y) + 2 * g;
+    double cy = y + r;
     ring(cx, cy, r, double(left) / len);
     set_font(L, cfg.break_count_pt * k * 1.4);
     layout(L, digits);
-    show(cr, L, cx - nw / 2.0, cy - nh / 2.0, pal.text);
-    centred(esc(tip), cfg.popup_pt * k, false, pal.text, cy + r + 2 * cfg.break_gap);
-    double sy = BKH - cfg.break_bottom - stats_h;
-    centred(esc(sb), cfg.small_pt * k, false, pal.muted, sy);
-    set_font(L, cfg.popup_pt * k);
-    auto [ew, eh] = layout(L, esc(txt.break_end_early));
-    button(txt.break_end_early, (BKW + ew) / 2.0 + cfg.break_btn_pad * k, sy - cfg.break_gap - cfg.break_btn_h * k, false);
+    show(cr, L, cx - num.first / 2.0, cy - num.second / 2.0, pal.text);
+    y += 2 * r + 2 * g;
+    tip_layout();
+    show(cr, L, (BKW - tip_box) / 2.0, y, pal.text);
+    tip_done();
+    y += th + 2 * g;
+    button(txt.break_end_early, (BKW + end.first) / 2.0 + cfg.break_btn_pad * k, y, false);
+    y += cfg.break_btn_h * k + g;
+    centred(esc(sb), cfg.small_pt * k, false, pal.muted, y);
     g_object_unref(L);
+}
+
+bool break_mirror_click(wl_surface* s) {  // a click on the break page of another screen
+    Sheets::One* o = break_dim.find(s);
+    if (!o) return false;
+    bhits = o->hits;
+    break_click();
+    return true;
+}
+
+// The break page on another screen, at that screen's size (its clicks work like the main page's).
+void break_mirror(cairo_t* cr, Sheets::One& o) {
+    int w = BKW, h = BKH;
+    std::vector<BHit> keep = bhits;
+    BKW = int(o.w / S);
+    BKH = int(o.h / S);
+    double v = anim_v(break_t0, cfg.card_anim_ms);
+    paint_faded(cr, v, 0, 0, [](cairo_t* c) { paint_break(c); });
+    o.hits = bhits;
+    BKW = w;
+    BKH = h;
+    bhits = keep;
 }
 
 void draw_break() {
@@ -5332,6 +5424,7 @@ void draw_break() {
     wl_surface_damage_buffer(bsurf, 0, 0, BKBW, BKBH);
     wl_surface_commit(bsurf);
     b->busy = true;
+    break_dim.paint_all();  // the other screens' copies
 }
 
 void break_hide() {
@@ -5366,9 +5459,8 @@ void break_show(BreakView v) {
     break_t0 = mono_ms();
     Bar* f = focused_bar();  // the card / page on the screen in use; a full break dims the others too
     blsurf = zwlr_layer_shell_v1_get_layer_surface(lsh, bsurf, f ? f->info.out : nullptr, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "nbar-break");
-    if (v == BV_FULL) {
-        break_dim.c = pal.background;
-        break_dim.a = cfg.break_full_alpha;
+    if (v != BV_PROMPT) {  // full screen: the same page on every other screen
+        break_dim.painter = break_mirror;
         break_dim.show("nbar-break", true, f ? f->info.name : "");
     }
     if (v != BV_PROMPT) {
@@ -6129,6 +6221,17 @@ void selftest() {
         assert(!desk_edge(lap.info, -1) && desk_edge(lap.info, 1) && desk_edge(ext.info, -1) && !desk_edge(ext.info, 1));
         lap.info.y = 1080;  // below it instead: nothing shared sideways
         assert(desk_edge(lap.info, -1) && desk_edge(ext.info, 1));
+        S = 1.26;  // a 700 px popup under the bar: full size on 1080p, shrunk to fit on 720p
+        PW = 367; PH = 555;
+        popup_bar = &lap;
+        popup_fit();
+        assert(PS == S);
+        lap.info.h = 720;
+        popup_fit();
+        double room = 720 - 2 * cfg.screen_margin * S - (cfg.bar_top[style] + cfg.bar_h[style] + cfg.popup_offset) * S;
+        assert(PS < S && PBH <= room + 1 && PBW == int(PW * PS));
+        popup_bar = nullptr;
+        S = 1;
         bars.clear();
     }
     Usage u;
@@ -6263,7 +6366,7 @@ void selftest() {
 void preview(const std::string& dir) {
     load_theme();
     fit_sizes();
-    S = ui_scale("bar");
+    S = PS = TS = ui_scale("bar");  // popups and tools at full size (they shrink only on a short screen)
     auto [sw, sh] = preview_screen();  // pixels: $NIRI_DOTS_PREVIEW_SCREEN, else the focused screen
     if (json o = json::parse(niri_call("\"FocusedOutput\""), nullptr, false);
         !getenv("NIRI_DOTS_PREVIEW_SCREEN") && o.is_object() && o.contains("Ok") && o["Ok"]["FocusedOutput"].is_object()) {

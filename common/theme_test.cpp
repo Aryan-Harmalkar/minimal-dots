@@ -14,6 +14,10 @@ int main() {
     assert(std::abs(fit_scale(1.0, 860, 600, 800, 600, 24) - 752.0 / 860) < 1e-9);    // a narrow screen: width decides
     assert(std::abs(fit_scale(1.2, 860, 700, 1366, 768, 24) - 720.0 / 700) < 1e-9);  // a short screen: height decides
     assert(fit_scale(1.2, 860, 600, 0, 0, 24) == 1.2);                          // outside niri: unchanged
+    assert(place_beside("-1920,0", 1920, 1080, 1366, 768) == "-1366,0");    // a smaller monitor on the left port
+    assert(place_beside("1920,0", 1920, 1080, 2560, 1440) == "1920,0" && place_beside("0,-1080", 1920, 1080, 2560, 1440) == "0,-1440");
+    assert(place_beside("-1920,200", 1920, 1080, 1366, 768) == "-1366,200");  // its offset along the side is kept
+    assert(place_beside("-1920,0", 0, 0, 1366, 768) == "-1920,0");            // sizes unknown: as saved
     assert(fit_top(216, 540, 1080, 24) == 216 && fit_top(216, 588, 768, 24) == 156 && fit_top(216, 760, 768, 24) == 24);
     std::filesystem::create_directories(d + "/niri-dots");
     { std::ofstream f(theme_path()); f << "# comment\naccent = #bb9af7   # purple\nscale = 1.25\nscale.bar = 1.2\nscale.lock = 9\nwarn = nonsense\nfont = Inter\nbar.style = minimal\n"; }

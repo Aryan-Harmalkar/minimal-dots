@@ -14,6 +14,7 @@
 #include "font.hpp"
 #include "image.hpp"
 #include "theme.hpp"
+#include "preview.hpp"
 #include "battery.hpp"
 #include "kbd.hpp"
 #include "wellbeing.hpp"
@@ -1695,22 +1696,24 @@ bool configured;
 
 Buf bufs[2];
 
-// The window in surface pixels: cfg.win_w × win_h at scale S, no bigger than the focused screen allows.
+// The screen the window opened on (niri's focused one then), logical; 0 = unknown.
+int screen_w, screen_h;
+
+// The ui scale there: the theme's, or less so the full width fits (the pages are laid out for it); a short screen
+// keeps the scale and scrolls instead.
+double settings_scale(double s, int sw) { return sw > 0 ? std::min(s, double(sw - 2 * cfg.screen_margin) / cfg.win_w) : s; }
+
+// The window in surface pixels: cfg.win_w × win_h at scale S, no taller than the screen allows.
 std::pair<int, int> window_px() {
     int w = int(cfg.win_w * S), h = int(cfg.win_h * S);
-    json f = niri("FocusedOutput");
-    if (f.is_object() && f.contains("Ok") && f["Ok"].is_object() && f["Ok"]["FocusedOutput"].is_object()) {
-        auto& lg = f["Ok"]["FocusedOutput"]["logical"];
-        if (lg.is_object()) {
-            w = std::min(w, int(lg.value("width", w)) - 2 * cfg.screen_margin);
-            h = std::min(h, int(lg.value("height", h)) - 2 * cfg.screen_margin);
-        }
-    }
+    if (screen_h > 0) h = std::min(h, screen_h - 2 * cfg.screen_margin);
     return {w, h};
 }
 
 void resize() {  // the window's own scale may have changed
-    double s = ui_scale("settings");
+    static bool asked;
+    if (!asked) { asked = true; std::tie(screen_w, screen_h) = focused_screen(); }
+    double s = settings_scale(ui_scale("settings"), screen_w);
     if (s == S && configured) return;
     S = s;
     auto [w, h] = window_px();
@@ -2119,9 +2122,12 @@ void preview(const std::string& dir) {
     read_notifications();
     read_tray_apps();
     niri_version = "preview";
+    auto [psw, psh] = preview_screen();  // on a small screen: as resize() and window_px() do
+    S = settings_scale(S, psw);
+    int ww = cfg.win_w, wh = std::min(cfg.win_h, int((psh - 2 * cfg.screen_margin) / S));
     auto shot = [&](const std::string& name) {
-        W = cfg.win_w;
-        H = cfg.win_h;
+        W = ww;
+        H = wh;
         for (int pass = 0; pass < 2; pass++) {  // the first pass measures the page, the second draws all of it
             cairo_surface_t* cs = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, int(W * S), int(H * S));
             cr = cairo_create(cs);
@@ -2129,7 +2135,7 @@ void preview(const std::string& dir) {
             cairo_destroy(cr);
             if (pass) cairo_surface_write_to_png(cs, (dir + "/" + name + ".png").c_str());
             cairo_surface_destroy(cs);
-            H = std::max(cfg.win_h, int(content_h + cfg.pad));
+            H = std::max(wh, int(content_h + cfg.pad));
         }
     };
     for (int p = 0; p < PAGE_COUNT; p++) {

@@ -491,6 +491,19 @@ inline std::map<std::string, std::string> saver_modes() {
     return out;
 }
 
+// A screen saved beside the main one (the one at 0,0, aw x ah) keeps its side and its offset along that side, but
+// takes its distance from today's sizes (w x h): another monitor on the same port lands right next to it.
+inline std::string place_beside(const std::string& saved, int aw, int ah, int w, int h) {
+    size_t c = saved.find(',');
+    if (c == std::string::npos || aw <= 0 || ah <= 0 || w <= 0 || h <= 0) return saved;
+    int x = atoi(saved.c_str()), y = atoi(saved.c_str() + c + 1);
+    if (x < 0) x = -w;
+    else if (x > 0) x = aw;
+    else if (y < 0) y = -h;
+    else if (y > 0) y = ah;
+    return std::to_string(x) + "," + std::to_string(y);
+}
+
 inline bool write_niri_theme(bool* changed = nullptr) {
     std::string path = niri_theme_path(), tmp = path + ".tmp";
     std::error_code ec;
@@ -506,15 +519,36 @@ inline bool write_niri_theme(bool* changed = nullptr) {
         auto low = saver_does("refresh") ? saver_modes() : std::map<std::string, std::string>{};
         for (auto& [name, mode] : low)  // saver on a screen never set in Display: its own block
             if (!theme.outputs.count(name)) o << "output \"" << name << "\" {\n    mode \"" << mode << "\"\n}\n";
+        // the screens connected now: today's logical sizes and modes (settings are kept per port, monitors change)
+        nlohmann::json now = nlohmann::json::parse(niri_call("\"Outputs\""), nullptr, false);
+        const nlohmann::json* outs = now.is_object() && now.contains("Ok") && now["Ok"].is_object() && now["Ok"].contains("Outputs") ? &now["Ok"]["Outputs"] : nullptr;
+        auto size_of = [&](const std::string& n) -> std::pair<int, int> {
+            if (!outs || !outs->contains(n) || !(*outs)[n]["logical"].is_object()) return {0, 0};
+            auto& lg = (*outs)[n]["logical"];
+            return {lg.value("width", 0), lg.value("height", 0)};
+        };
+        auto has_mode = [&](const std::string& n, const std::string& mode) {  // unknown: keep the saved mode
+            if (!outs || !outs->contains(n) || !(*outs)[n]["modes"].is_array()) return true;
+            for (auto& m : (*outs)[n]["modes"]) {
+                char b[48];
+                snprintf(b, sizeof b, "%dx%d@%.3f", m.value("width", 0), m.value("height", 0), m.value("refresh_rate", 0) / 1000.0);
+                if (mode == b) return true;
+            }
+            return false;
+        };
+        std::pair<int, int> main_size{0, 0};
+        for (auto& [name, op] : theme.outputs) if (op.position == "0,0") main_size = size_of(name);
         for (auto& [name, op] : theme.outputs) {  // displays (set in nsettings > Display)
             o << "output \"" << name << "\" {\n";
             if (!op.enabled) o << "    off\n";
             if (low.count(name)) o << "    mode \"" << low[name] << "\"\n";  // battery saver: your mode is kept in theme.conf
-            else if (!op.mode.empty()) o << "    mode \"" << op.mode << "\"\n";
+            else if (!op.mode.empty() && has_mode(name, op.mode)) o << "    mode \"" << op.mode << "\"\n";  // another monitor: its own
             if (op.scale > 0) o << "    scale " << op.scale << "\n";
             o << "    variable-refresh-rate" << (op.vrr ? "" : " on-demand=true") << "\n";
-            if (size_t c = op.position.find(','); c != std::string::npos)
-                o << "    position x=" << atoi(op.position.c_str()) << " y=" << atoi(op.position.c_str() + c + 1) << "\n";
+            auto [w, h] = size_of(name);
+            std::string pos = op.position == "0,0" ? op.position : place_beside(op.position, main_size.first, main_size.second, w, h);
+            if (size_t c = pos.find(','); c != std::string::npos)
+                o << "    position x=" << atoi(pos.c_str()) << " y=" << atoi(pos.c_str() + c + 1) << "\n";
             o << "}\n";
         }
     }

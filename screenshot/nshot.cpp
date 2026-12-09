@@ -71,6 +71,7 @@ struct Config {
     int border_w = 2;        // selection outline
     int min_drag = 4;        // smaller drags count as a click (= full screen)
     int hint_top = 24, hint_pad = 16, hint_h = 36, label_gap = 8, label_pad = 8, label_h = 24;
+    int screen_margin = 12;  // a pill wider than the screen less this on each side shrinks to fit
     // OCR
     std::string ocr_lang = "eng";
     int ocr_scale = 2, ocr_dpi = 192;  // screen text is ~96 dpi; doubling helps tesseract a lot
@@ -390,7 +391,14 @@ void pill(cairo_t* cr, PangoLayout* L, double cx, double y, double h, double pad
     pango_layout_set_text(L, text.c_str(), -1);
     int tw, th;
     pango_layout_get_pixel_size(L, &tw, &th);
-    double w = tw + 2 * pad, x = std::clamp(cx - w / 2, 0.0, double(W) - w);
+    double room = W - 2.0 * cfg.screen_margin * S;
+    if (tw + 2 * pad > room) {  // a narrow screen: the whole pill smaller, never cut off
+        double k = room / (tw + 2 * pad);
+        h *= k; pad *= k; pt *= k;
+        set_font(L, pt);
+        pango_layout_get_pixel_size(L, &tw, &th);
+    }
+    double w = tw + 2 * pad, x = std::clamp(cx - w / 2, 0.0, std::max(0.0, double(W) - w));
     round_rect(cr, x, y, w, h, h / 2);
     rgb(cr, pal.surface);
     cairo_fill(cr);

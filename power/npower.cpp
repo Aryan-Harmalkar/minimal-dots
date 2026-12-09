@@ -52,6 +52,7 @@ struct Config {
     int btn = 96, gap = 28;            // button diameter, least space between buttons
     int label_space = 24;              // least space between two labels; the gap grows to keep it
     int label_gap = 12, key_gap = 2, confirm_gap = 28;
+    int row_gap = 32, screen_margin = 24;  // a narrow screen: the buttons wrap into even rows this far apart
     double sel_alpha = 0.22;           // the selected button: accent at this opacity
     double dim = 0.72;                 // background darkening (labels must stay readable on bright wallpapers)
     int confirm_s = 4;                 // seconds a dangerous action stays armed
@@ -160,12 +161,25 @@ int BW, BH;
 
 Buf bufs[2];
 
-double row_x0() { return (W - (ACTION_COUNT * cfg.btn + (ACTION_COUNT - 1) * gap)) / 2.0; }
-double row_y0() { return (H - cfg.btn) / 2.0; }
+// One row when it fits the screen's width, else as few even rows as fit (6: 3 + 3, then 2 + 2 + 2 …).
+int per_row() {
+    int fit = std::max(1, int((W - 2 * cfg.screen_margin + gap) / (cfg.btn + gap)));
+    int rows = (ACTION_COUNT + fit - 1) / fit;
+    return (ACTION_COUNT + rows - 1) / rows;
+}
+double row_pitch() { return cfg.btn + cfg.label_gap + text_h(cfg.label_pt) + cfg.key_gap + text_h(cfg.key_pt) + cfg.row_gap; }
+double grid_h() { int n = per_row(); return (ACTION_COUNT + n - 1) / n * row_pitch() - cfg.row_gap; }
+
+// Button i's centre: the rows centred on the screen, each row centred on its own.
+std::pair<double, double> centre(int i) {
+    int n = per_row(), r = i / n, in_row = std::min(n, ACTION_COUNT - r * n);
+    double x0 = (W - (in_row * cfg.btn + (in_row - 1) * gap)) / 2.0;
+    return {x0 + (i % n) * (cfg.btn + gap) + cfg.btn / 2.0, (H - grid_h()) / 2.0 + r * row_pitch() + cfg.btn / 2.0};
+}
 
 int button_at(double x, double y) {
     for (int i = 0; i < ACTION_COUNT; i++) {
-        double cx = row_x0() + i * (cfg.btn + gap) + cfg.btn / 2.0, cy = row_y0() + cfg.btn / 2.0;
+        auto [cx, cy] = centre(i);
         if ((x - cx) * (x - cx) + (y - cy) * (y - cy) <= cfg.btn * cfg.btn / 4.0) return i;
     }
     return -1;
@@ -198,9 +212,10 @@ void paint(cairo_t* cr) {
         widest = std::max(widest, lw);
     }
     gap = std::max(cfg.gap, widest - cfg.btn + cfg.label_space);
-    double y = row_y0(), r = cfg.btn / 2.0;
+    double r = cfg.btn / 2.0;
     for (int i = 0; i < ACTION_COUNT; i++) {
-        double cx = row_x0() + i * (cfg.btn + gap) + r;
+        auto [cx, cy] = centre(i);
+        double y = cy - r;
         bool is_armed = armed == i;
         cairo_arc(cr, cx, y + r, r, 0, 2 * M_PI);
         rgb(cr, is_armed ? pal.warn : pal.surface);
@@ -223,8 +238,8 @@ void paint(cairo_t* cr) {
         pango_layout_get_pixel_size(L, nullptr, &lh);
         centred(cr, L, cx, ly + lh + cfg.key_gap, txt.keys[i], pal.text, cfg.key_pt);
     }
-    if (armed >= 0) {
-        double cy = y + cfg.btn + cfg.label_gap + cfg.confirm_gap * 2;
+    if (armed >= 0) {  // under the last row
+        double cy = (H + grid_h()) / 2.0 + cfg.confirm_gap;
         centred(cr, L, W / 2.0, cy, txt.confirm[armed], pal.warn, cfg.label_pt);
     }
     g_object_unref(L);
@@ -358,8 +373,11 @@ void selftest() {
     assert(!press(REBOOT, 100) && !press(REBOOT, 100 + cfg.confirm_s + 1));  // too late: arms again instead
     assert(!press(LOGOUT, 200) && armed == LOGOUT);  // arming another action replaces the old one
     W = 1000; H = 600;
-    double cx = row_x0() + cfg.btn / 2.0, cy = row_y0() + cfg.btn / 2.0;
-    assert(button_at(cx, cy) == 0 && button_at(cx + cfg.btn + gap, cy) == 1 && button_at(0, 0) == -1);
+    auto [cx, cy] = centre(0);
+    assert(per_row() == ACTION_COUNT && button_at(cx, cy) == 0 && button_at(cx + cfg.btn + gap, cy) == 1 && button_at(0, 0) == -1);
+    W = 600;  // narrow: two rows of three, the fourth under the first
+    auto [x3, y3] = centre(3);
+    assert(per_row() == 3 && std::abs(x3 - centre(0).first) < 1e-9 && y3 > cy && button_at(x3, y3) == 3);
     puts("selftest ok");
 }
 
