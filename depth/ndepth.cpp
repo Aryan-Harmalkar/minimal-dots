@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -168,7 +169,10 @@ int main(int argc, char** argv) {
             for (std::string line; std::getline(std::cin, line);) {
                 size_t tab = line.find('\t');
                 if (tab == std::string::npos) continue;
-                if (!m.run(line.substr(0, tab), line.substr(tab + 1))) fprintf(stderr, "ndepth: cannot read %s\n", line.substr(0, tab).c_str());
+                if (!m.run(line.substr(0, tab), line.substr(tab + 1))) {
+                    fprintf(stderr, "ndepth: cannot read %s\n", line.substr(0, tab).c_str());
+                    std::ofstream{line.substr(tab + 1)};  // an empty map: not tried again every cache pass, nwall uses another transition
+                }
                 std::cout << line.substr(tab + 1) << std::endl;
             }
             return 0;

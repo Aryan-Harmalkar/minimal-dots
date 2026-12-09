@@ -1650,8 +1650,9 @@ void choose(int i) {
         if (scene_pick && is_scene(live) && scene_uses_image(scene_kind(live))) set_wallpaper(live, self_path);
     }
     else {
-        if (style) write_line_to(runtime_dir() + "/" + cfg.fx_hint, wall_transitions[FX_REVEAL]);  // strip / fan: subject first
-        set_wallpaper(imgs[i], self_path);
+        std::string hint = runtime_dir() + "/" + cfg.fx_hint;
+        if (style) write_line_to(hint, wall_transitions[FX_REVEAL]);  // strip / fan: subject first
+        if (set_wallpaper(imgs[i], self_path) != 0) unlink(hint.c_str());  // no change coming: the hint must not fire later
     }
     running = false;
 }
