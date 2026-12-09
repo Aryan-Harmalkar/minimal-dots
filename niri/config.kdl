@@ -15,14 +15,6 @@ input {
     }
 }
 
-// niri's own hot corner (top-left, opens the overview) is off: it sits on the bar's workspace dots and opened the
-// overview by accident. Mod+Tab opens it.
-gestures {
-    hot-corners {
-        off
-    }
-}
-
 // Displays: set them in the settings window (Mod+Comma > Display); they are stored in theme.conf
 // and reach niri through the generated include at the bottom of this file.
 
