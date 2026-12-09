@@ -18,6 +18,7 @@
 #include "font.hpp"
 #include "theme.hpp"
 #include "xdg.hpp"
+#include "output.hpp"
 #include "wlr-screencopy-unstable-v1-client-protocol.h"
 #define namespace namespace_  // the generated header uses a C++ keyword as a parameter name
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
@@ -31,6 +32,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <list>
 #include <vector>
 #include <fcntl.h>
 #include <linux/input-event-codes.h>
@@ -125,8 +127,9 @@ Rect grow_rect(Rect r, int m, int W, int H) {
     return r;
 }
 
-std::string rec_geometry(Rect r) {
-    return std::to_string(r.x) + "," + std::to_string(r.y) + " " + std::to_string(r.w & ~1) + "x" + std::to_string(r.h & ~1);
+// r on a screen placed at ox, oy: wf-recorder takes desktop coordinates.
+std::string rec_geometry(Rect r, int ox = 0, int oy = 0) {
+    return std::to_string(ox + r.x) + "," + std::to_string(oy + r.y) + " " + std::to_string(r.w & ~1) + "x" + std::to_string(r.h & ~1);
 }
 
 void notify(const std::string& summary, const std::string& body, const std::string& image = "") {
@@ -178,7 +181,9 @@ void pick_window() {
 wl_display* dpy;
 wl_compositor* comp;
 wl_shm* shm;
-wl_output* output;
+std::list<OutputInfo> outputs;
+wl_output* output;  // the screen we shoot: the focused one
+int out_x, out_y;   // its place on the desktop
 wl_seat* seat;
 zwlr_layer_shell_v1* lsh;
 zwlr_screencopy_manager_v1* scm;
@@ -318,7 +323,7 @@ std::string render_node() {
 void record(Rect r, int lock_fd) {
     std::string path = new_path(cfg.videos_dir, ".mp4");
     std::string dev = render_node();
-    std::vector<std::string> args = {cfg.recorder, "-y", "-g", rec_geometry(r), "--audio=" + cfg.rec_audio, "-f", path};
+    std::vector<std::string> args = {cfg.recorder, "-y", "-g", rec_geometry(r, out_x, out_y), "--audio=" + cfg.rec_audio, "-f", path};
     if (dev.empty()) args.insert(args.end(), {"-c", cfg.rec_soft_codec});
     else args.insert(args.end(), {"-c", cfg.rec_codec, "-d", dev});
     std::vector<char*> argv;
@@ -541,7 +546,7 @@ const wl_registry_listener reg_lis = {
         std::string i = iface;
         if (i == wl_compositor_interface.name) comp = (wl_compositor*)wl_registry_bind(r, name, &wl_compositor_interface, 4);
         else if (i == wl_shm_interface.name) shm = (wl_shm*)wl_registry_bind(r, name, &wl_shm_interface, 1);
-        else if (i == wl_output_interface.name && !output) output = (wl_output*)wl_registry_bind(r, name, &wl_output_interface, 1);
+        else if (i == wl_output_interface.name) bind_output(outputs.emplace_back(), r, name, ver);
         else if (i == zwlr_layer_shell_v1_interface.name) lsh = (zwlr_layer_shell_v1*)wl_registry_bind(r, name, &zwlr_layer_shell_v1_interface, std::min(ver, 4u));
         else if (i == zwlr_screencopy_manager_v1_interface.name)
             scm = (zwlr_screencopy_manager_v1*)wl_registry_bind(r, name, &zwlr_screencopy_manager_v1_interface, std::min(ver, 3u));
@@ -558,7 +563,7 @@ const wl_registry_listener reg_lis = {
 // Shows the frozen screen and waits for a selection.
 void select_area() {
     surf = wl_compositor_create_surface(comp);
-    // shortcut: first output at scale 1; per-output overlays and HiDPI when a second monitor shows up
+    // shortcut: scale 1 (HiDPI screens are shot at their logical size)
     lsurf = zwlr_layer_shell_v1_get_layer_surface(lsh, surf, output, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "nshot");
     zwlr_layer_surface_v1_set_anchor(lsurf, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
         ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
@@ -581,6 +586,7 @@ void selftest() {
     r = norm_rect(-20, 1000, 50, 2000, 1920, 1080);  // clamped to the screen
     assert(r.x == 0 && r.y == 1000 && r.w == 50 && r.h == 80);
     assert(rec_geometry({10, 20, 301, 199}) == "10,20 300x198");  // even sizes for h264
+    assert(rec_geometry({10, 20, 301, 199}, -1920, 0) == "-1910,20 300x198");  // a screen left of the main one
     Rect g = grow_rect({500, 300, 40, 300}, 128, 1920, 1080);  // too narrow: widened around its centre
     assert(g.x == 456 && g.w == 128 && g.y == 300 && g.h == 300);
     g = grow_rect({0, 1070, 10, 10}, 128, 1920, 1080);  // at the corner: pushed back on screen
@@ -647,6 +653,13 @@ int main(int argc, char** argv) {
     if (!dpy) { fprintf(stderr, "nshot: cannot connect to wayland\n"); return 1; }
     wl_registry_add_listener(wl_display_get_registry(dpy), &reg_lis, nullptr);
     wl_display_roundtrip(dpy);
+    wl_display_roundtrip(dpy);  // the screens' names and places
+    std::string focused;  // niri's focused screen, else the first
+    if (json f = niri("FocusedOutput"); f.is_object() && f.contains("Ok") && f["Ok"]["FocusedOutput"].is_object())
+        focused = f["Ok"]["FocusedOutput"].value("name", "");
+    const OutputInfo* pick = outputs.empty() ? nullptr : &outputs.front();
+    for (auto& o : outputs) if (o.name == focused) pick = &o;
+    if (pick) { output = pick->out; out_x = pick->x; out_y = pick->y; }
     if (!comp || !shm || !lsh || !scm || !output) { fprintf(stderr, "nshot: compositor lacks layer-shell or wlr-screencopy\n"); return 1; }
     if (!capture()) return 1;
     Rect full{0, 0, cap.w, cap.h};
