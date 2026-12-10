@@ -23,6 +23,11 @@ install:
 clean:
 	for d in common $(PROGRAMS); do $(MAKE) -C $$d clean || exit 1; done
 
+# docs/niri-dots-guide.pdf, read from the sources (needs graphviz and chromium)
+docs:
+	$(MAKE) -C settings
+	python3 docs/make_pdf.py
+
 # A real config.kdl already there is kept as config.kdl.<date>; an old symlink is replaced
 config:
 	mkdir -p "$(NIRI_DIR)"
@@ -30,4 +35,4 @@ config:
 		mv "$(NIRI_DIR)/config.kdl" "$(NIRI_DIR)/config.kdl.$$(date +%Y%m%d-%H%M%S)"; fi
 	ln -sfn "$(CURDIR)/niri/config.kdl" "$(NIRI_DIR)/config.kdl"
 
-.PHONY: preview all test install clean config
+.PHONY: preview all test install clean config docs

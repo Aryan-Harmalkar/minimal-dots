@@ -22,6 +22,9 @@ Minimal niri setup. Long-running programs in C++ (raw Wayland + cairo/pango).
 
 Licence: MIT (`LICENSE`).
 
+The full guide — structure, flowcharts, every key, mouse gesture and setting — is `docs/niri-dots-guide.pdf`
+(`make docs` rebuilds it from the sources).
+
 
 ## Install
 
@@ -62,8 +65,9 @@ Build: `cd settings && make && make test && make install`. Needs gio, sdbus-c++,
 - One theme for everything: `$XDG_CONFIG_HOME/niri-dots/theme.conf` — mode (dark/light), font family / size /
   weight, global and per-program size, bar style and items, lock timing, displays, colours. Missing file =
   built-in defaults; hand edits are fine.
-- `Mod+Comma` opens the settings window: Appearance, Fonts, Display, Bar, Wallpaper, Notifications, Lock & idle,
-  About. Mouse or keyboard (↑↓ in the sidebar, → into a page, ↑↓ between controls, ←→ change, Esc back).
+- `Mod+Comma` opens the settings window: 25 pages in six groups (Look, Desktop, Wallpaper, Focus, Power, System).
+  Search with the field at the top, `/` or Ctrl+F: Enter opens the page at that row. Mouse or keyboard (↑↓ in the
+  sidebar, → into a page, ↑↓ between controls, ←→ change, Esc back).
   Every change is saved at once. Light/dark also switches GTK apps (color-scheme and the -dark GTK theme).
 - Display: resolution, scale, adaptive sync per output; with an external display: extend (left/right/above/
   below), external only, laptop only. Mirroring is shown but disabled: niri can't duplicate outputs.
@@ -117,7 +121,7 @@ Build: `cd screenshot && make && make test && make install`. Needs tesseract (+ 
   notification with thumbnail.
 - `Mod+Shift+X` OCR: drag over text, tesseract (`cfg.ocr_lang`) reads it at 2×, text goes to the clipboard.
 - `Mod+Shift+R` record: drag a region (or full screen; `nshot record screen` skips the selector); wf-recorder with VAAPI H.264 on the AMD iGPU + desktop
-  audio to `~/Videos/Recordings/*.mp4`. The bar shows `● mm:ss`; click it or press `Mod+Shift+R` again to stop.
+  audio (Settings > Screenshots > Record sound) to `~/Videos/Recordings/*.mp4`. The bar shows `● mm:ss`; click it or press `Mod+Shift+R` again to stop.
   Selections under 128 px per side grow to 128 (the GPU encoder fails or hangs below that); a recorder that does
   not finish within 5 s of a stop is killed. wf-recorder output: `$XDG_RUNTIME_DIR/nshot-rec.log`.
 
@@ -126,7 +130,7 @@ Build: `cd screenshot && make && make test && make install`. Needs tesseract (+ 
 Build: `cd clipboard && make && make test && make install`. Started by niri.
 
 - Records every copy (text, PNG images) via ext-data-control into `~/.local/state/nclip` (dir 0700, files 0600),
-  newest first, max 50, duplicates move up. Copies marked `x-kde-passwordManagerHint` (password managers) are skipped.
+  newest first, `clipboard.history` copies (50; Settings > Clipboard), duplicates move up. Copies marked `x-kde-passwordManagerHint` (password managers) are skipped.
 - Socket command `add t|i PATH` records a file and puts it on the clipboard (used by nshot).
 - `Mod+V` picker: type to search, Enter (or click) puts the entry back on the clipboard, Delete (or middle click)
   forgets it, Esc / Mod+V closes. `nclip clear` wipes the history.
@@ -136,7 +140,7 @@ Build: `cd clipboard && make && make test && make install`. Started by niri.
 Build: `cd lock && make && make test && make install`. Needs pam.
 
 - `Mod+Alt+L` locks (ext-session-lock-v1). Blurred wallpaper (the desktop's, or a still image set in Settings >
-  Wallpaper > Lock screen wallpaper, `lock.wallpaper`), clock, date, password field; shows wrong
+  Lock screen, `lock.wallpaper`), clock, date, password field; shows wrong
   password and Caps Lock. Enter checks via PAM (service `swaylock`), Esc clears.
 - While music plays (or is paused) a card shows art, title, artist, progress and prev/play/next buttons; media keys
   work while locked. Art comes from the bar's cache; the locker never goes online.
@@ -179,7 +183,7 @@ Build: `cd copy && make && make test && make install`. Needs rsync (transfer) an
 Build: `cd idle && make && make install`. Started by niri.
 
 - Runs nlock after `idle.lock_minutes` idle and turns the displays off after `idle.screen_off_minutes`
-  (theme.conf / Settings > Lock & idle; any input wakes them). Apps that inhibit idle (video) block both.
+  (theme.conf / Settings > Idle & sleep; any input wakes them). Apps that inhibit idle (video) block both.
 - Holds a logind delay inhibitor: before suspend / lid close it starts nlock and lets the sleep continue only once
   the lock is up (or after 3 s). `loginctl lock-session` also locks.
 - If nlock crashes the session stays locked (no bypass). Recover from a TTY:
@@ -212,8 +216,8 @@ Build: `cd wallpaper && make && make test && make install`.
   `~/.local/state/nwall/live`; nwall then starts `nlive` on top. A picture ends it.
 - `nlive` (wallpaper/nlive.cpp): libmpv drawing into an EGL surface, silent, looped, VA-API decoding with frames shared
   with GL (no CPU copies). It uses Mesa's EGL only (probing NVIDIA's wakes a sleeping dGPU) and VA-API only (probing
-  CUDA does too). Pauses while a window is maximized / any window is open / on battery (Settings > Wallpaper > Live
-  wallpaper, greyed out while off). Paused 30 s, it re-executes itself without libmpv loaded (~1 MB instead of ~105 MB)
+  CUDA does too). Pauses while a window is maximized / any window is open / on battery (Settings > Live wallpaper,
+  greyed out while off). Paused 30 s, it re-executes itself without libmpv loaded (~1 MB instead of ~105 MB)
   and resumes at the same spot when uncovered. Measured at 1080p30: ~4.6 % of one core and ~2 % GPU while visible.
 - A video more than 1.25x the screen on either side, or faster than the screen's refresh rate, is converted once
   (libmpv's encoder, libx264, in a low-priority child; the poster shows meanwhile) to screen size at
@@ -243,7 +247,8 @@ Build: `cd notify && make && make test && make install`. Install also writes
 `~/.local/share/dbus-1/services/org.freedesktop.Notifications.service`, so D-Bus starts nnotify on the first
 notification (it wins over mako/plasma's system files).
 
-- Cards stack top-right under the bar, newest on top, max 4; click dismisses. 5 s timeout, critical stays (red border).
+- Cards stack top-right under the bar, newest on top, max 4; click dismisses. Shown for `notify.timeout` (5 s,
+  Settings > Notifications) unless the app sets its own; critical stays (red border).
 - App icon, image-data / image-path hints (album art, avatars), theme icons via `common/icons.hpp`.
 - Bar bell shows the count; click it for history, Do not disturb switch and Clear all. DND hides all but critical.
 - History is in memory only (lost when nnotify restarts).
@@ -261,7 +266,7 @@ Album art is cached in `~/.cache/nbar/art`. New secured networks ask for the pas
   power mode cycles. Scroll on volume or brightness: ±5%.
 - Digital wellbeing (󱎫 item / panel tile): today's total; click for the top apps, a 7-day chart (click a day to see
   it) and the week's total, daily average and top 3. A weekly summary notification (wellbeing.weekly_report) and a
-  Settings page with the same figures. Counts the focused window's app
+  Settings > Screen time page with the same figures. Counts the focused window's app
   from niri's events; stops after `cfg.st_idle_s` without input and never counts suspend. One small file per day in
   `$XDG_STATE_HOME/niri-dots/screentime/`.
 - Side panel: move the pointer into the top-right corner (or Mod+Shift+C). Clock, quick tiles (Wi-Fi and Bluetooth
@@ -269,12 +274,17 @@ Album art is cached in `~/.cache/nbar/art`. New secured networks ask for the pas
   Digital wellbeing open the bar's popups beside it), network speed and data, a Disk tile (its popup: read / write speed, totals since boot, each
   real partition with used / total; read only while that popup is open), sliders for screen brightness, keyboard backlight (when
   the laptop has one) and volume, now playing, recent notifications, battery / CPU / RAM / screen time. Closes when the pointer leaves, on
-  Esc or the key again. Settings > Side panel: hot corner, width, notifications shown,
+  Esc or the key again. Settings > Side panel: hot corner and its delay (`panel.corner_delay`), width, notifications shown,
   and a switch for every tile and section (`panel.*` in theme.conf).
-- Tools panel: push the pointer into the left edge twice within 3 s. Screenshot (region / screen / window) and
+- Tools panel: push the pointer into the left edge twice within `tools.edge_window` (1.2 s). Screenshot (region / screen / window) and
   recording (full screen / select area; while recording shows the time, click to stop); it closes before the tool starts so it isn't in the shot.
-  Settings > Side panels > Left · tools: the edge switch (`tools.left_edge`), which tools are shown (`tools.show.*`)
+  Settings > Tools panel: the edge switch (`tools.left_edge`) and push speed, which tools are shown (`tools.show.*`)
   and the quality Compress starts on (`compress.quality`).
+- Timer (side panel tile): a stopwatch with laps, and a countdown with six one-click lengths (`timer.presets`, 5 min
+  to 2 h) and − / + by `timer.step` (5 min). Settings > Timer sets them, where it starts and the ring.
+- `Ctrl+Alt+Escape`: the first press names the app using the most memory in an OSD ("Close Firefox · 4.7 GB? Press
+  again"); a second press within 4 s closes it (`systemctl --user kill` on its app scope). niri-dots' own daemons
+  are never picked. For an app that runs away before the system freezes; Settings > Memory explains the OOM options.
 - Game mode (Mod+Shift+G or the 󰊴 item): what it does is set in Settings > Game mode (power profile, Do Not
   Disturb, hide the bar, pause nidle's idle lock / screen-off); off undoes exactly what it changed, also after a bar crash.
 - Game overlay (Mod+O): a small click-through box over games with CPU / iGPU / NVIDIA (use + temperature), RAM,
@@ -303,7 +313,7 @@ Album art is cached in `~/.cache/nbar/art`. New secured networks ask for the pas
   asusd's config).
 - Low battery (discharging): notification at 20 %, 10 % and 5 % (from 10 % they stay until dismissed); at 5 % a red
   warning also stays on screen until you plug in; suspend level and warnings in Settings > Battery.
-- Calendar: click the clock. Month grid (weeks start on `cfg.week_start`), today highlighted; ‹ › or the wheel
+- Calendar: click the clock. Month grid (weeks start on `calendar.week_start`), today highlighted; ‹ › or the wheel
   change month, clicking the title jumps back to today.
 - Audio: click volume for a popup: choose output and input device, their volume sliders (drag) and mute,
   and a slider + mute per playing app. Right click on volume mutes, scroll changes it.
