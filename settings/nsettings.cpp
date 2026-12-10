@@ -656,6 +656,7 @@ struct Found { Page page; std::string title, where, desc; double y; };  // y: in
 std::vector<Found> found_index;
 bool indexing;
 std::string index_card;
+std::string live(const std::string& v) { return indexing ? "" : v; }  // a reading, not a fixed text: kept out of the index
 double flash_y = -1;  // the row a search opened, lit until the next click or key
 Page flash_page;
 
@@ -865,7 +866,7 @@ void page_display() {
         double t = card(txt.external, 1);
         std::string p;
         for (auto& port : ports) p += (p.empty() ? "" : ", ") + port;
-        label(t, txt.no_external, txt.ports + p, true);
+        label(t, txt.no_external, live(txt.ports + p), true);
     }
     double t = card(txt.arrange_card, 2);
     double r = label(t, txt.arrange, has_ext ? txt.no_mirror : "", !has_ext);
@@ -1390,13 +1391,13 @@ void card_battery() {
     else if (b.status == "Full") snprintf(s, sizeof s, "%s", txt.st_full.c_str());
     else if (b.ac && b.limit > 0) snprintf(s, sizeof s, txt.st_held.c_str(), b.limit);
     else snprintf(s, sizeof s, "%s", (b.ac ? txt.st_plugged : txt.st_discharging).c_str());
-    double r = label(t, txt.bat_status, s);
+    double r = label(t, txt.bat_status, live(s));
     set_font(L, cfg.value_pt, true);
     text(r, t, cfg.row_h, std::to_string(b.percent) + "%", pal.text, 2);
     double y = t + cfg.row_h;
     char cap[64] = "";
     if (b.health >= 0) snprintf(cap, sizeof cap, txt.bat_cap_fmt.c_str(), b.full_ah, b.design_ah);
-    r = label(y, txt.bat_health, cap);
+    r = label(y, txt.bat_health, live(cap));
     char h[16];
     snprintf(h, sizeof h, txt.bat_health_fmt.c_str(), (b.health + 5) / 10);
     set_font(L, cfg.value_pt, true);
@@ -1782,7 +1783,7 @@ void page_notifications() {
     double y = t + cfg.row_h;
     char b[64];
     snprintf(b, sizeof b, txt.history_fmt.c_str(), notif_count);
-    r = label(y, txt.history, b);
+    r = label(y, txt.history, live(b));
     button(r, y, txt.clear, [] { notif_call("Clear"); });
     y += cfg.row_h;
     r = label(y, txt.notif_popup, txt.notif_popup_desc);
@@ -1871,7 +1872,7 @@ void page_screenshots() {
     y = t + cfg.row_h;
     for (auto [name, dir] : {std::pair{txt.shot_dir, user_dir("PICTURES", "Pictures") + "/Screenshots"},
                              std::pair{txt.rec_dir, user_dir("VIDEOS", "Videos") + "/Recordings"}}) {
-        r = label(y, name, dir);
+        r = label(y, name, live(dir));
         button(r, y, txt.open_folder, [dir] { niri_spawn({"xdg-open", dir}); running = false; });
         y += cfg.row_h;
     }
@@ -1918,7 +1919,7 @@ void page_storage() {
     double t = card(txt.cache_card, 3);
     for (int i = 0; i < 3; i++) {
         double y = t + i * cfg.row_h;
-        double r = label(y, txt.cache_names[i] + txt.cache_sep + size_label(cache_sizes[i]), txt.cache_descs[i]);
+        double r = label(y, txt.cache_names[i] + live(txt.cache_sep + size_label(cache_sizes[i])), txt.cache_descs[i]);
         confirm_button(r, y, "cache" + std::to_string(i), [i] {
             std::error_code ec;
             for (auto& d : cache_dirs(i)) fs::remove_all(d, ec);
@@ -2578,6 +2579,24 @@ const wl_registry_listener reg_lis = {
     .global_remove = [](void*, wl_registry*, uint32_t) {},
 };
 
+void index_offscreen() {  // the search index with no window (the surface is kept: the process ends soon after)
+    cr = cairo_create(cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1, 1));
+    L = pango_cairo_create_layout(cr);
+    fit_sizes();
+    W = cfg.win_w;
+    H = cfg.win_h;
+    build_index();
+}
+
+// `nsettings --index`: every page, card and row as "group<TAB>page<TAB>where<TAB>title<TAB>description" lines (docs/)
+void print_index() {
+    load_theme();
+    index_offscreen();
+    for (auto& f : found_index)
+        printf("%s\t%s\t%s\t%s\t%s\n", txt.groups[group_of(f.page)].c_str(), txt.pages[f.page].c_str(), f.where.c_str(),
+               f.title.c_str(), f.desc.c_str());
+}
+
 void selftest() {
     std::string d = runtime_dir() + "/nsettings-test";
     setenv("XDG_CONFIG_HOME", d.c_str(), 1);
@@ -2604,22 +2623,13 @@ void selftest() {
         assert(search_in(idx, "", 10).empty() && search_in(idx, "zzz", 10).empty());
     }
     {  // the real pages, drawn unseen: their rows are found by name, on the right page
-        cairo_surface_t* ms = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1, 1);
-        cr = cairo_create(ms);
-        L = pango_cairo_create_layout(cr);
-        fit_sizes();
-        W = cfg.win_w;
-        H = cfg.win_h;
-        build_index();
+        index_offscreen();
         auto on = [](const std::string& q, Page p) {
             for (int i : search_in(found_index, q, cfg.search_max)) if (found_index[i].page == p) return true;
             return false;
         };
         assert(on("weeks start", BAR) && on("oom", MEMORY) && on("clipboard history", CLIPBOARD) && on("preset", TIMER));
         assert(on("popup time", NOTIFICATIONS) && on("corner delay", PANEL) && on("record sound", SCREENSHOTS) && on("depth maps", STORAGE));
-        g_object_unref(L);
-        cairo_destroy(cr);
-        cairo_surface_destroy(ms);
     }
     std::error_code ec;
     std::filesystem::remove_all(d, ec);
@@ -2679,6 +2689,7 @@ void preview(const std::string& dir) {
 int main(int argc, char** argv) {
     std::string cmd = argc > 1 ? argv[1] : "";
     if (cmd == "--selftest") { selftest(); return 0; }
+    if (cmd == "--index") { print_index(); return 0; }
     load_theme();
     if (cmd == "--preview" && argc > 2) { preview(argv[2]); return 0; }
     if (cmd == "apply") { bool ok = write_niri_theme(); niri_reload(); return ok ? 0 : 1; }
