@@ -38,6 +38,10 @@ int main() {
     theme.scene_image = art;
     theme.tools_edge = false;
     theme.tools_show["compress"] = false;
+    theme.timer_presets[5] = 150; theme.timer_step = 15; theme.timer_default = 90;
+    theme.notify_timeout = 8; theme.clip_history = 120; theme.shot_audio = false;
+    theme.clock_24h = false; theme.clock_seconds = true; theme.week_start = 0;
+    theme.corner_delay = 350; theme.edge_window = 900;
     theme.compress_quality = 2;
     theme.idle_screen_off_min = 3;
     theme.accent_auto = true;
@@ -80,6 +84,9 @@ int main() {
     assert(theme.mode == "light" && pal.surface == light_palette.surface && pal.accent == 0xbb9af7);
     assert(theme.outputs["HDMI-A-1"].mode == "2560x1440@59.951" && theme.outputs["HDMI-A-1"].position == "1920,0");
     assert(theme.scene_image == art && scene_image_path() == art);
+    assert(theme.timer_presets[5] == 150 && theme.timer_presets[0] == 5 && theme.timer_step == 15 && theme.timer_default == 90);
+    assert(theme.notify_timeout == 8 && theme.clip_history == 120 && !theme.shot_audio && !theme.clock_24h && theme.clock_seconds);
+    assert(theme.week_start == 0 && theme.corner_delay == 350 && theme.edge_window == 900);
     assert(!theme.tools_edge && !tools_shows("compress") && tools_shows("region") && theme.compress_quality == 2 && theme.lock_wallpaper == "/no/such dir/lock.png" && lock_wallpaper_path() != theme.lock_wallpaper);  // missing file: the desktop's
     assert(!bar_shows("data") && bar_shows("clock") && theme.idle_lock_min == 10 && theme.idle_screen_off_min == 3 && theme.accent_auto);
     assert(wall_fx_on("doors") && !wall_fx_on("clock") && theme.wall_fx_ms == 450 && theme.slideshow_min == 15 && theme.saver == 2 && theme.saver_dim == 40 && theme.break_on && theme.break_every == 45 &&

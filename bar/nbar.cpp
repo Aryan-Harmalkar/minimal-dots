@@ -120,7 +120,8 @@ struct Strings {
     std::string tools_names[7] = {"Region", "Screen", "Window", "Full screen", "Select area", "Transfer files", "Compress"},
                 tools_icons[7] = {"󰹑", "󰍹", "󰖯", "󰑋", "󰑋", "󰆏", "󰗄"};
     std::string timer_icon = "󰔛", timer_tabs[2] = {"Stopwatch", "Timer"}, timer_start = "Start", timer_pause = "Pause",
-                timer_resume = "Resume", timer_lap = "Lap", timer_reset = "Reset", timer_minus = "−1m", timer_plus = "+1m",
+                timer_resume = "Resume", timer_lap = "Lap", timer_reset = "Reset", timer_minus = "−%d", timer_plus = "+%d",
+                timer_hours = "%dh", timer_hours_min = "%dh%02d",
                 timer_lap_fmt = "Lap %d", timer_done = "Time's up", timer_body = "%s countdown", timer_more = "+%d min",
                 timer_dismiss = "Dismiss", timer_sound_id = "alarm-clock-elapsed";
     std::string copy = "󰆏", copy_fmt = "%d%%";  // bar item while ncopy transfers
@@ -230,8 +231,7 @@ struct Config {
     int tools_w = 260, tools_row_h = 44, tools_section_h = 30, tools_spawn_ms = 200;  // spawn after the panel is gone
     const char* tools_cmd[7] = {"nshot", "nshot", "nshot", "nshot", "nshot", "ncopy", "ncopy"};
     const char* tools_args[7][2] = {{}, {"screen"}, {"window"}, {"record", "screen"}, {"record"}, {}, {"compress"}};
-    int timer_w = 300, timer_big_h = 64, timer_laps = 5, timer_default_min = 25, timer_more_min = 5, timer_max_min = 600;
-    int timer_presets[6] = {5, 10, 15, 25, 45, 60};  // minutes
+    int timer_w = 300, timer_big_h = 64, timer_laps = 5, timer_more_min = 5, timer_max_min = 600;  // presets, step, default: theme
     int timer_redraw_ms = 100;                        // the open card while running (tenths of a second)
     double timer_pt = 26;
     std::string copy_status = "ncopy-status";  // in $XDG_RUNTIME_DIR, written by ncopy while it transfers
@@ -5805,6 +5805,14 @@ void timer_changed() {
     if (pop == P_TIMER) { popup_resize(); timer_redraw_start(); }
 }
 
+std::string preset_label(int min) {  // 25, 1h, 1h30
+    char b[24];
+    if (min < 60) snprintf(b, sizeof b, "%d", min);
+    else if (min % 60) snprintf(b, sizeof b, txt.timer_hours_min.c_str(), min / 60, min % 60);
+    else snprintf(b, sizeof b, txt.timer_hours.c_str(), min / 60);
+    return b;
+}
+
 void timer_action(int a, int idx) {
     int64_t now = wall_ms(), max = cfg.timer_max_min * 60000LL;
     switch (a) {
@@ -5813,9 +5821,9 @@ void timer_action(int a, int idx) {
     case PA_SW_LAP: sw_lap(tmr, now, cfg.timer_laps); break;
     case PA_SW_RESET: sw_reset(tmr); break;
     case PA_CD_PRESET: cd_start(tmr, idx * 60000LL, now); break;
-    case PA_CD_TOGGLE: if (!tmr.cd_total) tmr.cd_total = cfg.timer_default_min * 60000LL; cd_toggle(tmr, now); break;
-    case PA_CD_MINUS: cd_add(tmr, -60000, now, max); break;
-    case PA_CD_PLUS: cd_add(tmr, 60000, now, max); break;
+    case PA_CD_TOGGLE: if (!tmr.cd_total) tmr.cd_total = theme.timer_default * 60000LL; cd_toggle(tmr, now); break;
+    case PA_CD_MINUS: cd_add(tmr, -theme.timer_step * 60000LL, now, max); break;
+    case PA_CD_PLUS: cd_add(tmr, theme.timer_step * 60000LL, now, max); break;
     case PA_CD_RESET: cd_reset(tmr); break;
     }
     timer_changed();
@@ -5849,7 +5857,7 @@ void draw_timer(cairo_t* cr, PangoLayout* L) {
     y += rh;
     bool sw = timer_tab == 0;
     std::string big = sw ? fmt_clock(sw_elapsed(tmr, now), true) : fmt_clock(cd_remaining(tmr, now) + (tmr.cd_end ? 999 : 0), false);
-    if (!sw && !cd_active(tmr) && !tmr.cd_total) big = fmt_clock(cfg.timer_default_min * 60000LL, false);
+    if (!sw && !cd_active(tmr) && !tmr.cd_total) big = fmt_clock(theme.timer_default * 60000LL, false);
     big = "<span weight=\"light\">" + big + "</span>";
     set_font(L, cfg.timer_pt);
     auto [bw, bh] = layout(L, big);
@@ -5858,7 +5866,7 @@ void draw_timer(cairo_t* cr, PangoLayout* L) {
     y += cfg.timer_big_h;
     if (!sw) {  // presets start at once
         double pw = w / 6;
-        for (int i = 0; i < 6; i++) pill(p + i * pw, pw, std::to_string(cfg.timer_presets[i]), false, PA_CD_PRESET, cfg.timer_presets[i]);
+        for (int i = 0; i < 6; i++) pill(p + i * pw, pw, preset_label(theme.timer_presets[i]), false, PA_CD_PRESET, theme.timer_presets[i]);
         y += rh;
     }
     const std::string& go = running ? txt.timer_pause : (sw ? tmr.sw_acc : tmr.cd_left) ? txt.timer_resume : txt.timer_start;
@@ -5869,9 +5877,12 @@ void draw_timer(cairo_t* cr, PangoLayout* L) {
         pill(p + 2 * bw3, bw3, txt.timer_reset, false, PA_SW_RESET, 0);
     } else {
         double bw4 = w / 4;
-        pill(p, bw4, txt.timer_minus, false, PA_CD_MINUS, 0);
+        char minus[16], plus[16];
+        snprintf(minus, sizeof minus, txt.timer_minus.c_str(), theme.timer_step);
+        snprintf(plus, sizeof plus, txt.timer_plus.c_str(), theme.timer_step);
+        pill(p, bw4, minus, false, PA_CD_MINUS, 0);
         pill(p + bw4, bw4, go, true, PA_CD_TOGGLE, 0);
-        pill(p + 2 * bw4, bw4, txt.timer_plus, false, PA_CD_PLUS, 0);
+        pill(p + 2 * bw4, bw4, plus, false, PA_CD_PLUS, 0);
         pill(p + 3 * bw4, bw4, txt.timer_reset, false, PA_CD_RESET, 0);
     }
     y += rh;
@@ -6312,6 +6323,9 @@ int poll_func(pollfd* fds, unsigned long n, int timeout, void*) {
 }
 
 void selftest() {
+    {  // timer presets read as minutes, then hours
+        assert(preset_label(25) == "25" && preset_label(60) == "1h" && preset_label(90) == "1h30" && preset_label(120) == "2h");
+    }
     {  // closing panels stay solid at first and are gone at the end (no faint ghost lingering)
         assert(1 - ease_in(0.25) >= 0.9 && 1 - ease_in(1.0) == 0 && 1 - ease_out(0.25) < 0.3);
     }

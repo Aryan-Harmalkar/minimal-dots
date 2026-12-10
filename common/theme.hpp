@@ -74,6 +74,15 @@ struct Theme {
     bool disk_health_alert = true, disk_write_alert = true;  // nbar: drive problems, heavy writing
     int disk_write_gb = 2;                    // heavy writing: this much in 10 minutes
     bool timer_sound = true;                  // the timer rings when a countdown ends
+    int timer_presets[6] = {5, 15, 25, 45, 60, 120};  // the countdown's one-click lengths, minutes
+    int timer_step = 5, timer_default = 25;   // its − / + step and the length it starts with, minutes
+    int notify_timeout = 5;                   // notification popups stay this many seconds (when the app leaves it to us)
+    int clip_history = 50;                    // clipboard history: this many copies kept
+    bool shot_audio = true;                   // screen recordings take the sound you hear
+    bool clock_24h = true, clock_seconds = false;  // the bar's clock
+    int week_start = 1;                       // calendar weeks start on: 0 Sunday, 1 Monday
+    int corner_delay = 200;                   // ms the pointer rests in the hot corner before the side panel opens
+    int edge_window = 1200;                   // ms: two pushes into the left edge within this open the tools panel
     // live (video) wallpaper, played by nlive
     bool live_enabled = true;
     std::string live_pause = "maximized";  // never | maximized | any: pause while a window covers the screen / any is open
@@ -244,6 +253,21 @@ inline void load_theme() {
         else if (k == "disk.write_alert") theme.disk_write_alert = yes(v);
         else if (k == "disk.write_gb") theme.disk_write_gb = std::clamp(atoi(v.c_str()), 1, 50);
         else if (k == "timer.sound") theme.timer_sound = yes(v);
+        else if (k == "timer.presets") {
+            std::istringstream l(v);
+            int i = 0;
+            for (std::string t; i < 6 && std::getline(l, t, ',');) if (int m = atoi(t.c_str()); m > 0) theme.timer_presets[i++] = std::min(m, 600);
+        }
+        else if (k == "timer.step") theme.timer_step = std::clamp(atoi(v.c_str()), 1, 60);
+        else if (k == "timer.default") theme.timer_default = std::clamp(atoi(v.c_str()), 1, 600);
+        else if (k == "notify.timeout") theme.notify_timeout = std::clamp(atoi(v.c_str()), 1, 60);
+        else if (k == "clipboard.history") theme.clip_history = std::clamp(atoi(v.c_str()), 5, 500);
+        else if (k == "shot.record_audio") theme.shot_audio = yes(v);
+        else if (k == "clock.24h") theme.clock_24h = yes(v);
+        else if (k == "clock.seconds") theme.clock_seconds = yes(v);
+        else if (k == "calendar.week_start") theme.week_start = v == "sunday" || v == "0" ? 0 : 1;
+        else if (k == "panel.corner_delay") theme.corner_delay = std::clamp(atoi(v.c_str()), 0, 2000);
+        else if (k == "tools.edge_window") theme.edge_window = std::clamp(atoi(v.c_str()), 300, 5000);
         else if (k.rfind("limit.", 0) == 0) { if (int m = std::clamp(atoi(v.c_str()), 0, 1440)) theme.app_limits[k.substr(6)] = m; }
         else if (k.rfind("saver.do.", 0) == 0) theme.saver_on[k.substr(9)] = yes(v);
         else if (k == "saver.dim") theme.saver_dim = std::clamp(atoi(v.c_str()), 0, 90);
@@ -391,7 +415,18 @@ inline bool save_theme() {
       << "disk.health_alert = " << (theme.disk_health_alert ? "true" : "false") << "\n"
       << "disk.write_alert = " << (theme.disk_write_alert ? "true" : "false") << "\n"
       << "disk.write_gb = " << theme.disk_write_gb << "   # heavy writing: GB in 10 minutes\n"
-      << "timer.sound = " << (theme.timer_sound ? "true" : "false") << "\n";
+      << "timer.sound = " << (theme.timer_sound ? "true" : "false") << "\n"
+      << "timer.presets = ";
+    for (int i = 0; i < 6; i++) o << (i ? "," : "") << theme.timer_presets[i];
+    o << "   # minutes, the six one-click lengths\n"
+      << "timer.step = " << theme.timer_step << "   # minutes the - / + buttons change\n"
+      << "timer.default = " << theme.timer_default << "   # minutes\n"
+      << "notify.timeout = " << theme.notify_timeout << "   # seconds a popup stays (unless the app says)\n"
+      << "clipboard.history = " << theme.clip_history << "   # copies kept\n"
+      << "shot.record_audio = " << (theme.shot_audio ? "true" : "false") << "   # recordings take the sound you hear\n"
+      << "clock.24h = " << (theme.clock_24h ? "true" : "false") << "\n"
+      << "clock.seconds = " << (theme.clock_seconds ? "true" : "false") << "\n"
+      << "calendar.week_start = " << (theme.week_start ? "monday" : "sunday") << "\n";
     o << "\n"
       << "live.enabled = " << (theme.live_enabled ? "true" : "false") << "\n"
       << "live.pause = " << theme.live_pause << "   # never | maximized | any\n"
@@ -415,7 +450,9 @@ inline bool save_theme() {
       << "keyboard.follow_accent = " << (theme.kbd_accent ? "true" : "false") << "\n"
       << "panel.hot_corner = " << (theme.panel_corner ? "true" : "false") << "   # top-right corner opens the side panel\n"
       << "panel.width_percent = " << theme.panel_width << "\n"
-      << "tools.left_edge = " << (theme.tools_edge ? "true" : "false") << "   # left edge twice opens the tools panel\n";
+      << "tools.left_edge = " << (theme.tools_edge ? "true" : "false") << "   # left edge twice opens the tools panel\n"
+      << "panel.corner_delay = " << theme.corner_delay << "   # ms resting in the corner before the panel opens\n"
+      << "tools.edge_window = " << theme.edge_window << "   # ms for the two pushes into the left edge\n";
     for (auto m : tools_items) o << "tools.show." << m << " = " << (tools_shows(m) ? "true" : "false") << "\n";
     o << "compress.quality = " << theme.compress_quality << "   # 0 lossless, 1 visually lossless, 2 small\n"
       << "panel.notifications = " << theme.panel_notifs << "\n";
