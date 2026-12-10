@@ -5,6 +5,7 @@
 //   SIGRTMIN+2  game mode on / off (Mod+Shift+G)
 //   SIGRTMIN+3  side panel open / close (Mod+Shift+C)
 //   SIGRTMIN+4  game overlay on / off (Mod+O)
+//   SIGRTMIN+5  close the app using the most memory: first press names it, the second closes it (Ctrl+Alt+Escape)
 #include <cairo.h>
 #include <curl/curl.h>
 #include <pango/pangocairo.h>
@@ -82,6 +83,8 @@ struct Strings {
     std::string wifi_title = "Wi-Fi", scanning = "Scanning…", wifi_off = "Wi-Fi is off";
     std::string connected = "connected", lock = "󰌾", forget = "󰆴", settings = "󰒓  Network settings";
     std::string osd_muted = "󰖁", rec = "󰑊", short_sep = "·";
+    std::string mem_icon = "󰍛", mem_ask = "Close %s · %.1f GB? Press again", mem_closed = "Closed %s · %.1f GB freed",
+                mem_none = "No app to close";
     std::string audio_output = "Output", audio_input = "Input", audio_apps = "Playing";
     std::string cal_title_fmt = "%B %Y", cal_prev = "󰅁", cal_next = "󰅂";
     std::string weekdays[7] = {"Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"};  // starting at cfg.week_start
@@ -259,6 +262,8 @@ struct Config {
     int osd_w = 280, osd_h = 44, osd_bottom = 96;  // size, gap to the screen bottom
     int osd_pad = 16, osd_bar_h = 6, osd_gap = 12;
     int osd_ms = 1200;                             // shown this long after the last change
+    int mem_osd_w = 440, mem_arm_ms = 4000;        // the close-biggest-app line: its width; the second press counts this long
+    std::vector<std::string> mem_spared = {"nbar", "nwall", "nidle", "nclip", "nnotify", "nlive", "ndepth"};  // never closed
     double osd_icon_pt = 14, osd_text_pt = 10;
     std::string rec_file = "nshot-rec";  // in $XDG_RUNTIME_DIR, written by nshot while recording: "<pid> <start> <path>"; SIGUSR1 stops
     int icon_gap = 10;       // icon to label in popup rows
@@ -597,7 +602,7 @@ pa_mainloop_api* api;
 
 Buf pbufs[2], obufs[2], nbufs[2], vbufs[2];
 
-enum Osd { OSD_VOL, OSD_BRI, OSD_BAT, OSD_GAME };
+enum Osd { OSD_VOL, OSD_BRI, OSD_BAT, OSD_GAME, OSD_MEM };
 void show_osd(Osd kind);
 
 void bt_scan(bool on);
@@ -5958,7 +5963,7 @@ void show_osd(Osd kind) {
         osd_t0 = mono_ms();
         olsurf = zwlr_layer_shell_v1_get_layer_surface(lsh, osurf, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "nbar-osd");
         zwlr_layer_surface_v1_set_anchor(olsurf, ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM);
-        zwlr_layer_surface_v1_set_size(olsurf, int(cfg.osd_w * S), int(cfg.osd_h * S));
+        zwlr_layer_surface_v1_set_size(olsurf, int((kind == OSD_MEM ? cfg.mem_osd_w : cfg.osd_w) * S), int(cfg.osd_h * S));
         zwlr_layer_surface_v1_set_margin(olsurf, 0, 0, int(cfg.osd_bottom * S), 0);
         zwlr_layer_surface_v1_set_exclusive_zone(olsurf, -1);
         zwlr_layer_surface_v1_add_listener(olsurf, &olsurf_lis, nullptr);
@@ -5967,12 +5972,16 @@ void show_osd(Osd kind) {
         wl_surface_set_input_region(osurf, r);
         wl_region_destroy(r);
         wl_surface_commit(osurf);
+    } else if (int w = int((kind == OSD_MEM ? cfg.mem_osd_w : cfg.osd_w) * S); w != OSW) {  // the memory line is wider
+        zwlr_layer_surface_v1_set_size(olsurf, w, int(cfg.osd_h * S));
+        wl_surface_commit(osurf);
     }
     if (kind == OSD_BAT) return;  // stays until plugged in
+    int ms = kind == OSD_MEM ? cfg.mem_arm_ms : cfg.osd_ms;
     timeval tv;
     gettimeofday(&tv, nullptr);
-    tv.tv_sec += cfg.osd_ms / 1000;
-    tv.tv_usec += (cfg.osd_ms % 1000) * 1000;
+    tv.tv_sec += ms / 1000;
+    tv.tv_usec += (ms % 1000) * 1000;
     if (tv.tv_usec >= 1000000) { tv.tv_sec++; tv.tv_usec -= 1000000; }
     if (osd_timer) api->time_restart(osd_timer, &tv);
     else osd_timer = api->time_new(api, &tv, [](pa_mainloop_api*, pa_time_event*, const timeval*, void*) {
@@ -5995,6 +6004,20 @@ void paint_osd(cairo_t* cr) {
     cairo_set_line_width(cr, lw);
     cairo_stroke(cr);
 
+    if (osd_kind == OSD_MEM) {  // icon and one line, cut with "…" if long
+        extern std::string mem_text;
+        extern bool mem_asking;
+        PangoLayout* M = pango_cairo_create_layout(cr);
+        set_font(M, cfg.osd_icon_pt);
+        auto [iw, ih] = layout(M, txt.mem_icon);
+        show(cr, M, cfg.osd_pad, (OH - ih) / 2.0, mem_asking ? pal.warn : pal.muted);
+        set_font(M, cfg.osd_text_pt);
+        pango_layout_set_ellipsize(M, PANGO_ELLIPSIZE_END);
+        auto [tw, th] = layout(M, esc(mem_text), int(OW - 2 * cfg.osd_pad - iw - cfg.osd_gap));
+        show(cr, M, cfg.osd_pad + iw + cfg.osd_gap, (OH - th) / 2.0, pal.text);
+        g_object_unref(M);
+        return;
+    }
     if (osd_kind == OSD_GAME) {
         PangoLayout* G = pango_cairo_create_layout(cr);
         set_font(G, cfg.osd_text_pt);
@@ -6257,6 +6280,68 @@ bool saver_hides(const std::string& module) {  // medium: no per-second extras; 
     return saver_does("bar") && (module == "speed" || module == "data" || module == "sysmon");
 }
 
+// ── close the app using the most memory (Ctrl+Alt+Escape twice): out of a runaway app without logging out ──
+struct MemApp { std::string unit, name; uint64_t bytes = 0; };
+MemApp mem_target;     // named by the first press
+int64_t mem_armed_at;
+std::string mem_text;  // the OSD's line
+bool mem_asking;
+
+// The biggest app; niri-dots' own (their unit app-niri-<program>-<pid>.scope) are never picked.
+MemApp biggest_app(const std::vector<MemApp>& apps) {
+    MemApp best;
+    for (auto& a : apps) {
+        bool spared = false;
+        for (auto& p : cfg.mem_spared) spared |= a.unit.rfind("app-niri-" + p + "-", 0) == 0;
+        if (!spared && a.bytes > best.bytes) best = a;
+    }
+    return best;
+}
+
+// Every app systemd runs for you (niri starts each in its own scope): its memory and its main program's name.
+std::vector<MemApp> app_memory() {
+    std::vector<MemApp> out;
+    std::string uid = std::to_string(getuid());
+    std::error_code ec;
+    for (auto& e : fs::directory_iterator("/sys/fs/cgroup/user.slice/user-" + uid + ".slice/user@" + uid + ".service/app.slice", ec)) {
+        std::string unit = e.path().filename();
+        if (!unit.ends_with(".scope")) continue;
+        MemApp a{unit, "", strtoull(read_line(e.path() / "memory.current").c_str(), nullptr, 10)};
+        std::set<int> pids;
+        std::ifstream procs(e.path() / "cgroup.procs");
+        for (int pid; procs >> pid;) pids.insert(pid);
+        for (int pid : pids) {  // the main program: the one whose parent is outside the app
+            std::string st = read_line("/proc/" + std::to_string(pid) + "/stat");
+            size_t r = st.rfind(')');
+            if (r == std::string::npos) continue;
+            int ppid = atoi(st.c_str() + st.find(' ', r + 2) + 1);
+            if (!pids.count(ppid)) { a.name = read_line("/proc/" + std::to_string(pid) + "/comm"); break; }
+        }
+        if (a.name.empty()) a.name = unit;
+        out.push_back(a);
+    }
+    return out;
+}
+
+void mem_key() {
+    char b[160];
+    int64_t now = mono_ms();
+    if (!mem_target.unit.empty() && now - mem_armed_at <= cfg.mem_arm_ms) {  // the second press: close it, all of it
+        systemctl_user({"kill", "--signal=SIGKILL", mem_target.unit});
+        snprintf(b, sizeof b, txt.mem_closed.c_str(), mem_target.name.c_str(), mem_target.bytes / 1073741824.0);
+        mem_target = {};
+        mem_asking = false;
+    } else {
+        mem_target = biggest_app(app_memory());
+        mem_armed_at = now;
+        mem_asking = !mem_target.unit.empty();
+        if (mem_asking) snprintf(b, sizeof b, txt.mem_ask.c_str(), mem_target.name.c_str(), mem_target.bytes / 1073741824.0);
+        else snprintf(b, sizeof b, "%s", txt.mem_none.c_str());
+    }
+    mem_text = b;
+    show_osd(OSD_MEM);
+}
+
 void signal_cb(pa_mainloop_api*, pa_io_event*, int fd, pa_io_event_flags_t, void*) {
     signalfd_siginfo si;
     if (read(fd, &si, sizeof si) != sizeof si) return;
@@ -6278,6 +6363,7 @@ void signal_cb(pa_mainloop_api*, pa_io_event*, int fd, pa_io_event_flags_t, void
         } else if (int(si.ssi_signo) == SIGRTMIN + 2) game_toggle();
         else if (int(si.ssi_signo) == SIGRTMIN + 3) panel_toggle();
         else if (int(si.ssi_signo) == SIGRTMIN + 4) ov_toggle();
+        else if (int(si.ssi_signo) == SIGRTMIN + 5) mem_key();
         else pa_mainloop_quit(ml, 0);
     }
 }
@@ -6323,6 +6409,11 @@ int poll_func(pollfd* fds, unsigned long n, int timeout, void*) {
 }
 
 void selftest() {
+    {  // the biggest app is closed, never niri-dots' own
+        std::vector<MemApp> apps = {{"app-niri-nbar-12.scope", "nbar", 9u << 30}, {"app-niri-sh-40.scope", "firefox", 3u << 30},
+                                    {"app-niri-kitty-7.scope", "kitty", 1u << 30}};
+        assert(biggest_app(apps).name == "firefox" && biggest_app({}).unit.empty());
+    }
     {  // timer presets read as minutes, then hours
         assert(preset_label(25) == "25" && preset_label(60) == "1h" && preset_label(90) == "1h30" && preset_label(120) == "2h");
     }
@@ -6665,7 +6756,7 @@ int main(int argc, char** argv) {
     signal(SIGCHLD, SIG_IGN);  // auto-reap spawned apps
     sigset_t ss;
     sigemptyset(&ss);
-    for (int s : {SIGUSR1, SIGUSR2, SIGTERM, SIGINT, SIGHUP, SIGRTMIN + 1, SIGRTMIN + 2, SIGRTMIN + 3, SIGRTMIN + 4}) sigaddset(&ss, s);
+    for (int s : {SIGUSR1, SIGUSR2, SIGTERM, SIGINT, SIGHUP, SIGRTMIN + 1, SIGRTMIN + 2, SIGRTMIN + 3, SIGRTMIN + 4, SIGRTMIN + 5}) sigaddset(&ss, s);
     sigprocmask(SIG_BLOCK, &ss, nullptr);
     int sfd = signalfd(-1, &ss, SFD_CLOEXEC);
 
