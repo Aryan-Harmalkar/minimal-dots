@@ -300,6 +300,9 @@ Album art is cached in `~/.cache/nbar/art`. New secured networks ask for the pas
   counts every OpenGL swap (GLX or EGL, also when looked up through dlsym as LWJGL/GLFW do) into
   `$XDG_RUNTIME_DIR/niri-dots-fps`, which the overlay reads once a second. Vulkan games are not counted yet (the
   overlay falls back to the screen count). `libnfps.so` installs to `$(PREFIX)/lib/niri-dots`.
+  **Only for offline / single-player games.** Anti-cheat systems (EasyAntiCheat, BattlEye, VAC and others) can treat
+  any library loaded into a game as a cheat and ban the account, even though libnfps only counts frames. Never start
+  a game that has anti-cheat or online multiplayer through `nfps`; the overlay's screen-based FPS needs no injection.
 - System monitor: CPU % and RAM % (warn colour from 85 %); click for CPU / RAM meters, CPU and GPU temperature
   (hwmon chips in `cfg.temp_sensors`; the NVIDIA GPU is never read, that would wake it) and the top 5 processes.
   Processes and temperatures are read only while the popup is open.
@@ -328,3 +331,43 @@ Album art is cached in `~/.cache/nbar/art`. New secured networks ask for the pas
   keys (they send `SIGRTMIN+1` to nbar after `brightnessctl`); hides after `cfg.osd_ms`.
 - All colours, text sizes and pixel sizes are in `Palette pal` and `Config cfg` at the top of `bar/nbar.cpp`.
 - Data usage shares `~/.local/share/quickshell/network_usage.json` with the old DARK_NIRI tracker; run only one of them.
+
+
+## Credits and licences
+
+niri-dots is MIT (`LICENSE`). Parts that come from others, with their licences:
+
+- `protocols/wlr-layer-shell-unstable-v1.xml` (© 2017 Drew DeVault) and `protocols/wlr-screencopy-unstable-v1.xml`
+  (© 2018 Simon Ser, © 2019 Andri Yngvason): wlroots protocol files, each with its licence inside.
+- The depth model for the subject-first transition is not in this repo: `make -C depth model` downloads Depth Anything
+  V2 Small (Apache-2.0, github.com/DepthAnything/Depth-Anything-V2) as converted by onnx-community on Hugging Face.
+- The Fluid interactive wallpaper, in this repo's history (added and later removed in `wallpaper/scenes.hpp`), used GPU
+  shaders adapted from Pavel Dobryakov's WebGL-Fluid-Simulation (github.com/PavelDoGreat/WebGL-Fluid-Simulation),
+  under this licence:
+
+      MIT License
+
+      Copyright (c) 2017 Pavel Dobryakov
+
+      Permission is hereby granted, free of charge, to any person obtaining a copy
+      of this software and associated documentation files (the "Software"), to deal
+      in the Software without restriction, including without limitation the rights
+      to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+      copies of the Software, and to permit persons to whom the Software is
+      furnished to do so, subject to the following conditions:
+
+      The above copyright notice and this permission notice shall be included in all
+      copies or substantial portions of the Software.
+
+      THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+      IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+      FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+      AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+      LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+      OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+      SOFTWARE.
+
+- Libraries are linked dynamically or loaded at run time (cairo, pango, libmpv, ONNX Runtime, NVML and others) and keep
+  their own licences; this repo ships source code only. Anyone distributing built binaries must follow those licences
+  too (libmpv builds are often GPL).
+- Nothing else is bundled: no fonts, icons, wallpapers or music. Product names in preview sample data are examples only.

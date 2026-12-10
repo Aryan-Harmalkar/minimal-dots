@@ -10,7 +10,7 @@ Flowcharts by Graphviz (dot), the PDF by headless Chromium.
 
 Usage: make docs   (or: python3 docs/make_pdf.py [OUT.pdf])
 """
-import datetime, getpass, html, os, pathlib, re, socket, subprocess, sys, tempfile
+import datetime, getpass, html, os, pathlib, re, socket, subprocess, sys, tempfile, textwrap
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 OUT = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "docs" / "niri-dots-guide.pdf"
@@ -41,7 +41,7 @@ def markdown(lines):  # the README's subset: paragraphs, "- " lists with indente
     def flush():
         if para: out.append("<p>" + inline(esc(" ".join(para))) + "</p>"); para.clear()
         if items: out.append("<ul>" + "".join(f"<li>{inline(esc(i))}</li>" for i in items) + "</ul>"); items.clear()
-        if code: out.append("<pre>" + esc("\n".join(code)) + "</pre>"); code.clear()
+        if code: out.append("<pre>" + esc(textwrap.dedent("\n".join(code)).strip("\n")) + "</pre>"); code.clear()
         if table:
             rows = [[c.strip() for c in r.strip("|").split("|")] for r in table if not re.match(r"^\|[-| ]+\|$", r)]
             head = "".join(f"<th>{inline(esc(c))}</th>" for c in rows[0])
@@ -49,7 +49,10 @@ def markdown(lines):  # the README's subset: paragraphs, "- " lists with indente
             out.append(f"<table><tr>{head}</tr>{body}</table>"); table.clear()
 
     for ln in lines:
-        if not ln.strip(): flush(); continue
+        if code and ln.strip() and not ln.startswith("    "): flush()  # a code block ends at the first unindented line
+        if not ln.strip():
+            if code: code.append(""); continue  # blank lines inside a code block belong to it
+            flush(); continue
         if ln.startswith("|"): table.append(ln.strip()); continue
         if ln.startswith("    ") and not items: code.append(ln[4:]); continue
         if ln.startswith("- "):
@@ -580,6 +583,7 @@ Esc goes back, q closes.</li></ul>"""
     chapters.append(("build", "Build, install and troubleshooting", build + "<h3>Troubleshooting</h3>"
         + table(["Problem", "What to do"], TROUBLE, "small")))
 
+    chapters.append(("credits", "Credits and licences", markdown(readme.get("Credits and licences", []))))
     toc = "".join(f'<li><a href="#{cid}">{esc(t)}</a></li>' for cid, t, _ in chapters)
     body = "".join(f'<section id="{cid}"><h2>{esc(t)}</h2>{h}</section>' for cid, t, h in chapters)
     doc = f"""<!doctype html><html><head><meta charset="utf-8"><title>niri-dots guide</title><style>{CSS}</style></head><body>

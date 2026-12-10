@@ -1,5 +1,6 @@
 // nfps: start a game (or its launcher) with libnfps loaded, so nbar's overlay shows the game's real FPS.
 // Usage: nfps <command> [args...]   e.g. in a launcher's wrapper command field, or nfps java -jar launcher.jar
+// Only for offline / single-player games: anti-cheat (EasyAntiCheat, BattlEye, VAC …) can ban for any injected library.
 #include "fps.hpp"
 #include <cerrno>
 #include <climits>
