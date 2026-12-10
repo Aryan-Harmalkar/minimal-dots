@@ -3569,7 +3569,10 @@ template <class F> void paint_faded(cairo_t* cr, double v, double dx, double dy,
     paint(cr);
     cairo_pop_group_to_source(cr);
     cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_NEAREST);  // never resampled
-    cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+    cairo_save(cr);
+    cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);  // the reused buffer still holds an older frame: SOURCE with alpha
+    cairo_paint(cr);                               // would blend it in, and a moving panel would smear into copies
+    cairo_restore(cr);
     cairo_paint_with_alpha(cr, v);
 }
 
@@ -6317,6 +6320,7 @@ std::vector<MemApp> app_memory() {
             if (!pids.count(ppid)) { a.name = read_line("/proc/" + std::to_string(pid) + "/comm"); break; }
         }
         if (a.name.empty()) a.name = unit;
+        else a.name[0] = char(toupper((unsigned char)a.name[0]));  // firefox -> Firefox
         out.push_back(a);
     }
     return out;
@@ -6418,6 +6422,17 @@ void selftest() {
     }
     {  // closing panels stay solid at first and are gone at the end (no faint ghost lingering)
         assert(1 - ease_in(0.25) >= 0.9 && 1 - ease_in(1.0) == 0 && 1 - ease_out(0.25) < 0.3);
+        // a faded, moved frame over a buffer holding an older one: nothing of the old frame shows through
+        cairo_surface_t* s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 4, 1);
+        cairo_t* c = cairo_create(s);
+        cairo_set_source_rgb(c, 1, 1, 1);
+        cairo_paint(c);  // the stale frame: all white
+        paint_faded(c, 0.3, 2, 0, [](cairo_t* g) { cairo_set_source_rgb(g, 0, 0, 1); cairo_rectangle(g, 0, 0, 2, 1); cairo_fill(g); });
+        cairo_surface_flush(s);
+        auto* px = (uint32_t*)cairo_image_surface_get_data(s);
+        assert(px[0] == 0 && px[1] == 0 && std::abs(int(px[2] >> 24) - 77) <= 1 && (px[2] & 0xffff00) == 0);  // left: cleared; moved frame: blue at 30 %
+        cairo_destroy(c);
+        cairo_surface_destroy(s);
     }
     {  // a fullscreen window covers its screen; a maximized one leaves the bar
         std::string out = R"({"Ok":{"FocusedOutput":{"name":"eDP-1","logical":{"x":0,"y":0,"width":1920,"height":1080,"scale":1.0}}}})";
