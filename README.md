@@ -36,6 +36,8 @@ Arch packages (other distros: the same libraries under their names):
     # runtime
     sudo pacman -S --needed niri ttf-jetbrains-mono-nerd tesseract-data-eng wf-recorder rsync zip imagemagick optipng pngquant ffmpeg pipewire-pulse wireplumber \
         playerctl brightnessctl networkmanager bluez power-profiles-daemon kitty
+    # the terminal, files and browser keys (Mod+Return, Super+E, Super+W) start kitty, nemo and firefox;
+    # install them or change those three binds in niri/config.kdl
     # optional: the "Wi-Fi settings" / "Bluetooth settings" buttons in the bar popups
     sudo pacman -S --needed nm-connection-editor blueman
     # optional: live wallpapers (nlive; libmpv is opened only when a video plays). VA-API: mesa (AMD/Intel)
