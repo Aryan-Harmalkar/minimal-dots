@@ -131,6 +131,7 @@ binds {
     Mod+Shift+G hotkey-overlay-title="Game mode on / off" { spawn "pkill" "--signal" "SIGRTMIN+2" "-x" "nbar"; }  // DND, turbo, no idle lock
     Mod+Shift+C hotkey-overlay-title="Side panel" { spawn "pkill" "--signal" "SIGRTMIN+3" "-x" "nbar"; }  // also the top-right corner
     Mod+O hotkey-overlay-title="Game overlay on / off" { spawn "pkill" "--signal" "SIGRTMIN+4" "-x" "nbar"; }  // CPU / GPU / RAM over games
+    Ctrl+Alt+Escape repeat=false hotkey-overlay-title="Close the app using the most memory" { spawn "pkill" "--signal" "SIGRTMIN+5" "-x" "nbar"; }  // press twice: the first names it
 
     // Apps
     Mod+Return hotkey-overlay-title="Terminal" { spawn "kitty"; }
