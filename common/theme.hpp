@@ -628,6 +628,12 @@ inline std::string niri_call(const std::string& json) {
 
 inline void niri_request(const std::string& json) { niri_call(json); }  // reply ignored
 
+// The clock's strftime format from theme clock.24h / clock.seconds (seconds only where the clock ticks every second).
+inline std::string time_format(bool seconds_ok = true) {
+    bool sec = seconds_ok && theme.clock_seconds;
+    return theme.clock_24h ? (sec ? "%H:%M:%S" : "%H:%M") : (sec ? "%I:%M:%S %p" : "%I:%M %p");
+}
+
 // The screen a new window opens on (niri's focused output), logical size; {0, 0} outside niri.
 inline std::pair<int, int> focused_screen() {
     nlohmann::json r = nlohmann::json::parse(niri_call("\"FocusedOutput\""), nullptr, false);

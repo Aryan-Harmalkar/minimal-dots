@@ -73,7 +73,7 @@ enum Style { FIXED, FLOATING, MINIMAL, STYLE_COUNT };
 const char* style_names[] = {"fixed", "floating", "minimal"};
 
 struct Strings {
-    std::string clock_fmt = "%a %d %b  %H:%M";
+    std::string clock_date = "%a %d %b  ";  // then the time, as theme clock.24h / clock.seconds say
     std::string down = "↓", up = "↑", today = "today", month = "month";
     std::string vol = "󰕾", vol_muted = "󰖁 muted", bri = "󰃠";
     std::string wifi = "󰖩", ethernet = "󰈀", other_net = "󰛳", offline = "󰖪 offline";
@@ -87,7 +87,7 @@ struct Strings {
                 mem_none = "No app to close";
     std::string audio_output = "Output", audio_input = "Input", audio_apps = "Playing";
     std::string cal_title_fmt = "%B %Y", cal_prev = "󰅁", cal_next = "󰅂";
-    std::string weekdays[7] = {"Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"};  // starting at cfg.week_start
+    std::string weekdays[7] = {"Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"};  // Monday first; the calendar starts on theme calendar.week_start
     std::string mic = "󰍬", mic_muted = "󰍭", app = "󰝚", app_muted = "󰝛";
     std::string bt_on = "󰂯", bt_off = "󰂲", bt_connected_icon = "󰂱", bt_title = "Bluetooth";
     std::string bt_searching = "Searching…", bt_disabled = "Bluetooth is off", bt_connected = "Connected";
@@ -116,7 +116,7 @@ struct Strings {
     std::string no_notifs = "No notifications", clear_all = "󰎟  Clear all", now = "now", minutes = "m", hours = "h", days = "d";
     std::string charging = "󰂄", plugged = "󰚥";  // plugged: on the charger but not charging (held at the limit)
     // side panel
-    std::string panel_time_fmt = "%H:%M", panel_date_fmt = "%A, %d %B", panel_settings = "󰒓", panel_power = "󰐥", more = "󰅂";
+    std::string panel_date_fmt = "%A, %d %B", panel_settings = "󰒓", panel_power = "󰐥", more = "󰅂";
     std::string kbd = "󰌌";
     // tools panel (left edge, pushed into twice)
     std::string tools_title = "Tools", tools_shot = "SCREENSHOT", tools_rec = "RECORDING", tools_files = "FILES";
@@ -227,10 +227,10 @@ struct Config {
     int close_grace_ms = 500;  // a panel still closing this long after its glide is removed anyway
     int panel_close_ms = 160, panel_slide_px = 28, pop_anim_ms = 170, pop_rise_px = 6, card_anim_ms = 240, card_rise_px = 14;
     // tools panel: a 1 px strip on the left edge (clear of the bar and niri's top-left corner) counts pushes
-    int edge_px = 1, edge_margin = 48, edge_hits = 2, edge_window_ms = 1200;
+    int edge_px = 1, edge_margin = 48, edge_hits = 2;  // the two pushes' window: theme tools.edge_window
     // hot corner / edge: the corner opens once the pointer rests in it this long (a fling past it doesn't), and a
     // panel they opened ignores clicks this long (a click meant for the app underneath doesn't hit a tile or tool)
-    int corner_dwell_ms = 200, zone_click_guard_ms = 450;
+    int zone_click_guard_ms = 450;  // the corner's rest time: theme panel.corner_delay
     int tools_w = 260, tools_row_h = 44, tools_section_h = 30, tools_spawn_ms = 200;  // spawn after the panel is gone
     const char* tools_cmd[7] = {"nshot", "nshot", "nshot", "nshot", "nshot", "ncopy", "ncopy"};
     const char* tools_args[7][2] = {{}, {"screen"}, {"window"}, {"record", "screen"}, {"record"}, {}, {"compress"}};
@@ -252,7 +252,6 @@ struct Config {
     std::vector<std::pair<std::string, std::string>> temp_sensors = {{"k10temp", "CPU"}, {"coretemp", "CPU"}, {"zenpower", "CPU"}, {"amdgpu", "GPU"}};
     int audio_w = 340, audio_header_h = 26, audio_max_devices = 5, audio_max_apps = 6;
     int cal_cell = 36, cal_today_r = 14;  // day cell, highlight radius
-    int week_start = 1;                   // 0 Sunday, 1 Monday
     int vol_track_h = 4, vol_knob = 12, vol_pct_w = 50, app_name_w = 110, radio = 10;
     std::string bt_settings_cmd = "blueman-manager";
     int bt_pair_window_s = 60;   // only pairings you started in the popup this recently are accepted
@@ -1304,7 +1303,7 @@ void burst_tick() {
 void tick_misc() {
     char b[64];
     time_t t = time(nullptr);
-    strftime(b, sizeof b, txt.clock_fmt.c_str(), localtime(&t));
+    strftime(b, sizeof b, (txt.clock_date + time_format()).c_str(), localtime(&t));
     set(clock_text, std::string(b));
     st_tick();
     session_track();
@@ -3117,12 +3116,12 @@ void draw_cal(cairo_t* cr, PangoLayout* L) {
 
     set_font(L, cfg.small_pt, true);
     for (int i = 0; i < 7; i++) {
-        auto [w, h] = layout(L, txt.weekdays[i]);
+        auto [w, h] = layout(L, txt.weekdays[(theme.week_start + 6 + i) % 7]);  // weekdays[] starts on Monday
         show(cr, L, gx + i * c + (c - w) / 2.0, y + (rh - h) / 2.0, pal.muted);
     }
     y += rh;
 
-    int start = first_cell(year, month, cfg.week_start), days = month_days(year, month);
+    int start = first_cell(year, month, theme.week_start), days = month_days(year, month);
     int prev_days = month_days(month == 1 ? year - 1 : year, month == 1 ? 12 : month - 1);
     bool this_month = year == today.tm_year + 1900 && month == today.tm_mon + 1;
     set_font(L, cfg.popup_pt);
@@ -3945,7 +3944,7 @@ void paint_panel(cairo_t* cr) {
     // header: clock, date, settings + power
     time_t now = time(nullptr);
     char tb[32], db[64];
-    strftime(tb, sizeof tb, txt.panel_time_fmt.c_str(), localtime(&now));
+    strftime(tb, sizeof tb, time_format(false).c_str(), localtime(&now));
     strftime(db, sizeof db, txt.panel_date_fmt.c_str(), localtime(&now));
     text(tb, cfg.panel_time_pt, true, p, y + 16 * FK, pal.text);
     text(esc(db), cfg.small_pt, false, p, y + 40 * FK, pal.muted);
@@ -4727,7 +4726,7 @@ int tools_pending = -1;  // tool to start once the panel has left the screen
 bool edge_hit(int64_t now) {  // one push into the strip; true when it is the edge_hits-th in time
     static int64_t first;
     static int n;
-    if (n == 0 || now - first > cfg.edge_window_ms) { first = now; n = 0; }
+    if (n == 0 || now - first > theme.edge_window) { first = now; n = 0; }
     if (++n < cfg.edge_hits) return false;
     n = 0;
     return true;
@@ -4940,12 +4939,12 @@ wl_output* corner_out;
 
 void corner_cancel() { if (corner_timer) { api->time_free(corner_timer); corner_timer = nullptr; } }
 
-void corner_wait(wl_output* out) {  // open the panel there if the pointer is still in the corner after corner_dwell_ms
+void corner_wait(wl_output* out) {  // open the panel there if the pointer is still in the corner after theme panel.corner_delay ms
     corner_cancel();
     corner_out = out;
     timeval tv;
     gettimeofday(&tv, nullptr);
-    tv.tv_usec += cfg.corner_dwell_ms * 1000L;
+    tv.tv_usec += theme.corner_delay * 1000L;
     tv.tv_sec += tv.tv_usec / 1000000;
     tv.tv_usec %= 1000000;
     corner_timer = api->time_new(api, &tv, [](pa_mainloop_api* a, pa_time_event* e, const timeval*, void*) {
@@ -6582,7 +6581,7 @@ void selftest() {
     assert(fmt_time(0) == "0:00" && fmt_time(83'500'000) == "1:23" && fmt_time(-5) == "0:00");
     int64_t t0 = 1'000'000;  // edge: two pushes within the window open, a slow second push starts over
     assert(!edge_hit(t0) && edge_hit(t0 + 500));
-    assert(!edge_hit(t0 + 10'000) && !edge_hit(t0 + 10'000 + cfg.edge_window_ms + 1) && edge_hit(t0 + 10'000 + cfg.edge_window_ms + 2));
+    assert(!edge_hit(t0 + 10'000) && !edge_hit(t0 + 10'000 + theme.edge_window + 1) && edge_hit(t0 + 10'000 + theme.edge_window + 2));
     puts("selftest ok");
 }
 

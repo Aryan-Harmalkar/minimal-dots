@@ -39,7 +39,7 @@
 
 // ── config: every text, text size and pixel size lives here (colours: common/theme.hpp) ──
 struct Strings {
-    std::string clock_fmt = "%H:%M", date_fmt = "%A, %d %B";
+    std::string date_fmt = "%A, %d %B";  // the time: theme clock.24h
     std::string placeholder = "Enter password", checking = "Checking…", wrong = "Wrong password";
     std::string caps = "Caps Lock is on";
     std::string music = "󰝚", prev = "󰒮", play = "󰐊", pause = "󰏤", next = "󰒭";
@@ -377,7 +377,7 @@ void paint(Output& o, cairo_t* cr) {
     PangoLayout* L = pango_cairo_create_layout(cr);
     char tb[64], db[128];
     time_t t = time(nullptr);
-    strftime(tb, sizeof tb, txt.clock_fmt.c_str(), localtime(&t));
+    strftime(tb, sizeof tb, time_format(false).c_str(), localtime(&t));
     strftime(db, sizeof db, txt.date_fmt.c_str(), localtime(&t));
 
     double fy = o.h / 2.0 + cfg.field_offset - cfg.field_h / 2.0;  // password field top

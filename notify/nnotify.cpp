@@ -55,7 +55,6 @@ struct Config {
     int line_w = 1;
     int body_lines = 3;
     int max_visible = 4;
-    int timeout_ms = 5000;    // when the app asks for the default
     int history_max = 50;
     std::string history_file = "nnotify-history.json";  // in $XDG_RUNTIME_DIR: kept over a restart, gone at logout (texts can be private)
     std::string icon_theme = "";  // empty: the GTK icon theme from settings.ini
@@ -182,7 +181,7 @@ uint32_t notify(const std::string& app, uint32_t replaces, const std::string& ap
     bool transient = false;
     if (auto it = hints.find("transient"); it != hints.end() && it->second.containsValueOfType<bool>())
         transient = it->second.get<bool>();
-    int ms = timeout < 0 ? cfg.timeout_ms : timeout;
+    int ms = timeout < 0 ? theme.notify_timeout * 1000 : timeout;  // the app's time, else Settings > Notifications
     n.expire = n.critical || ms == 0 ? 0 : now_ms() + ms;
 
     if (!transient) {

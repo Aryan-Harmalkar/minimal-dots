@@ -57,7 +57,7 @@ struct Strings {
 
 struct Config {
     std::string state = "nclip";  // under $XDG_STATE_HOME; dir 0700, files 0600
-    int max_items = 50;
+    int max_items = 0;  // 0: theme clipboard.history (the self-test sets its own)
     size_t max_text = 1 << 20, max_image = 8 << 20;  // bytes; bigger copies are skipped
     std::vector<std::string> text_mimes = {"text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "STRING", "TEXT"};
     std::string image_mime = "image/png";
@@ -185,7 +185,8 @@ void store(bool image, const std::string& data) {
     }
     if (!write_file(data_file(e), data)) return;
     hist.push_front(e);
-    while (hist.size() > size_t(cfg.max_items)) remove_entry(hist.size() - 1);
+    load_theme();  // Settings > Clipboard may have changed the length since
+    while (hist.size() > size_t(cfg.max_items ? cfg.max_items : theme.clip_history)) remove_entry(hist.size() - 1);
     save_index();
 }
 

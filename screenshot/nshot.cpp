@@ -328,7 +328,8 @@ void record(Rect r, int lock_fd) {
     std::string dev = render_node();
     double k = out_lw > 0 ? double(cap.w) / out_lw : 1;  // capture pixels to the desktop's (logical) ones
     Rect lr{int(r.x / k), int(r.y / k), int(r.w / k), int(r.h / k)};
-    std::vector<std::string> args = {cfg.recorder, "-y", "-g", rec_geometry(lr, out_x, out_y), "--audio=" + cfg.rec_audio, "-f", path};
+    std::vector<std::string> args = {cfg.recorder, "-y", "-g", rec_geometry(lr, out_x, out_y), "-f", path};
+    if (theme.shot_audio) args.insert(args.begin() + 4, "--audio=" + cfg.rec_audio);  // Settings > Screenshots
     if (dev.empty()) args.insert(args.end(), {"-c", cfg.rec_soft_codec});
     else args.insert(args.end(), {"-c", cfg.rec_codec, "-d", dev});
     std::vector<char*> argv;
