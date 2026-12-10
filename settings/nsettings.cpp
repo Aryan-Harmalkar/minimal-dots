@@ -27,6 +27,7 @@
 #include <array>
 #include <cassert>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -53,24 +54,49 @@ using json = nlohmann::json;
 namespace fs = std::filesystem;
 
 // ── config: every text, text size and pixel size lives here (colours: common/theme.hpp) ──
-enum Page { APPEARANCE, FONTS, DISPLAY, BAR, PANEL, WALLPAPER, NOTIFICATIONS, LOCK, WELLBEING, GAME, BATTERY, KEYBOARD, ABOUT, PAGE_COUNT };
+// Pages in sidebar order; GROUP_FIRST below marks where each group starts.
+enum Page { APPEARANCE, FONTS, SIZES,
+            BAR, PANEL, TOOLS, NOTIFICATIONS, DISPLAY,
+            WALLPAPER, LIVE, LOCKSCREEN,
+            SCREENTIME, BREAKS, LIMITS, TIMER, GAME,
+            BATTERY, SAVER, IDLE,
+            KEYBOARD, CLIPBOARD, SCREENSHOTS, STORAGE, MEMORY, ABOUT, PAGE_COUNT };
+constexpr int GROUP_COUNT = 6;
+constexpr Page GROUP_FIRST[GROUP_COUNT] = {APPEARANCE, BAR, WALLPAPER, SCREENTIME, BATTERY, KEYBOARD};
 constexpr int PROGRAM_COUNT = sizeof(theme_programs) / sizeof(*theme_programs);
 constexpr int MODULE_COUNT = sizeof(bar_modules) / sizeof(*bar_modules);
 
 struct Strings {
     std::string title = "Settings";
-    std::string pages[PAGE_COUNT] = {"Appearance", "Fonts", "Display", "Bar", "Side panels", "Wallpaper", "Notifications", "Lock & idle", "Digital wellbeing", "Game mode", "Battery", "Keyboard", "About"};
-    std::string icons[PAGE_COUNT] = {"󰏘", "󰛖", "󰍹", "󰕮", "󰍜", "󰸉", "󰂚", "󰌾", "󱎫", "󰊴", "󰁹", "󰌌", "󰋽"};
+    std::string pages[PAGE_COUNT] = {"Appearance", "Fonts", "Sizes",
+                                     "Bar", "Side panel", "Tools panel", "Notifications", "Displays",
+                                     "Wallpaper", "Live wallpaper", "Lock screen",
+                                     "Screen time", "Breaks", "App limits", "Timer", "Game mode",
+                                     "Battery", "Battery saver", "Idle & sleep",
+                                     "Keyboard", "Clipboard", "Screenshots", "Storage", "Memory", "About"};
+    std::string icons[PAGE_COUNT] = {"󰏘", "󰛖", "󰁌",
+                                     "󰕮", "󰍜", "󰙅", "󰂚", "󰍹",
+                                     "󰸉", "󰕧", "󰌾",
+                                     "󱎫", "󰾪", "󰔟", "󰔛", "󰊴",
+                                     "󰁹", "󰌪", "󰒲",
+                                     "󰌌", "󰅍", "󰹑", "󰋊", "󰍛", "󰋽"};
+    std::string groups[GROUP_COUNT] = {"Look", "Desktop", "Wallpaper", "Focus", "Power", "System"};
+    // search
+    std::string search_hint = "Search settings", search_none = "Nothing matches", search_title = "Search", search_sep = "  ›  ";
     // appearance
     std::string theme_card = "Theme", mode = "Mode", mode_desc = "Also switches GTK apps";
     std::string modes[2] = {"Dark", "Light"};
     std::string accent = "Accent colour", accent_desc = "Highlights and active items";
     std::string panel_card = "Side panel", panel_corner = "Open from the top-right corner", panel_corner_desc = "Or Mod+Shift+C";
-    std::string tools_card = "Tools panel", tools_edge = "Open from the left edge", tools_edge_desc = "Push the mouse into the left edge twice within 3 s";
-    std::string panel_which = "Panel", panel_sides[2] = {"Right · side panel", "Left · tools"}, tools_rows_card = "Tools shown";
+    std::string tools_card = "Tools panel", tools_edge = "Open from the left edge", tools_edge_desc = "Push the mouse into the left edge twice";
+    std::string corner_delay = "Corner delay", corner_delay_desc = "How long the pointer rests in the corner first";
+    std::string edge_window = "Push speed", edge_window_desc = "Both pushes must come within this", ms_int_fmt = "%d ms";
+    std::string tools_rows_card = "Tools shown";
     std::string tools_names[TOOLS_ITEMS] = {"Screenshot region", "Screenshot screen", "Screenshot window", "Record full screen",
                                            "Record an area", "Transfer files", "Compress"};
     std::string timer_card = "Timer", timer_sound = "Ring when a countdown ends", timer_sound_desc = "Also shows a card, over fullscreen apps too";
+    std::string timer_presets_card = "One-click lengths", preset_fmt = "Preset %d", timer_step = "Step", timer_step_desc = "What − and + change";
+    std::string timer_default = "Starts at", timer_default_desc = "Before you pick a preset", min_fmt = "%d min", h_fmt = "%d h", h_min_fmt = "%d h %d min";
     std::string compress_card = "Compress", compress_q = "Starts on", compress_q_desc = "Quality picked when Compress opens";
     std::string compress_qs[3] = {"Lossless", "Visually lossless", "Small"};
     std::string panel_width = "Width", panel_open = "Open now", panel_show = "Show", width_fmt = "%d %%";
@@ -165,6 +191,8 @@ struct Strings {
     std::string mode_fmt = "%d × %d  ·  %.0f Hz";
     // bar
     std::string bar_card = "Style", bar_style = "Bar style", items_card = "Items";
+    std::string clock_card = "Clock & calendar", clock_24h = "24-hour clock", clock_24h_desc = "Off: 1:30 PM", clock_secs = "Show seconds";
+    std::string week_start = "Weeks start on", week_days[2] = {"Sunday", "Monday"};
     std::string styles[3] = {"Fixed", "Floating", "Minimal"};
     const char* style_keys[3] = {"fixed", "floating", "minimal"};
     std::string modules[MODULE_COUNT] = {"Workspaces", "Music", "Clock", "Network speed", "Data usage", "System monitor", "Volume",
@@ -187,11 +215,40 @@ struct Strings {
     std::string live_hwdec = "Hardware decoding", live_hwdec_desc = "Decode on the GPU (least CPU); turn off if the video glitches";
     // notifications
     std::string notif_card = "Notifications", dnd = "Do not disturb", dnd_desc = "Only critical notifications appear";
+    std::string notif_popup = "Popup time", notif_popup_desc = "When the app doesn't set its own";
     std::string history = "History", history_fmt = "%u notifications", clear = "Clear";
     // lock
-    std::string lock_card = "Locking", lock_after = "Lock after idle", lock_sleep = "Lock before sleep";
+    std::string lock_after = "Lock after idle", lock_sleep = "Lock before sleep";
     std::string screen_off = "Turn screen off after", screen_off_desc = "Any key or mouse move wakes it";
     std::string lock_sleep_desc = "Also when the lid closes", lock_now = "Lock now", never = "Never", minutes_fmt = "%d min";
+    std::string idle_card = "When idle", lock_screen_card = "Lock", lock_now_desc = "Mod+Alt+L";
+    // clipboard
+    std::string clip_card = "Clipboard history", clip_len = "Keep", clip_len_fmt = "%d copies", clip_open = "Open history",
+                clip_open_desc = "Mod+V", clip_open_btn = "Open", clip_clear = "Clear history", clip_clear_desc = "Removes every saved copy";
+    std::string clip_secret = "Passwords are never kept", clip_secret_desc = "Copies password managers mark as secret are skipped";
+    std::string confirm = "Click again";
+    // screenshots
+    std::string shot_card = "Screenshots & recordings", shot_audio = "Record sound", shot_audio_desc = "What you hear, not the microphone";
+    std::string shot_dir = "Screenshots go to", rec_dir = "Recordings go to", open_folder = "Open";
+    std::string shot_keys_card = "Keys";
+    std::vector<std::pair<std::string, std::string>> shot_keys = {{"Region, screen or window", "Print"}, {"Whole screen", "Ctrl+Print"},
+        {"Focused window", "Alt+Print"}, {"Copy text from the screen", "Mod+Shift+X"}, {"Start / stop recording", "Mod+Shift+R"}};
+    // storage
+    std::string cache_card = "Caches", cache_sep = "  ·  ", size_fmt_mb = "%.1f MB", size_fmt_gb = "%.2f GB";
+    std::string cache_names[3] = {"Wallpaper copies", "Depth maps", "Album art"};
+    std::string cache_descs[3] = {"Screen-size, picker and colour copies; made again when needed",
+                                  "For the subject-first transition; about 1 s each to make again", "Covers of songs that played"};
+    // memory
+    std::string mem_card = "Memory now", mem_used = "In use", mem_avail = "Available", mem_swap = "Swap", mem_zram = "zram",
+                mem_zram_desc = "Compressed swap in RAM", mem_none = "None", gb_of_fmt = "%.1f of %.1f GB", gb_fmt = "%.1f GB";
+    std::string oom_card = "When memory runs out", oom_on = "on", oom_off = "off", oom_missing = "not installed";
+    std::string oom_names[3] = {"Kernel OOM killer", "systemd-oomd", "earlyoom"};
+    std::string oom_descs[3] = {"Always there; acts only once memory is gone, often after a freeze",
+                                "Closes the heaviest app when memory pressure stays high", "Closes the biggest process when free memory runs low"};
+    std::string oom_how_card = "Turn one on (in a terminal)";
+    std::string oom_cmds[2] = {"sudo systemctl enable --now systemd-oomd", "sudo pacman -S earlyoom && sudo systemctl enable --now earlyoom"};
+    std::string mem_keys_card = "Keys", mem_kill = "Close the app using the most memory", mem_kill_desc = "Press twice: the first press names it",
+                mem_kill_key = "Ctrl+Alt+Esc";
     // about
     std::string about_card = "niri-dots", version = "Version", niri = "niri", theme_file = "Theme file";
     std::string programs_card = "Programs", running = "running", stopped = "not running";
@@ -226,6 +283,14 @@ struct Config {
     int app_limit_rows = 6, app_limit_max = 480, app_limit_step = 15;  // app limits: the week's top apps (and any with a limit), minutes
     int tray_call_ms = 500;  // D-Bus calls to a background app wait at most this long
     int slide_min[5] = {0, 5, 15, 30, 60};  // slideshow choices, minutes (txt.slide_opts)
+    std::vector<int> timer_lengths = {1, 2, 3, 5, 10, 15, 20, 25, 30, 40, 45, 50, 60, 75, 90, 120, 150, 180, 240};  // preset choices, min
+    std::vector<int> timer_steps = {1, 5, 10, 15, 30};
+    int clip_min = 10, clip_max = 500, clip_step = 10;          // clipboard history slider
+    int popup_min = 2, popup_max = 30;                          // notification popup seconds
+    int corner_max = 1000, edge_min = 400, edge_max = 3000, zone_step = 50;  // hot zone sliders, ms
+    int confirm_ms = 3000;                                      // a Clear button waits this long for its second click
+    int search_h = 36, search_max = 40, group_h = 30;           // sidebar search field, results shown, group header
+    double flash_alpha = 0.14;                                  // the row a search opened
     int ring_w = 2;                      // keyboard focus ring
     double scroll_step = 48;
     double card_alpha_dark = 0.55, card_alpha_light = 0.7, sidebar_alpha_dark = 0.9;
@@ -574,16 +639,32 @@ void choice(double right, double y, const std::string& label, std::vector<std::s
 // ── page layout: cards with rows ─────────────────────────────────────────────
 
 // A card of `rows` rows; `below` / `above` add free space under / over them (charts, previews).
-double card(const std::string& title, int rows, double below = 0, double above = 0) {
-    set_font(L, cfg.header_pt);  // small spaced capitals
-    std::string head = title;
+void caps_text(double x, double y, double h, const std::string& s, int maxw) {  // small spaced capitals, muted
+    set_font(L, cfg.header_pt);
+    std::string head = s;
     for (auto& ch : head) ch = char(toupper((unsigned char)ch));
     PangoAttrList* spaced = pango_attr_list_new();
     pango_attr_list_insert(spaced, pango_attr_letter_spacing_new(int(cfg.header_spacing * PANGO_SCALE)));
     pango_layout_set_attributes(L, spaced);
-    text(cx0 + cfg.row_pad, cy, cfg.header_h, head, pal.muted, 0, int(cx1 - cx0 - 2 * cfg.row_pad));
+    text(x, y, h, head, pal.muted, 0, maxw);
     pango_layout_set_attributes(L, nullptr);
     pango_attr_list_unref(spaced);
+}
+
+// Search: every card title and row label of every page, gathered by drawing each page once, unseen.
+struct Found { Page page; std::string title, where, desc; double y; };  // y: in the page, from its top
+std::vector<Found> found_index;
+bool indexing;
+std::string index_card;
+double flash_y = -1;  // the row a search opened, lit until the next click or key
+Page flash_page;
+
+double card(const std::string& title, int rows, double below = 0, double above = 0) {
+    if (indexing) {
+        index_card = title;
+        if (title != txt.pages[page]) found_index.push_back({page, title, txt.pages[page], "", cy + cfg.header_h + above});  // not twice
+    }
+    caps_text(cx0 + cfg.row_pad, cy, cfg.header_h, title, int(cx1 - cx0 - 2 * cfg.row_pad));
     cy += cfg.header_h;
     double h = rows * cfg.row_h + below + above, top = cy;
     round_rect(cr, cx0, top, cx1 - cx0, h, cfg.card_radius);
@@ -598,6 +679,11 @@ double card(const std::string& title, int rows, double below = 0, double above =
 
 // Row label (and optional description) on the left; returns the right edge for the control.
 double label(double y, const std::string& l, const std::string& desc = "", bool disabled = false) {
+    if (indexing && !l.empty()) found_index.push_back({page, l, txt.pages[page] + txt.search_sep + index_card, desc, y});
+    if (!indexing && page == flash_page && std::abs(y + scroll - flash_y) < 1) {  // just opened from a search
+        round_rect(cr, cx0 + cfg.line_w, y + cfg.line_w, cx1 - cx0 - 2 * cfg.line_w, cfg.row_h - 2 * cfg.line_w, cfg.card_radius / 2.0);
+        fill(pal.accent, cfg.flash_alpha);
+    }
     double mw = (cx1 - cx0 - 2 * cfg.row_pad) * cfg.label_frac;
     set_font(L, cfg.label_pt);
     label_end = cx0 + cfg.row_pad + std::min<double>(mw, text_size(l).first);
@@ -656,8 +742,10 @@ void page_appearance() {
         commit();
         if (on) niri_spawn({"pkill", "-USR1", "-x", "nwall"});  // redraw picks the accent now
     });
+}
 
-    t = card(txt.size_card, PROGRAM_COUNT + 2);
+void page_sizes() {
+    double t = card(txt.size_card, PROGRAM_COUNT + 2), r;
     r = label(t, txt.everything, txt.everything_desc);
     slider(r, t, theme.scale, cfg.size_min, cfg.size_max, cfg.size_step, pct(theme.scale), [](double v) { theme.scale = v; dirty = true; });
     for (int i = 0; i < PROGRAM_COUNT; i++) {
@@ -821,12 +909,16 @@ void switch_grid(double t, const char* const* keys, const std::string* names, in
     }
 }
 
-int panel_side;  // 0: right side panel, 1: left tools panel
+std::string ms_label(int ms) { char b[24]; snprintf(b, sizeof b, txt.ms_int_fmt.c_str(), ms); return b; }
 
 void page_tools() {
-    double t = card(txt.tools_card, 1);
+    double t = card(txt.tools_card, 2);
     double r = label(t, txt.tools_edge, txt.tools_edge_desc);
     toggle(r, t, theme.tools_edge, [](bool on) { theme.tools_edge = on; commit(); });
+    double y = t + cfg.row_h;
+    r = label(y, txt.edge_window, txt.edge_window_desc, !theme.tools_edge);
+    slider(r, y, theme.edge_window, cfg.edge_min, cfg.edge_max, cfg.zone_step * 2, ms_label(theme.edge_window),
+           [](double v) { theme.edge_window = int(v); dirty = true; }, !theme.tools_edge);
     switch_grid(card(txt.tools_rows_card, (TOOLS_ITEMS + 1) / 2), tools_items, txt.tools_names, TOOLS_ITEMS, theme.tools_show);
     t = card(txt.compress_card, 1);
     r = label(t, txt.compress_q, txt.compress_q_desc);
@@ -835,14 +927,14 @@ void page_tools() {
 }
 
 void page_panel() {
-    double t = card(txt.panel_which, 1);  // right and left panels each get their own settings
-    double r = label(t, txt.panel_which);
-    segmented(r, t, {txt.panel_sides[0], txt.panel_sides[1]}, panel_side, [](int i) { panel_side = i; dirty = true; });
-    if (panel_side == 1) { page_tools(); return; }
-    t = card(txt.panel_card, 4);
-    r = label(t, txt.panel_corner, txt.panel_corner_desc);
+    double t = card(txt.panel_card, 5);
+    double r = label(t, txt.panel_corner, txt.panel_corner_desc);
     toggle(r, t, theme.panel_corner, [](bool on) { theme.panel_corner = on; commit(); });
     double y = t + cfg.row_h;
+    r = label(y, txt.corner_delay, txt.corner_delay_desc, !theme.panel_corner);
+    slider(r, y, theme.corner_delay, 0, cfg.corner_max, cfg.zone_step, ms_label(theme.corner_delay),
+           [](double v) { theme.corner_delay = int(v); dirty = true; }, !theme.panel_corner);
+    y += cfg.row_h;
     r = label(y, txt.panel_width);
     char b[16];
     snprintf(b, sizeof b, txt.width_fmt.c_str(), theme.panel_width);
@@ -856,9 +948,47 @@ void page_panel() {
     switch_grid(card(txt.tiles_card, (PANEL_TILES + 1) / 2), panel_items, txt.panel_names, PANEL_TILES, theme.panel_show);
     switch_grid(card(txt.sections_card, (PANEL_ITEMS - PANEL_TILES + 1) / 2), panel_items + PANEL_TILES, txt.panel_names + PANEL_TILES,
                 PANEL_ITEMS - PANEL_TILES, theme.panel_show);
-    t = card(txt.timer_card, 1);  // the Timer tile's card
-    r = label(t, txt.timer_sound, txt.timer_sound_desc);
-    toggle(r, t, theme.timer_sound, [](bool on) { theme.timer_sound = on; commit(); });
+}
+
+std::string length_label(int min) {  // 25 min, 1 h, 1 h 30 min
+    char b[32];
+    if (min < 60) snprintf(b, sizeof b, txt.min_fmt.c_str(), min);
+    else if (min % 60) snprintf(b, sizeof b, txt.h_min_fmt.c_str(), min / 60, min % 60);
+    else snprintf(b, sizeof b, txt.h_fmt.c_str(), min / 60);
+    return b;
+}
+
+// The side panel's Timer: its one-click lengths, the − / + step, where it starts, the ring (theme timer.*)
+void page_timer() {
+    std::vector<std::string> lengths;
+    for (int m : cfg.timer_lengths) lengths.push_back(length_label(m));
+    double t = card(txt.timer_presets_card, 6);
+    for (int i = 0; i < 6; i++) {
+        double y = t + i * cfg.row_h;
+        char b[32];
+        snprintf(b, sizeof b, txt.preset_fmt.c_str(), i + 1);
+        double r = label(y, b);
+        int sel = int(std::find(cfg.timer_lengths.begin(), cfg.timer_lengths.end(), theme.timer_presets[i]) - cfg.timer_lengths.begin());
+        choice(r, y, length_label(theme.timer_presets[i]), lengths, sel < int(lengths.size()) ? sel : -1, false,
+               [i](int k) { theme.timer_presets[i] = cfg.timer_lengths[k]; commit(); });
+    }
+    t = card(txt.timer_card, 3);
+    double r = label(t, txt.timer_step, txt.timer_step_desc);
+    std::vector<std::string> steps;
+    int si = -1;
+    for (size_t i = 0; i < cfg.timer_steps.size(); i++) {
+        steps.push_back(length_label(cfg.timer_steps[i]));
+        if (cfg.timer_steps[i] == theme.timer_step) si = int(i);
+    }
+    segmented(r, t, steps, si, [](int i) { theme.timer_step = cfg.timer_steps[i]; commit(); });
+    double y = t + cfg.row_h;
+    r = label(y, txt.timer_default, txt.timer_default_desc);
+    int di = int(std::find(cfg.timer_lengths.begin(), cfg.timer_lengths.end(), theme.timer_default) - cfg.timer_lengths.begin());
+    choice(r, y, length_label(theme.timer_default), lengths, di < int(lengths.size()) ? di : -1, false,
+           [](int k) { theme.timer_default = cfg.timer_lengths[k]; commit(); });
+    y += cfg.row_h;
+    r = label(y, txt.timer_sound, txt.timer_sound_desc);
+    toggle(r, y, theme.timer_sound, [](bool on) { theme.timer_sound = on; commit(); });
 }
 
 extern std::vector<std::pair<std::string, std::string>> tray_ids;  // read_tray_apps(), below
@@ -869,6 +999,15 @@ void page_bar() {
     int s = 0;
     for (int i = 0; i < 3; i++) if (theme.bar_style == txt.style_keys[i]) s = i;
     segmented(r, t, {txt.styles[0], txt.styles[1], txt.styles[2]}, s, [](int i) { theme.bar_style = txt.style_keys[i]; commit(); });
+    t = card(txt.clock_card, 3);
+    r = label(t, txt.clock_24h, txt.clock_24h_desc);
+    toggle(r, t, theme.clock_24h, [](bool on) { theme.clock_24h = on; commit(); });
+    double cyy = t + cfg.row_h;
+    r = label(cyy, txt.clock_secs);
+    toggle(r, cyy, theme.clock_seconds, [](bool on) { theme.clock_seconds = on; commit(); });
+    cyy += cfg.row_h;
+    r = label(cyy, txt.week_start);
+    segmented(r, cyy, {txt.week_days[0], txt.week_days[1]}, theme.week_start, [](int i) { theme.week_start = i; commit(); });
     t = card(txt.items_card, MODULE_COUNT);
     for (int i = 0; i < MODULE_COUNT; i++) {
         double y = t + i * cfg.row_h;
@@ -915,6 +1054,7 @@ double preview(double y, cairo_surface_t* img) {
     return py + cfg.preview_h;
 }
 
+void card_transitions();
 void page_wallpaper() {
     double pw = cx1 - cx0 - 2 * cfg.row_pad;
     double t = card(txt.wall_card, 3, 0, cfg.preview_h + cfg.row_pad);
@@ -936,9 +1076,13 @@ void page_wallpaper() {
     int pk = 0;
     for (int i = 0; i < 3; i++) if (theme.picker == txt.picker_keys[i]) pk = i;
     segmented(r, y, std::vector<std::string>(txt.picker_opts, txt.picker_opts + 3), pk, [](int i) { theme.picker = txt.picker_keys[i]; commit(); });
+    card_transitions();
+}
 
-    // lock screen: the desktop's still, or an own image picked in `nwall pick lock`
-    t = card(txt.lock_wall_card, 2, 0, cfg.preview_h + cfg.row_pad);
+// lock screen: the desktop's still, or an own image picked in `nwall pick lock`; and locking now
+void page_lockscreen() {
+    double pw = cx1 - cx0 - 2 * cfg.row_pad, y, r;
+    double t = card(txt.lock_wall_card, 2, 0, cfg.preview_h + cfg.row_pad);
     if (!lock_preview || cairo_image_surface_get_width(lock_preview) != int(pw * S)) {
         if (lock_preview) cairo_surface_destroy(lock_preview);
         std::string lp = lock_wallpaper_path();
@@ -957,9 +1101,14 @@ void page_wallpaper() {
         if (lock_preview) cairo_surface_destroy(lock_preview);
         lock_preview = nullptr;
     });
+    t = card(txt.lock_screen_card, 1);
+    r = label(t, txt.lock_now, txt.lock_now_desc);
+    button(r, t, txt.lock_now, [] { niri_spawn({"nlock"}); running = false; }, true);
+}
 
-    // live wallpaper: everything below the switch greys out while it is off
-    t = card(txt.live_card, 5);
+// live wallpaper: everything below the switch greys out while it is off
+void page_live() {
+    double t = card(txt.live_card, 5), y, r;
     bool off = !theme.live_enabled;
     r = label(t, txt.live_on, txt.live_on_desc);
     toggle(r, t, theme.live_enabled, [](bool on) { theme.live_enabled = on; commit(); niri_spawn({"pkill", "-USR2", "-x", "nwall"}); });
@@ -979,9 +1128,11 @@ void page_wallpaper() {
     y += cfg.row_h;
     r = label(y, txt.live_hwdec, txt.live_hwdec_desc, off);
     toggle(r, y, theme.live_hwdec, [](bool on) { theme.live_hwdec = on; commit(); }, off);
+}
 
+void card_transitions() {
     int rows = (WALL_FX_COUNT + 1) / 2;
-    t = card(txt.fx_card, rows + 2);
+    double t = card(txt.fx_card, rows + 2), r, y;
     r = label(t, txt.fx_speed, txt.fx_speed_desc);
     char b[16];
     snprintf(b, sizeof b, txt.ms_fmt.c_str(), theme.wall_fx_ms / 1000.0);
@@ -1320,10 +1471,15 @@ std::string d_title(int days_ago) {
 }
 int wb_sel = 1;  // the day shown under the chart, in days ago (1 = yesterday)
 
-void page_wellbeing() {
-    std::vector<std::map<std::string, int64_t>> days;  // [0] today .. [6] six days ago
+std::string dur(int64_t ms) { return wb_dur(ms, txt.dur_hm, txt.dur_m); }
+std::vector<std::map<std::string, int64_t>> wb_days() {  // [0] today .. [6] six days ago
+    std::vector<std::map<std::string, int64_t>> days;
     for (int d = 0; d < 7; d++) days.push_back(wb_load(wb_date(d)));
-    auto dur = [](int64_t ms) { return wb_dur(ms, txt.dur_hm, txt.dur_m); };
+    return days;
+}
+
+void page_screentime() {
+    auto days = wb_days();
     auto value = [&](double y, const std::string& v, bool strong = false) {
         set_font(L, cfg.value_pt, strong);
         text(cx1 - cfg.row_pad, y, cfg.row_h, v, strong ? pal.text : pal.muted, 2);
@@ -1379,10 +1535,12 @@ void page_wellbeing() {
     t = card(txt.wb_options, 1);
     double r = label(t, txt.wb_report, txt.wb_report_desc);
     toggle(r, t, theme.wb_report, [](bool on) { theme.wb_report = on; commit(); });
+}
 
-    // break reminders: nbar counts the screen time and shows the alert (theme break.*)
+// break reminders: nbar counts the screen time and shows the alert (theme break.*)
+void page_breaks() {
     bool off = !theme.break_on;
-    t = card(txt.break_card, 6);
+    double t = card(txt.break_card, 6), r, y;
     std::string stats = txt.break_on_desc;  // on: today's breaks (nbar's break clock file)
     {
         std::ifstream f(state_home() + "/niri-dots/breaks");
@@ -1424,13 +1582,16 @@ void page_wellbeing() {
     y += cfg.row_h;
     r = label(y, txt.break_sound, txt.break_sound_desc, off);
     toggle(r, y, theme.break_sound, [](bool on) { theme.break_sound = on; commit(); }, off);
+}
 
-    // daily app limits: nbar shows an alert when the app in use reaches its time today (theme limit.<app>)
+// daily app limits: nbar shows an alert when the app in use reaches its time today (theme limit.<app>)
+void page_limits() {
+    WbWeek w = wb_week(wb_days());
     std::vector<std::string> limit_list;
     for (auto& [a, ms] : wb_top(w.apps, cfg.app_limit_rows)) limit_list.push_back(a);
     for (auto& [a, m] : theme.app_limits) if (std::find(limit_list.begin(), limit_list.end(), a) == limit_list.end()) limit_list.push_back(a);
-    if (limit_list.empty()) return;
-    t = card(txt.limit_card, int(limit_list.size()));
+    double t = card(txt.limit_card, std::max<int>(1, limit_list.size())), r;
+    if (limit_list.empty()) label(t, txt.wb_nothing, "", true);
     for (size_t i = 0; i < limit_list.size(); i++) {
         const std::string app = limit_list[i];
         double ry = t + i * cfg.row_h;
@@ -1562,9 +1723,12 @@ void page_battery() {
     char b[16];
     snprintf(b, sizeof b, txt.pct_fmt.c_str(), theme.bat_suspend);
     slider(r, y, theme.bat_suspend, 0, cfg.suspend_max, 1, theme.bat_suspend ? b : txt.never, [](double v) { theme.bat_suspend = int(v); dirty = true; });
+}
 
-    // battery saver: the level, then a switch per action (nbar, nwall, nidle and niri follow theme.conf)
-    t = card(txt.saver_card, 1);
+// battery saver: the level, then a switch per action (nbar, nwall, nidle and niri follow theme.conf)
+void page_saver() {
+    double t = card(txt.saver_card, 1), r, y;
+    char b[16];
     r = label(t, txt.saver_level, txt.saver_level_desc);
     segmented(r, t, {txt.saver_levels[0], txt.saver_levels[1], txt.saver_levels[2]}, theme.saver, [](int i) { theme.saver = i; commit(); });
     auto minutes = [](int m) { char b[24]; snprintf(b, sizeof b, txt.minutes_fmt.c_str(), m); return std::string(b); };
@@ -1612,7 +1776,7 @@ void page_battery() {
 }
 
 void page_notifications() {
-    double t = card(txt.notif_card, 2);
+    double t = card(txt.notif_card, 3);
     double r = label(t, txt.dnd, txt.dnd_desc);
     toggle(r, t, dnd, [](bool on) { notif_call("SetDnd", on); });
     double y = t + cfg.row_h;
@@ -1620,10 +1784,17 @@ void page_notifications() {
     snprintf(b, sizeof b, txt.history_fmt.c_str(), notif_count);
     r = label(y, txt.history, b);
     button(r, y, txt.clear, [] { notif_call("Clear"); });
+    y += cfg.row_h;
+    r = label(y, txt.notif_popup, txt.notif_popup_desc);
+    snprintf(b, sizeof b, txt.secs_fmt.c_str(), theme.notify_timeout);
+    slider(r, y, theme.notify_timeout, cfg.popup_min, cfg.popup_max, 1, b, [](double v) { theme.notify_timeout = int(v); dirty = true; });
+}
 
-    // nbar's disk alerts (the Disk tile shows the drive's health)
+// nbar's disk alerts (the Disk tile shows the drive's health)
+void card_disk() {
     bool off = !theme.disk_write_alert;
-    t = card(txt.disk_card, 3);
+    char b[64];
+    double t = card(txt.disk_card, 3), r, y;
     r = label(t, txt.disk_health, txt.disk_health_desc);
     toggle(r, t, theme.disk_health_alert, [](bool on) { theme.disk_health_alert = on; commit(); });
     y = t + cfg.row_h;
@@ -1635,8 +1806,8 @@ void page_notifications() {
     slider(r, y, theme.disk_write_gb, 1, cfg.disk_write_max, 1, b, [](double v) { theme.disk_write_gb = int(v); dirty = true; }, off);
 }
 
-void page_lock() {
-    double t = card(txt.lock_card, 4);
+void page_idle() {
+    double t = card(txt.idle_card, 3);
     double r = label(t, txt.lock_after);
     int idx = 0;
     for (size_t i = 0; i < cfg.lock_minutes.size(); i++) if (cfg.lock_minutes[i] && cfg.lock_minutes[i] <= theme.idle_lock_min) idx = int(i);
@@ -1655,9 +1826,155 @@ void page_lock() {
     y += cfg.row_h;
     r = label(y, txt.lock_sleep, txt.lock_sleep_desc);
     toggle(r, y, theme.lock_on_sleep, [](bool on) { theme.lock_on_sleep = on; commit(); });
+}
+
+// ── system pages ──
+int64_t mono_now() { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
+void row_value(double right, double y, const std::string& v, uint32_t c = 0) {  // a value at the row's right end
+    set_font(L, cfg.value_pt);
+    text(right, y, cfg.row_h, v, c ? c : pal.muted, 2);
+}
+
+// A Clear button that asks once: the first click makes it "Click again" for cfg.confirm_ms.
+std::string confirm_key;
+int64_t confirm_at;
+void confirm_button(double right, double y, const std::string& key, std::function<void()> act) {
+    bool armed = confirm_key == key && mono_now() - confirm_at < cfg.confirm_ms;
+    button(right, y, armed ? txt.confirm : txt.clear, [key, act, armed] {
+        if (armed) { confirm_key.clear(); act(); } else { confirm_key = key; confirm_at = mono_now(); }
+        dirty = true;
+    });
+}
+
+void page_clipboard() {
+    double t = card(txt.clip_card, 4), r, y;
+    r = label(t, txt.clip_len);
+    char b[32];
+    snprintf(b, sizeof b, txt.clip_len_fmt.c_str(), theme.clip_history);
+    slider(r, t, theme.clip_history, cfg.clip_min, cfg.clip_max, cfg.clip_step, b, [](double v) { theme.clip_history = int(v); dirty = true; });
+    y = t + cfg.row_h;
+    r = label(y, txt.clip_open, txt.clip_open_desc);
+    button(r, y, txt.clip_open_btn, [] { niri_spawn({"nclip", "pick"}); running = false; });
     y += cfg.row_h;
-    r = label(y, txt.lock_now);
-    button(r, y, txt.lock_now, [] { niri_spawn({"nlock"}); running = false; }, true);
+    r = label(y, txt.clip_clear, txt.clip_clear_desc);
+    confirm_button(r, y, "clipboard", [] { niri_spawn({"nclip", "clear"}); });
+    y += cfg.row_h;
+    label(y, txt.clip_secret, txt.clip_secret_desc);
+}
+
+// Where nshot saves (the same XDG folders it uses), the recording sound, and its keys.
+void page_screenshots() {
+    double t = card(txt.shot_card, 3), r, y;
+    r = label(t, txt.shot_audio, txt.shot_audio_desc);
+    toggle(r, t, theme.shot_audio, [](bool on) { theme.shot_audio = on; commit(); });
+    y = t + cfg.row_h;
+    for (auto [name, dir] : {std::pair{txt.shot_dir, user_dir("PICTURES", "Pictures") + "/Screenshots"},
+                             std::pair{txt.rec_dir, user_dir("VIDEOS", "Videos") + "/Recordings"}}) {
+        r = label(y, name, dir);
+        button(r, y, txt.open_folder, [dir] { niri_spawn({"xdg-open", dir}); running = false; });
+        y += cfg.row_h;
+    }
+    t = card(txt.shot_keys_card, int(txt.shot_keys.size()));
+    for (size_t i = 0; i < txt.shot_keys.size(); i++) {
+        y = t + i * cfg.row_h;
+        r = label(y, txt.shot_keys[i].first);
+        row_value(r, y, txt.shot_keys[i].second);
+    }
+}
+
+std::string size_label(uintmax_t bytes) {
+    char b[32];
+    if (bytes >= (uintmax_t(1) << 30)) snprintf(b, sizeof b, txt.size_fmt_gb.c_str(), bytes / 1073741824.0);
+    else snprintf(b, sizeof b, txt.size_fmt_mb.c_str(), bytes / 1048576.0);
+    return b;
+}
+
+uintmax_t dir_size(const fs::path& d) {
+    std::error_code ec;
+    uintmax_t n = 0;
+    for (auto it = fs::recursive_directory_iterator(d, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec))
+        if (it->is_regular_file(ec)) n += it->file_size(ec);
+    return n;
+}
+
+std::vector<fs::path> cache_dirs(int i) {  // the caches the Storage page can clear: they are all made again when needed
+    std::string c = cache_home();
+    if (i == 0) return {c + "/nwall/screen", c + "/nwall/mid", c + "/nwall/thumbs", c + "/nwall/colours"};
+    if (i == 1) return {c + "/nwall/depth"};
+    return {c + "/nbar/art"};
+}
+uintmax_t cache_sizes[3];  // read when the page opens
+
+void read_storage() {
+    for (int i = 0; i < 3; i++) {
+        cache_sizes[i] = 0;
+        for (auto& d : cache_dirs(i)) cache_sizes[i] += dir_size(d);
+    }
+}
+
+void page_storage() {
+    card_disk();
+    double t = card(txt.cache_card, 3);
+    for (int i = 0; i < 3; i++) {
+        double y = t + i * cfg.row_h;
+        double r = label(y, txt.cache_names[i] + txt.cache_sep + size_label(cache_sizes[i]), txt.cache_descs[i]);
+        confirm_button(r, y, "cache" + std::to_string(i), [i] {
+            std::error_code ec;
+            for (auto& d : cache_dirs(i)) fs::remove_all(d, ec);
+            read_storage();
+        });
+    }
+}
+
+struct MemInfo { double total = 0, avail = 0, swap_total = 0, swap_free = 0; bool zram = false; } mem;
+
+void read_memory() {  // GB
+    mem = {};
+    std::ifstream f("/proc/meminfo");
+    std::string k;
+    double v;
+    std::string unit;
+    while (f >> k >> v >> unit) {
+        v /= 1048576.0;  // kB
+        if (k == "MemTotal:") mem.total = v;
+        else if (k == "MemAvailable:") mem.avail = v;
+        else if (k == "SwapTotal:") mem.swap_total = v;
+        else if (k == "SwapFree:") mem.swap_free = v;
+    }
+    std::ifstream sw("/proc/swaps");
+    for (std::string line; std::getline(sw, line);) mem.zram = mem.zram || line.rfind("/dev/zram", 0) == 0;
+}
+
+// What happens when memory runs out: the state of each OOM killer, what it does, how to turn it on, and the key.
+void page_memory() {
+    char b[64];
+    double t = card(txt.mem_card, 3), r, y;
+    r = label(t, txt.mem_used);
+    snprintf(b, sizeof b, txt.gb_of_fmt.c_str(), mem.total - mem.avail, mem.total);
+    row_value(r, t, b, pal.text);
+    y = t + cfg.row_h;
+    r = label(y, txt.mem_swap);
+    snprintf(b, sizeof b, txt.gb_of_fmt.c_str(), mem.swap_total - mem.swap_free, mem.swap_total);
+    row_value(r, y, mem.swap_total > 0 ? b : txt.mem_none);
+    y += cfg.row_h;
+    r = label(y, txt.mem_zram, txt.mem_zram_desc);
+    row_value(r, y, mem.zram ? txt.oom_on : txt.mem_none);
+
+    t = card(txt.oom_card, 3);
+    bool oomd = fs::exists("/usr/lib/systemd/systemd-oomd"), early = fs::exists("/usr/bin/earlyoom");
+    std::string state[3] = {txt.oom_on, running_process("systemd-oomd") ? txt.oom_on : oomd ? txt.oom_off : txt.oom_missing,
+                            running_process("earlyoom") ? txt.oom_on : early ? txt.oom_off : txt.oom_missing};
+    for (int i = 0; i < 3; i++) {
+        y = t + i * cfg.row_h;
+        r = label(y, txt.oom_names[i], txt.oom_descs[i]);
+        row_value(r, y, state[i], state[i] == txt.oom_on ? pal.accent : 0);
+    }
+    t = card(txt.oom_how_card, 2);
+    for (int i = 0; i < 2; i++) label(t + i * cfg.row_h, txt.oom_names[i + 1], txt.oom_cmds[i]);
+    t = card(txt.mem_keys_card, 1);
+    r = label(t, txt.mem_kill, txt.mem_kill_desc);
+    row_value(r, t, txt.mem_kill_key);
 }
 
 void page_about() {
@@ -1683,7 +2000,20 @@ void page_about() {
     }
 }
 
-void (*pages[PAGE_COUNT])() = {page_appearance, page_fonts, page_display, page_bar, page_panel, page_wallpaper, page_notifications, page_lock, page_wellbeing, page_game, page_battery, page_keyboard, page_about};
+void (*pages[PAGE_COUNT])() = {page_appearance, page_fonts, page_sizes,
+                               page_bar, page_panel, page_tools, page_notifications, page_display,
+                               page_wallpaper, page_live, page_lockscreen,
+                               page_screentime, page_breaks, page_limits, page_timer, page_game,
+                               page_battery, page_saver, page_idle,
+                               page_keyboard, page_clipboard, page_screenshots, page_storage, page_memory, page_about};
+
+void page_entered() {  // what a page shows that is read once, not every frame
+    if (page == DISPLAY) read_outputs();
+    if (page == NOTIFICATIONS) read_notifications();
+    if (page == SAVER || page == BAR) read_tray_apps();
+    if (page == STORAGE) read_storage();
+    if (page == MEMORY) read_memory();
+}
 
 // ── wayland ──────────────────────────────────────────────────────────────────
 wl_display* dpy;
@@ -1749,46 +2079,170 @@ void fit_sizes() {
     cfg.sidebar_w = std::max({design.sidebar_w, int(4 * cfg.side_pad + nav_icon_w + widest), int(hint)});
 }
 
+double side_scroll;   // the sidebar's list, scrolled when it doesn't fit
+bool side_follow;     // bring the chosen page into view (after a keyboard move)
+bool search_on;       // the search field has the keyboard
+std::string query;
+int search_sel;
+
+int group_of(int p) {
+    int g = 0;
+    for (int i = 0; i < GROUP_COUNT; i++) if (p >= GROUP_FIRST[i]) g = i;
+    return g;
+}
+
+void open_page(Page p) {
+    page = p;
+    scroll = 0;
+    focus_id = -1;
+    content_focus = false;
+    search_on = false;
+    query.clear();
+    page_entered();
+}
+
 void draw_sidebar() {
     round_rect(cr, 0, 0, W, H, cfg.radius);
     cairo_clip(cr);
     cairo_rectangle(cr, 0, 0, cfg.sidebar_w, H);
     fill(pal.background, theme.mode == "light" ? 1 : cfg.sidebar_alpha_dark);
-    double x = cfg.side_pad, y = cfg.pad;
+    double x = cfg.side_pad, y = cfg.pad, fw = cfg.sidebar_w - 2 * x;
     set_font(L, cfg.title_pt, true);
     double th = std::max<double>(cfg.nav_h, text_h(cfg.title_pt, true));
     text(x + cfg.side_pad / 2.0, y, th, txt.title, pal.text);
     y += th + cfg.nav_gap * 2;
-    // a short window (big text, small screen): rows close up to their text, then the key hint goes
-    int n = PAGE_COUNT;
-    double nav_h = cfg.nav_h, room = H - y - cfg.pad, least = text_h(cfg.label_pt, true);
-    bool hint = room - cfg.nav_h >= n * (nav_h + cfg.nav_gap);
-    if (!hint) {
-        double fit = (room - cfg.nav_h) / n - cfg.nav_gap;
-        hint = fit >= least;
-        nav_h = hint ? fit : std::max(least, room / n - cfg.nav_gap);
+
+    // search field: click it, or type / or Ctrl+F
+    round_rect(cr, x, y, fw, cfg.search_h, cfg.search_h / 2.0);
+    fill(pal.border, search_on ? 1 : 0.6);
+    set_font(L, cfg.icon_pt);
+    text(x + cfg.side_pad, y, cfg.search_h, txt.search, search_on ? pal.accent : pal.muted);
+    set_font(L, cfg.label_pt);
+    std::string shown = query.empty() ? txt.search_hint : query;
+    int tw = text(x + cfg.side_pad + nav_icon_w, y, cfg.search_h, shown, query.empty() ? pal.muted : pal.text, 0, int(fw - nav_icon_w - 2 * cfg.side_pad));
+    if (search_on) {  // caret
+        double cx = x + cfg.side_pad + nav_icon_w + (query.empty() ? 0 : tw) + cfg.line_w;
+        cairo_rectangle(cr, cx, y + cfg.search_h / 4.0, cfg.ring_w, cfg.search_h / 2.0);
+        fill(pal.accent);
     }
+    add_hit({x, y, x + fw, y + cfg.search_h, 0, [](double, double) { search_on = true; content_focus = false; }, nullptr, nullptr, nullptr}, false);
+    y += cfg.search_h + cfg.nav_gap * 2;
+
+    // the pages under their group names; scrolls when the window is short (the key hint then goes)
+    double top = y, list_h = PAGE_COUNT * (cfg.nav_h + cfg.nav_gap) + GROUP_COUNT * cfg.group_h;
+    bool fits = top + list_h + cfg.nav_h <= H - cfg.pad;
+    double room = (fits ? H - cfg.pad : H - cfg.side_pad) - top;
+    if (side_follow) {
+        double py = page * (cfg.nav_h + cfg.nav_gap) + (group_of(page) + 1) * cfg.group_h;
+        side_scroll = std::clamp(side_scroll, py + cfg.nav_h - room, py - cfg.group_h);
+        side_follow = false;
+    }
+    side_scroll = std::clamp(side_scroll, 0.0, std::max(0.0, list_h - room));
+    cairo_save(cr);
+    cairo_rectangle(cr, 0, top, cfg.sidebar_w, room);
+    cairo_clip(cr);
+    y = top - side_scroll;
+    bool results = search_on && !query.empty();
     for (int i = 0; i < PAGE_COUNT; i++) {
-        bool on = i == page;
+        for (int g = 0; g < GROUP_COUNT; g++)
+            if (GROUP_FIRST[g] == i) { caps_text(x + cfg.side_pad / 2.0, y, cfg.group_h, txt.groups[g], int(fw)); y += cfg.group_h; }
+        bool on = i == page && !results;
         if (on) {
-            round_rect(cr, x, y, cfg.sidebar_w - 2 * x, nav_h, cfg.nav_radius);
+            round_rect(cr, x, y, fw, cfg.nav_h, cfg.nav_radius);
             fill(pal.border, content_focus ? 0.6 : 1);
         }
         set_font(L, cfg.icon_pt);
-        text(x + cfg.side_pad, y, nav_h, txt.icons[i], on ? pal.accent : pal.muted);
+        text(x + cfg.side_pad, y, cfg.nav_h, txt.icons[i], on ? pal.accent : pal.muted);
         set_font(L, cfg.label_pt, on);
-        text(x + cfg.side_pad + nav_icon_w, y, nav_h, txt.pages[i], on ? pal.text : pal.muted);
-        add_hit({x, y, cfg.sidebar_w - x, y + nav_h, 0, [i](double, double) {
-                     page = Page(i); scroll = 0; focus_id = -1; content_focus = false;
-                     if (page == DISPLAY) read_outputs();
-                     if (page == NOTIFICATIONS) read_notifications();
-                     if (page == BATTERY || page == BAR) read_tray_apps();
-                 }, nullptr, nullptr, nullptr}, false);
-        y += nav_h + cfg.nav_gap;
+        text(x + cfg.side_pad + nav_icon_w, y, cfg.nav_h, txt.pages[i], on ? pal.text : pal.muted, 0, int(fw - cfg.side_pad - nav_icon_w));
+        if (y + cfg.nav_h > top && y < top + room)
+            add_hit({x, std::max(y, top), x + fw, std::min(y + cfg.nav_h, top + room), 0, [i](double, double) { open_page(Page(i)); }, nullptr, nullptr, nullptr}, false);
+        y += cfg.nav_h + cfg.nav_gap;
     }
-    if (!hint) return;
+    cairo_restore(cr);
+    if (!fits) return;
     set_font(L, cfg.desc_pt);
-    text(cfg.sidebar_w / 2.0, H - cfg.pad - cfg.nav_h, cfg.nav_h, txt.hint, pal.muted, 1, cfg.sidebar_w - 2 * cfg.side_pad);
+    text(cfg.sidebar_w / 2.0, H - cfg.pad - cfg.nav_h, cfg.nav_h, txt.hint, pal.muted, 1, int(fw));
+}
+
+// Matching index entries for q, best first: a title starting with it, then containing it, then its description
+// (a row is not found just because its page's name matches: the page itself is).
+std::vector<int> search_in(const std::vector<Found>& idx, const std::string& q, size_t max) {
+    auto lower = [](std::string t) { std::transform(t.begin(), t.end(), t.begin(), ::tolower); return t; };
+    std::string lq = lower(q);
+    std::vector<std::pair<int, int>> hit;  // score, index
+    for (size_t i = 0; i < idx.size() && !lq.empty(); i++) {
+        std::string t = lower(idx[i].title), rest = lower(idx[i].desc);
+        int sc = t.rfind(lq, 0) == 0 ? 3 : t.find(lq) != std::string::npos ? 2 : rest.find(lq) != std::string::npos ? 1 : 0;
+        if (sc) hit.push_back({sc, int(i)});
+    }
+    std::stable_sort(hit.begin(), hit.end(), [](auto& a, auto& b) { return a.first > b.first; });
+    std::vector<int> out;
+    for (auto& h : hit) if (out.size() < max) out.push_back(h.second);
+    return out;
+}
+
+// Every page drawn once onto a 1-pixel surface to collect its cards and rows (the first search does it).
+void build_index() {
+    found_index.clear();
+    auto keep_hits = std::move(hits);
+    int keep_next = next_id;
+    Page keep_page = page;
+    double keep_scroll = scroll, kcy = cy, kx0 = cx0, kx1 = cx1;
+    cairo_t* keep_cr = cr;
+    PangoLayout* keep_L = L;
+    cairo_surface_t* ms = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1, 1);
+    cr = cairo_create(ms);
+    L = pango_cairo_create_layout(cr);
+    indexing = true;
+    scroll = 0;
+    for (int p = 0; p < PAGE_COUNT; p++) {
+        page = Page(p);
+        index_card.clear();
+        found_index.push_back({page, txt.pages[p], txt.groups[group_of(p)], "", 0});
+        hits.clear();
+        next_id = 0;
+        cx0 = cfg.sidebar_w + cfg.pad;
+        cx1 = W - cfg.pad;
+        cy = cfg.pad + std::max<double>(cfg.nav_h, text_h(cfg.page_pt, true)) + cfg.gap / 2.0;
+        pages[p]();
+    }
+    indexing = false;
+    g_object_unref(L);
+    cairo_destroy(cr);
+    cairo_surface_destroy(ms);
+    cr = keep_cr; L = keep_L;
+    hits = std::move(keep_hits);
+    next_id = keep_next;
+    page = keep_page;
+    scroll = keep_scroll; cy = kcy; cx0 = kx0; cx1 = kx1;
+}
+
+void open_found(const Found& f) {  // go to the row, scrolled into view and lit
+    open_page(f.page);
+    flash_page = f.page;
+    flash_y = f.y;
+    scroll = std::max(0.0, f.y - cfg.pad - cfg.header_h - cfg.row_h);
+}
+
+void draw_results() {
+    if (found_index.empty()) build_index();
+    std::vector<int> res = search_in(found_index, query, cfg.search_max);
+    search_sel = std::clamp(search_sel, 0, std::max(0, int(res.size()) - 1));
+    double t = card(txt.search_title, std::max<int>(1, res.size()));
+    if (res.empty()) label(t, txt.search_none, "", true);
+    for (size_t i = 0; i < res.size(); i++) {
+        const Found& f = found_index[res[i]];
+        double y = t + i * cfg.row_h;
+        if (int(i) == search_sel) {
+            round_rect(cr, cx0 + cfg.line_w, y + cfg.line_w, cx1 - cx0 - 2 * cfg.line_w, cfg.row_h - 2 * cfg.line_w, cfg.card_radius / 2.0);
+            fill(pal.border);
+        }
+        double r = label(y, f.title, f.where);
+        set_font(L, cfg.icon_pt);
+        text(r, y, cfg.row_h, txt.icons[f.page], pal.muted, 2);
+        add_hit({cx0, y, cx1, y + cfg.row_h, 0, [f](double, double) { open_found(f); }, nullptr, nullptr, nullptr}, false);
+    }
 }
 
 void draw_popover() {
@@ -1846,12 +2300,13 @@ void paint() {
     cx0 = cfg.sidebar_w + cfg.pad;
     cx1 = W - cfg.pad;
     cy = cfg.pad - scroll;
+    bool results = search_on && !query.empty();
     set_font(L, cfg.page_pt, true);
     double ph = std::max<double>(cfg.nav_h, text_h(cfg.page_pt, true));
-    text(cx0, cy, ph, txt.pages[page], pal.text);
+    text(cx0, cy, ph, results ? txt.search_title : txt.pages[page], pal.text);
     cy += ph + cfg.gap / 2.0;
     size_t content_first = hits.size();
-    pages[page]();
+    if (results) draw_results(); else pages[page]();
     content_h = cy + scroll;
     cairo_restore(cr);
     for (size_t i = content_first; i < hits.size(); i++)  // rows scrolled out of view take no clicks
@@ -1932,6 +2387,7 @@ Hit* focused() {
 double px, py;
 
 void press(double x, double y) {
+    flash_y = -1;  // the row a search lit stays lit until the next click or key
     if (pop.open) {
         int n = std::min<int>(pop.shown.size(), cfg.pop_rows);
         double top = pop.y + cfg.pop_pad + (pop.filterable ? cfg.pop_row_h : 0);
@@ -1954,7 +2410,23 @@ void press(double x, double y) {
     dirty = true;
 }
 
+void search_key(xkb_keysym_t sym, const char* utf8) {  // typing in the search field
+    if (sym == XKB_KEY_Escape) { if (query.empty()) search_on = false; query.clear(); }
+    else if (sym == XKB_KEY_BackSpace) { while (!query.empty() && (query.back() & 0xc0) == 0x80) query.pop_back(); if (!query.empty()) query.pop_back(); }
+    else if (sym == XKB_KEY_Up) search_sel = std::max(0, search_sel - 1);
+    else if (sym == XKB_KEY_Down || sym == XKB_KEY_Tab) search_sel++;
+    else if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) {
+        if (found_index.empty()) build_index();
+        auto res = search_in(found_index, query, cfg.search_max);
+        if (search_sel < int(res.size())) open_found(found_index[res[search_sel]]);
+    } else if (utf8[0] && (unsigned char)utf8[0] >= 0x20) { query += utf8; search_sel = 0; scroll = 0; }
+    dirty = true;
+}
+
 void handle_key(xkb_keysym_t sym, const char* utf8) {
+    flash_y = -1;
+    if (search_on && !pop.open) { search_key(sym, utf8); return; }
+    if (sym == XKB_KEY_slash && !pop.open) { search_on = true; content_focus = false; dirty = true; return; }
     if (pop.open) {
         switch (sym) {
         case XKB_KEY_Escape: pop.open = false; break;
@@ -1973,16 +2445,15 @@ void handle_key(xkb_keysym_t sym, const char* utf8) {
     if (!content_focus) {
         switch (sym) {
         case XKB_KEY_Escape: case XKB_KEY_q: running = false; return;
-        case XKB_KEY_Up: case XKB_KEY_k: page = Page((page + PAGE_COUNT - 1) % PAGE_COUNT); scroll = 0; break;
-        case XKB_KEY_Down: case XKB_KEY_j: page = Page((page + 1) % PAGE_COUNT); scroll = 0; break;
+        case XKB_KEY_Up: case XKB_KEY_k: page = Page((page + PAGE_COUNT - 1) % PAGE_COUNT); scroll = 0; side_follow = true; break;
+        case XKB_KEY_Down: case XKB_KEY_j: page = Page((page + 1) % PAGE_COUNT); scroll = 0; side_follow = true; break;
         case XKB_KEY_Right: case XKB_KEY_l: case XKB_KEY_Return: case XKB_KEY_KP_Enter: case XKB_KEY_Tab:
             content_focus = true;
             focus_id = 0;
             break;
         default: return;
         }
-        if (page == DISPLAY) read_outputs();
-        if (page == NOTIFICATIONS) read_notifications();
+        page_entered();
         dirty = true;
         return;
     }
@@ -2024,7 +2495,14 @@ const wl_keyboard_listener kb_lis = {
         if (!kstate || st != WL_KEYBOARD_KEY_STATE_PRESSED) return;
         char utf8[16] = {};
         xkb_state_key_get_utf8(kstate, key + 8, utf8, sizeof utf8);
-        handle_key(xkb_state_key_get_one_sym(kstate, key + 8), utf8);
+        xkb_keysym_t sym = xkb_state_key_get_one_sym(kstate, key + 8);
+        if (sym == XKB_KEY_f && xkb_state_mod_name_is_active(kstate, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE) > 0) {
+            search_on = true;  // Ctrl+F
+            content_focus = false;
+            dirty = true;
+            return;
+        }
+        handle_key(sym, utf8);
     },
     .modifiers = [](void*, wl_keyboard*, uint32_t, uint32_t dep, uint32_t lat, uint32_t lck, uint32_t group) {
         if (kstate) xkb_state_update_mask(kstate, dep, lat, lck, 0, 0, group);
@@ -2055,6 +2533,7 @@ const wl_pointer_listener ptr_lis = {
         double d = wheel.pixels(wl_fixed_to_double(v), cfg.scroll_step);
         if (pop.open) { if (int n = wheel.steps(wl_fixed_to_double(v), cfg.pop_row_h)) pop_move(n); }
         else if (px > cfg.sidebar_w) scroll = std::clamp(scroll + d, 0.0, std::max(0.0, content_h - H + cfg.pad));
+        else side_scroll += d;  // draw_sidebar clamps it
         dirty = true;
     },
     .frame = [](void*, wl_pointer*) {},
@@ -2114,6 +2593,34 @@ void selftest() {
     assert(theme.outputs["HDMI-A-1"].position == "0,-1152" && external_position() == 2);
     assert(mode_key({1920, 1080, 144003}) == "1920x1080@144.003" && mode_label({1920, 1080, 59951}) == "1920 × 1080  ·  60 Hz");
     assert(is_builtin("eDP-1") && !is_builtin("HDMI-A-1"));
+    {  // search: titles first, then page / card / text; nothing for an empty or unknown query
+        std::vector<Found> idx = {{TIMER, "Step", "Timer  ›  Timer", "What − and + change", 0}, {CLIPBOARD, "Clipboard history", "System", "", 0},
+                                  {MEMORY, "earlyoom", "Memory  ›  When memory runs out", "Closes the biggest process", 0}};
+        auto r = search_in(idx, "clip", 10);
+        assert(r.size() == 1 && r[0] == 1);
+        r = search_in(idx, "biggest", 10);  // its description
+        assert(r.size() == 1 && r[0] == 2);
+        assert(search_in(idx, "system", 10).empty());  // a page or group name alone finds no rows
+        assert(search_in(idx, "", 10).empty() && search_in(idx, "zzz", 10).empty());
+    }
+    {  // the real pages, drawn unseen: their rows are found by name, on the right page
+        cairo_surface_t* ms = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1, 1);
+        cr = cairo_create(ms);
+        L = pango_cairo_create_layout(cr);
+        fit_sizes();
+        W = cfg.win_w;
+        H = cfg.win_h;
+        build_index();
+        auto on = [](const std::string& q, Page p) {
+            for (int i : search_in(found_index, q, cfg.search_max)) if (found_index[i].page == p) return true;
+            return false;
+        };
+        assert(on("weeks start", BAR) && on("oom", MEMORY) && on("clipboard history", CLIPBOARD) && on("preset", TIMER));
+        assert(on("popup time", NOTIFICATIONS) && on("corner delay", PANEL) && on("record sound", SCREENSHOTS) && on("depth maps", STORAGE));
+        g_object_unref(L);
+        cairo_destroy(cr);
+        cairo_surface_destroy(ms);
+    }
     std::error_code ec;
     std::filesystem::remove_all(d, ec);
     puts("selftest ok");
@@ -2149,9 +2656,14 @@ void preview(const std::string& dir) {
         std::string n = std::to_string(p) + "-" + txt.pages[p];
         std::replace(n.begin(), n.end(), ' ', '_');
         std::replace(n.begin(), n.end(), '&', '+');
+        page_entered();
         shot(n);
-        if (p == 4) { panel_side = 1; shot(n + "-left"); panel_side = 0; }
     }
+    search_on = true;  // a search typed into the sidebar
+    query = "time";
+    shot("search-time");
+    search_on = false;
+    query.clear();
     page = Page(1);  // Fonts with its family list open
     pop = {};
     pop.open = true;
