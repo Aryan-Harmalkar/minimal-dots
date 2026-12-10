@@ -2221,6 +2221,7 @@ void build_index() {
 
 void open_found(const Found& f) {  // go to the row, scrolled into view and lit
     open_page(f.page);
+    side_follow = true;  // the page may be below the sidebar's fold
     flash_page = f.page;
     flash_y = f.y;
     scroll = std::max(0.0, f.y - cfg.pad - cfg.header_h - cfg.row_h);
