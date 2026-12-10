@@ -3541,7 +3541,9 @@ void paint_popup(cairo_t* cr) {
 
 // ── motion: a quick start and a soft landing (quint), short distances, a fade with it ──
 double ease_out(double t) { return 1 - std::pow(1 - t, 5); }
+double ease_in(double t) { return t * t * t; }  // leaving: stays crisp, then goes (no faint ghost drifting away)
 double anim_v(int64_t t0, int ms) { return t0 ? ease_out(std::clamp((mono_ms() - t0) / double(ms), 0.0, 1.0)) : 1; }  // 0 .. 1
+double anim_out(int64_t t0, int ms) { return t0 ? 1 - ease_in(std::clamp((mono_ms() - t0) / double(ms), 0.0, 1.0)) : 0; }  // 1 .. 0
 bool anim_on(int64_t t0, int ms) { return t0 && mono_ms() - t0 < ms; }
 
 void no_input(wl_surface* s, bool none) {  // a panel gliding out: clicks pass through it (applies at the next commit)
@@ -3771,7 +3773,7 @@ void bri_set(int pct) {
 
 bool panel_closing;
 int64_t panel_close_t0;
-double panel_v() { return panel_closing ? 1 - anim_v(panel_close_t0, cfg.panel_close_ms) : anim_v(panel_t0, cfg.panel_anim_ms); }  // 0 gone .. 1 in place
+double panel_v() { return panel_closing ? anim_out(panel_close_t0, cfg.panel_close_ms) : anim_v(panel_t0, cfg.panel_anim_ms); }  // 0 gone .. 1 in place
 
 void panel_destroy();
 void panel_close() {  // glides out, then goes
@@ -4728,7 +4730,7 @@ bool edge_hit(int64_t now) {  // one push into the strip; true when it is the ed
 
 bool tools_closing;
 int64_t tools_close_t0;
-double tools_v() { return tools_closing ? 1 - anim_v(tools_close_t0, cfg.panel_close_ms) : anim_v(tools_t0, cfg.panel_anim_ms); }
+double tools_v() { return tools_closing ? anim_out(tools_close_t0, cfg.panel_close_ms) : anim_v(tools_t0, cfg.panel_anim_ms); }
 
 void tools_destroy();
 void tools_close() {  // glides out, then goes
@@ -6310,6 +6312,9 @@ int poll_func(pollfd* fds, unsigned long n, int timeout, void*) {
 }
 
 void selftest() {
+    {  // closing panels stay solid at first and are gone at the end (no faint ghost lingering)
+        assert(1 - ease_in(0.25) >= 0.9 && 1 - ease_in(1.0) == 0 && 1 - ease_out(0.25) < 0.3);
+    }
     {  // a fullscreen window covers its screen; a maximized one leaves the bar
         std::string out = R"({"Ok":{"FocusedOutput":{"name":"eDP-1","logical":{"x":0,"y":0,"width":1920,"height":1080,"scale":1.0}}}})";
         assert(fullscreen_from(R"({"Ok":{"FocusedWindow":{"id":1,"layout":{"window_size":[1920,1080]}}}})", out));
