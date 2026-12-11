@@ -56,6 +56,10 @@ Then, from the repo root:
 
 `$(PREFIX)/bin` must be on niri's `$PATH`, because niri starts the programs by name; log out and in to start them.
 Each program also builds on its own: `make -C <dir>`, `make -C <dir> test`, `make -C <dir> install`.
+
+To remove it: `make uninstall` (the programs, libnfps and the notification service; your settings and history in the
+XDG dirs stay), `sudo make -C sddm uninstall` (login theme) and `sudo make -C system uninstall` (camera rule).
+niri's config.kdl stays where `make config` put it; the one it replaced is next to it as config.kdl.<date>.
 Data lives in the XDG dirs (`$XDG_STATE_HOME`, `$XDG_CACHE_HOME`, `$XDG_DATA_HOME`); screenshots and recordings go
 to your Pictures/Videos folders from `user-dirs.dirs`. Machine-specific bits: displays in theme.conf (Settings >
 Display), everything else in each program's `cfg` defaults.

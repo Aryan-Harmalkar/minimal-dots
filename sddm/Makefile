@@ -33,7 +33,12 @@ install:
 	install -d $(DESTDIR)$(dir $(CONF))
 	printf '[Theme]\nCurrent=niri-dots\n' > $(DESTDIR)$(CONF)
 
+# SDDM goes back to the theme it had before (its own default when none was set)
+uninstall:
+	rm -rf $(DESTDIR)$(THEME_DIR)
+	rm -f $(DESTDIR)$(CONF)
+
 clean:
 	rm -rf build nsddm
 
-.PHONY: all stage test preview install clean
+.PHONY: all stage test preview install uninstall clean

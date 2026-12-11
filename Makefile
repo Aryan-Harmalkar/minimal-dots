@@ -6,6 +6,10 @@ PROGRAMS += $(if $(shell pkg-config --exists libonnxruntime && echo y),depth)
 # nidle has no self-test
 TESTED   := common $(filter-out idle,$(PROGRAMS))
 NIRI_DIR ?= $(or $(XDG_CONFIG_HOME),$(HOME)/.config)/niri
+PREFIX   ?= $(HOME)/.local
+DBUS_DIR ?= $(or $(XDG_DATA_HOME),$(HOME)/.local/share)/dbus-1/services
+# everything `make install` puts in $(PREFIX)/bin (the programs' Makefiles install them)
+BINS     := nbar nlaunch nkeys nnotify nwall nlive nlock nidle nclip nshot npower nsettings nfps ncopy ndepth
 
 all:
 	for d in $(PROGRAMS); do $(MAKE) -C $$d || exit 1; done
@@ -19,6 +23,14 @@ preview: all
 
 install:
 	for d in $(PROGRAMS); do $(MAKE) -C $$d install || exit 1; done
+
+# Takes back what `make install` put in place. Your settings, history and caches in the XDG dirs stay, and so does
+# niri's config. Installed with sudo, so removed with sudo: sudo make -C sddm uninstall, sudo make -C system uninstall
+uninstall:
+	rm -f $(addprefix $(DESTDIR)$(PREFIX)/bin/,$(BINS))
+	rm -rf $(DESTDIR)$(PREFIX)/lib/niri-dots
+	rm -f $(DESTDIR)$(DBUS_DIR)/org.freedesktop.Notifications.service
+	@echo "Removed. Log out to stop the running ones. A niri config.kdl from 'make config' is still in $(NIRI_DIR)."
 
 clean:
 	for d in common $(PROGRAMS); do $(MAKE) -C $$d clean || exit 1; done
@@ -35,4 +47,4 @@ config:
 		mv "$(NIRI_DIR)/config.kdl" "$(NIRI_DIR)/config.kdl.$$(date +%Y%m%d-%H%M%S)"; fi
 	ln -sfn "$(CURDIR)/niri/config.kdl" "$(NIRI_DIR)/config.kdl"
 
-.PHONY: preview all test install clean config docs
+.PHONY: preview all test install uninstall clean config docs
