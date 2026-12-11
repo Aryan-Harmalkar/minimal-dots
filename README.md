@@ -56,7 +56,7 @@ Arch packages (other distros: the same libraries under their names):
     # optional: live wallpapers (nlive; libmpv is opened only when a video plays). VA-API: mesa (AMD/Intel)
     sudo pacman -S --needed mpv
     # optional: the "subject first" wallpaper reveal (ndepth, built only when this is installed), then
-    # `make -C depth model` fetches its 50 MB depth model (Depth Anything V2 Small, Apache-2.0) once
+    # `make -C depth model` fetches its 50 MB depth model (Depth Anything V2 Small, Apache-2.0) once, checked against its sha256
     sudo pacman -S --needed onnxruntime-cpu
 
 Then, from the repo root:
