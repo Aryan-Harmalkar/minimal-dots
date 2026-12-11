@@ -80,6 +80,7 @@ spawn-at-startup "nbar"
 spawn-at-startup "nwall"
 spawn-at-startup "nidle"
 spawn-at-startup "nclip"
+spawn-at-startup "nm-applet" "--indicator"  // asks for new Wi-Fi passwords; its tray icon stays hidden (Settings > Bar)
 
 // Plain colour when no wallpaper is running
 overview {

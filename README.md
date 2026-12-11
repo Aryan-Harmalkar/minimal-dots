@@ -35,7 +35,7 @@ Arch packages (other distros: the same libraries under their names):
         libpulse sdbus-cpp nlohmann-json curl pam glib2 tesseract leptonica
     # runtime
     sudo pacman -S --needed niri ttf-jetbrains-mono-nerd tesseract-data-eng wf-recorder rsync zip imagemagick optipng pngquant ffmpeg pipewire-pulse wireplumber \
-        playerctl brightnessctl networkmanager bluez power-profiles-daemon kitty
+        playerctl brightnessctl networkmanager network-manager-applet bluez power-profiles-daemon kitty
     # the terminal, files and browser keys (Mod+Return, Super+E, Super+W) start kitty, nemo and firefox;
     # install them or change those three binds in niri/config.kdl
     # optional: the "Wi-Fi settings" / "Bluetooth settings" buttons in the bar popups
@@ -251,7 +251,7 @@ notification (it wins over mako/plasma's system files).
 
 Build: `cd bar && make && make test && make install` (installs to `~/.local/bin/nbar`).
 Needs: wayland-client, cairo, pangocairo, libpulse, sdbus-c++, nlohmann-json, libcurl, libturbojpeg, JetBrainsMono Nerd Font.
-Album art is cached in `~/.cache/nbar/art`. New secured networks ask for the password through nm-applet.
+Album art is cached in `~/.cache/nbar/art`. New secured networks ask for the password through nm-applet (niri starts it; its tray icon is hidden).
 
 - `Mod+Q` hide/show, `Mod+B` cycle style (fixed, floating, minimal; remembered in `~/.local/state/nbar/style`).
 - Click: workspace dot focuses it, music opens a player popup (album art, click/drag the progress bar to seek,
