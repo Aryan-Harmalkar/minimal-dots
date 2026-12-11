@@ -20,6 +20,15 @@ Minimal niri setup. Long-running programs in C++ (raw Wayland + cairo/pango).
 | file transfer (`ncopy`) | `copy/` | done |
 | login screen (SDDM theme, `nsddm`) | `sddm/` | done |
 
+![Bar, side panel and the now-playing popup](docs/screenshots/desktop.png)
+
+| | |
+|---|---|
+| ![Now playing: compact, cover, ambient](docs/screenshots/now-playing.png) | ![Bar popups](docs/screenshots/popups.png) |
+| ![Settings](docs/screenshots/settings.png) | ![Keyboard shortcuts (Mod+Slash)](docs/screenshots/keys.png) |
+
+Screenshots come from `make preview` with made-up sample data (the backdrop is a plain gradient).
+
 Licence: MIT (`LICENSE`).
 
 The full guide — structure, flowcharts, every key, mouse gesture and setting — is `docs/niri-dots-guide.pdf`
