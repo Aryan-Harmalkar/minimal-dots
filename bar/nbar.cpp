@@ -1869,13 +1869,17 @@ void read_music_more() {
 }
 
 // playerctld makes whatever started playing last its active player, so a browser tab's notification sound (WhatsApp
-// Web) takes over, then stops: the bar hides and media keys go to that tab while the music plays on. How many Shifts
-// bring back a player still playing when the front one isn't: the one that played before, or with no history yet,
-// the first one playing. 0: leave it.
-int shifts_to_playing(const std::vector<std::string>& names, const std::vector<bool>& playing, const std::string& prev) {
+// Web) takes over, then stops: the bar hides and media keys go to that tab while the music plays on. A tab can also
+// take the front without being seen playing (a sound too short to catch, or its title's unread count changing).
+// How many Shifts bring back a player still playing when the front one isn't: the one last seen playing in front
+// (`cur`), or the one before it (`prev`) when the front one is `cur` itself and stopped; with no history (or one of
+// players gone), the first one playing. 0: leave it.
+int shifts_to_playing(const std::vector<std::string>& names, const std::vector<bool>& playing, const std::string& cur, const std::string& prev) {
     if (names.empty() || playing[0]) return 0;
+    std::string want = names[0] != cur ? cur : prev;
+    if (std::find(names.begin(), names.end(), want) == names.end()) want.clear();
     for (size_t i = 1; i < names.size(); i++)
-        if (playing[i] && (prev.empty() || names[i] == prev)) return int(i);
+        if (playing[i] && (want.empty() || names[i] == want)) return int(i);
     return 0;
 }
 
@@ -1903,7 +1907,7 @@ bool keep_playing_player(bool front_playing) {
     }
     std::vector<bool> playing(names.size());
     for (size_t i = 1; i < names.size(); i++) playing[i] = player_status(names[i]) == "Playing";
-    int n = shifts_to_playing(names, playing, play_prev);
+    int n = shifts_to_playing(names, playing, play_cur, play_prev);
     try { for (int i = 0; i < n; i++) mpris->callMethod("Shift").onInterface(PLAYERCTLD); }
     catch (const sdbus::Error& e) { fprintf(stderr, "nbar: player back to front: %s\n", e.what()); return false; }
     return n > 0;
@@ -6825,13 +6829,15 @@ void selftest() {
     }
     {  // a notification sound took the front and stopped: the player still playing comes back; otherwise nothing moves
         std::vector<std::string> n = {"tab", "spotify", "video"};
-        assert(shifts_to_playing(n, {false, true, false}, "spotify") == 1);
-        assert(shifts_to_playing(n, {false, true, true}, "video") == 2);    // the one that played before, not just any
-        assert(shifts_to_playing(n, {false, true, false}, "") == 1);        // no history yet: the first one playing
-        assert(shifts_to_playing(n, {false, false, false}, "spotify") == 0);  // you paused it: stays
-        assert(shifts_to_playing(n, {true, true, false}, "spotify") == 0);  // the front one plays
-        assert(shifts_to_playing(n, {false, false, true}, "spotify") == 0);  // the one before stopped too: don't jump to another
-        assert(shifts_to_playing({}, {}, "") == 0);
+        assert(shifts_to_playing(n, {false, true, false}, "spotify", "") == 1);   // the tab took the front unseen
+        assert(shifts_to_playing(n, {false, true, false}, "tab", "spotify") == 1);  // the tab was seen playing, then stopped
+        assert(shifts_to_playing(n, {false, true, true}, "tab", "video") == 2);   // the one that played before, not just any
+        assert(shifts_to_playing(n, {false, true, false}, "", "") == 1);          // no history yet: the first one playing
+        assert(shifts_to_playing(n, {false, true, false}, "gone", "") == 1);      // that player is gone: the first one playing
+        assert(shifts_to_playing({"spotify", "tab"}, {false, false}, "spotify", "tab") == 0);  // you paused it: stays
+        assert(shifts_to_playing(n, {true, true, false}, "spotify", "") == 0);    // the front one plays
+        assert(shifts_to_playing(n, {false, false, true}, "spotify", "") == 0);   // it stopped too: don't jump to another
+        assert(shifts_to_playing({}, {}, "", "") == 0);
     }
     {  // now-playing popup: player names, heights per style and row, the progress counting on between reads
         assert(player_label("org.mpris.MediaPlayer2.firefox.instance_1_23") == "Firefox" && player_label("org.mpris.MediaPlayer2.spotify") == "Spotify");
