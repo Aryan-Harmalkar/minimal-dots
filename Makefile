@@ -24,6 +24,10 @@ preview: all
 install:
 	for d in $(PROGRAMS); do $(MAKE) -C $$d install || exit 1; done
 
+# what is missing here to build and run, with what each is for
+check:
+	./check-deps.sh
+
 # Takes back what `make install` put in place. Your settings, history and caches in the XDG dirs stay, and so does
 # niri's config. Installed with sudo, so removed with sudo: sudo make -C sddm uninstall, sudo make -C system uninstall
 uninstall:
@@ -47,4 +51,4 @@ config:
 		mv "$(NIRI_DIR)/config.kdl" "$(NIRI_DIR)/config.kdl.$$(date +%Y%m%d-%H%M%S)"; fi
 	ln -sfn "$(CURDIR)/niri/config.kdl" "$(NIRI_DIR)/config.kdl"
 
-.PHONY: preview all test install uninstall clean config docs
+.PHONY: preview all test install uninstall clean config docs check
