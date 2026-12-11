@@ -1,9 +1,9 @@
 // nwall: wallpaper for niri-dots.
 //   nwall            daemon: draws the current wallpaper on the background layer, then idles
 //   nwall set FILE   switch wallpaper (starts the daemon if needed)
-//   nwall pick       thumbnail picker (Mod+T), Static / Live / Interactive tabs; a second Mod+T closes it
+//   nwall pick       thumbnail picker (Mod+T), Static / Live tabs (Interactive once a scene exists); Mod+T again closes it
 //   nwall pick lock  the same picker, still images only: sets the lock screen's wallpaper (lock.wallpaper in theme.conf)
-//   nwall pick scene the same, for the picture under the rain / petals wallpapers (scene.image)
+//   nwall pick scene the same, for the picture a scene draws over (scene.image)
 // A live wallpaper is a video, an interactive one a scene ("scene:NAME"): nwall shows a still frame of it (the
 // poster) and starts nlive to play it on top.
 #include <cairo.h>

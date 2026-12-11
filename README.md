@@ -226,22 +226,14 @@ Build: `cd wallpaper && make && make test && make install`.
   min(video fps, refresh rate). The result replaces the original as NAME.mp4 in the same folder (never over another
   video: NAME-2.mp4). GPUs decode H.264 only up to 4K, so an 8K file decoded on the CPU at ~170 % and 1.8 GB; its
   1080p version (made in ~10 s) plays at ~9 % of a core and ~115 MB.
-- Interactive wallpapers: the picker's Interactive tab (Tab cycles Static / Live / Interactive) lists the scenes in
-  `wallpaper/scenes.hpp`: Ripples (clicks and the moving cursor send out rings), Particles (a drifting network that
-  links to the cursor; a click bursts it), Aurora (noise bands the cursor bends). Chosen as `scene:NAME`, played by
-  nlive with OpenGL ES 2 on the iGPU in the theme's accent / background colours; the poster is one frame drawn
-  off-screen. Same pause / 30 s sleep as videos; they take pointer input only on the bare desktop. Measured at 1080p:
-  Ripples ~2.5 % CPU / 9 % GPU, Particles ~4.5 % / 6 %, Aurora (30 fps) ~3 % / ~11 %, ~39 MB each.
-  To add one: a name in `scene_names`, a title in nwall's `txt.scene_titles`, a shader or draw function in `Scene`.
+- Interactive wallpapers: none ship right now (six earlier ones were removed in commit `2dd0b99` and stay in git
+  history). The support remains: a scene added to `wallpaper/scenes.hpp` (a name in `scene_names`, a title in nwall's
+  `txt.scene_titles`, its drawing in `Scene`) shows up in a third picker tab, is chosen as `scene:NAME` and is played
+  by nlive with the same pause rules as videos.
 
 Accent from wallpaper (Settings > Appearance, `accent.auto`): on every wallpaper change nwall picks the image's most
 present vivid colour (hue histogram weighted by saturation x brightness), brightens it for dark mode or darkens it for
 light mode, and writes it as the accent; all programs follow live. Picking a swatch by hand turns it off.
-- Interactive tab also has Fluid (a GPU fluid simulation the cursor stirs, clicks burst, drifts on its own when
-  idle; needs OpenGL ES 3 float targets), Rain on glass (drops and trails over a frosted picture, the cursor wipes
-  the fog) and Petals (the picture leans toward the cursor, petals fall in three depths, clicks gust). Rain and
-  Petals draw over Settings > Wallpaper > Picture for rain / petals (`scene.image`, `nwall pick scene`), else the
-  last still wallpaper. All shaders are this repo's own code.
 
 ## nnotify
 
