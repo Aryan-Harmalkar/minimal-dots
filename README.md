@@ -45,7 +45,7 @@ Arch packages (other distros: the same libraries under their names):
 
     # build
     sudo pacman -S --needed base-devel wayland wayland-protocols cairo pango librsvg libjpeg-turbo libxkbcommon \
-        libpulse sdbus-cpp nlohmann-json curl pam glib2 tesseract leptonica
+        libpulse sdbus-cpp nlohmann-json curl pam glib2 tesseract leptonica mpv
     # runtime
     sudo pacman -S --needed niri ttf-jetbrains-mono-nerd tesseract-data-eng wf-recorder rsync zip imagemagick optipng pngquant ffmpeg pipewire-pulse wireplumber \
         playerctl brightnessctl networkmanager network-manager-applet bluez power-profiles-daemon kitty
@@ -53,8 +53,8 @@ Arch packages (other distros: the same libraries under their names):
     # install them or change those three binds in niri/config.kdl
     # optional: the "Wi-Fi settings" / "Bluetooth settings" buttons in the bar popups
     sudo pacman -S --needed nm-connection-editor blueman
-    # optional: live wallpapers (nlive; libmpv is opened only when a video plays). VA-API: mesa (AMD/Intel)
-    sudo pacman -S --needed mpv
+    # live wallpapers: nlive builds against mpv's headers and opens libmpv only while a video plays.
+    # Hardware decoding (VA-API) comes with mesa on AMD / Intel
     # optional: the "subject first" wallpaper reveal (ndepth, built only when this is installed), then
     # `make -C depth model` fetches its 50 MB depth model (Depth Anything V2 Small, Apache-2.0) once, checked against its sha256
     sudo pacman -S --needed onnxruntime-cpu
@@ -65,11 +65,12 @@ runtime programs keep their names; JetBrainsMono Nerd Font comes from nerdfonts.
     # Debian / Ubuntu
     sudo apt install build-essential pkg-config libwayland-dev wayland-protocols libcairo2-dev libpango1.0-dev \
         librsvg2-dev libturbojpeg0-dev libxkbcommon-dev libpulse-dev libsdbus-c++-dev nlohmann-json3-dev \
-        libcurl4-openssl-dev libpam0g-dev libglib2.0-dev libtesseract-dev libleptonica-dev libegl-dev libgles-dev
+        libcurl4-openssl-dev libpam0g-dev libglib2.0-dev libtesseract-dev libleptonica-dev libegl-dev libgles-dev \
+        libmpv-dev
     # Fedora
     sudo dnf install gcc-c++ make pkgconf wayland-devel wayland-protocols-devel cairo-devel pango-devel \
         librsvg2-devel turbojpeg-devel libxkbcommon-devel pulseaudio-libs-devel sdbus-cpp-devel json-devel \
-        libcurl-devel pam-devel glib2-devel tesseract-devel leptonica-devel libglvnd-devel
+        libcurl-devel pam-devel glib2-devel tesseract-devel leptonica-devel libglvnd-devel mpv-devel
 
 Then, from the repo root:
 

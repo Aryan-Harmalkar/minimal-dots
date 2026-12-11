@@ -14,8 +14,8 @@ jobs:
         run: >-
           pacman -Syu --noconfirm --needed base-devel git wayland wayland-protocols cairo pango librsvg libjpeg-turbo
           libxkbcommon libpulse sdbus-cpp nlohmann-json curl pam glib2 tesseract tesseract-data-eng leptonica
-          mesa libglvnd fontconfig ttf-jetbrains-mono-nerd
-      - uses: actions/checkout@v4
+          mesa libglvnd mpv fontconfig ttf-jetbrains-mono-nerd
+      - uses: actions/checkout@v5
       - name: Build
         run: make -j"$(nproc)"
       - name: Self-tests

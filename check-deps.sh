@@ -34,6 +34,7 @@ need lib lept "copy text from the screen"
 need lib wayland-egl "live wallpapers"
 need lib egl "live wallpapers"
 need lib glesv2 "live wallpapers"
+need lib mpv "live wallpapers (its headers build nlive)"
 need lib libonnxruntime "subject-first wallpaper transition (ndepth)" optional
 
 echo "Run:"
@@ -59,7 +60,6 @@ need cmd pngquant "compress: PNGs"
 need cmd ffmpeg "compress: videos"
 need cmd zip "compress: folders"
 need cmd kitty "the terminal key (or change it in niri/config.kdl)"
-{ ldconfig -p 2>/dev/null | grep -q libmpv.so.2; } || printf '  optional  %-20s %s\n' "libmpv (mpv)" "live wallpapers"
 need cmd nm-connection-editor "the Wi-Fi settings button" optional
 need cmd blueman-manager "the Bluetooth settings button" optional
 
