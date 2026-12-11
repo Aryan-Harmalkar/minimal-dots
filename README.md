@@ -69,6 +69,10 @@ Then, from the repo root:
     make config     # copy niri/config.kdl to ~/.config/niri (an existing one is kept as config.kdl.<date>);
                     # run it again after updating; LINK=1 links it instead, to edit it here in the clone
 
+Optional, with sudo: `sudo make -C system install` lets the side panel's Camera tile switch webcams off (a udev rule
+that gives the `video` group that switch; your user must be in it: `sudo usermod -aG video $USER`, then log in again).
+The login screen has its own steps (SDDM login screen, below).
+
 `$(PREFIX)/bin` must be on niri's `$PATH`, because niri starts the programs by name; log out and in to start them.
 Each program also builds on its own: `make -C <dir>`, `make -C <dir> test`, `make -C <dir> install`.
 
