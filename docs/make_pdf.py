@@ -10,7 +10,7 @@ Flowcharts by Graphviz (dot), the PDF by headless Chromium.
 
 Usage: make docs   (or: python3 docs/make_pdf.py [OUT.pdf])
 """
-import datetime, getpass, html, os, pathlib, re, socket, subprocess, sys, tempfile, textwrap
+import base64, datetime, getpass, html, os, pathlib, re, socket, subprocess, sys, tempfile, textwrap
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 OUT = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "docs" / "niri-dots-guide.pdf"
@@ -30,7 +30,13 @@ def clean_env():  # empty XDG dirs: defaults only, nothing from this machine's s
     return env
 
 
-def inline(t):  # `code` and **bold** in already escaped text
+def image(m):  # a README picture, embedded: a file path would name this machine's folders
+    data = base64.b64encode((ROOT / html.unescape(m.group(2))).read_bytes()).decode()
+    return f'<img src="data:image/png;base64,{data}" alt="{m.group(1)}">'
+
+
+def inline(t):  # ![pictures](path), `code` and **bold** in already escaped text
+    t = re.sub(r"!\[([^\]]*)\]\(([^)]+)\)", image, t)
     t = re.sub(r"`([^`]+)`", r"<code>\1</code>", t)
     return re.sub(r"\*\*([^*]+)\*\*", r"<b>\1</b>", t)
 
@@ -632,6 +638,7 @@ table.mono td:first-child, table.mono td:nth-child(2), table.keys td:first-child
 .usage span { font: 9px "JetBrains Mono", monospace; color: #7a7f89; }
 .flow { break-inside: avoid; margin-bottom: 14px; }
 svg { max-width: 100%; height: auto; display: block; margin: 6px auto 10px; }
+img { max-width: 100%; height: auto; display: block; margin: 6px auto; border-radius: 6px; }
 .flow svg { max-height: 225mm; }
 h3.group { font-size: 11px; letter-spacing: .12em; color: #7a7f89; margin-top: 22px; }
 .page { break-inside: avoid; border: 1px solid #e6e8ec; border-radius: 8px; padding: 2px 12px 8px; margin-bottom: 10px; }
