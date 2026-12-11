@@ -28,6 +28,10 @@ The full guide â€” structure, flowcharts, every key, mouse gesture and setting â
 
 ## Install
 
+niri: tested on 26.04. The config uses `include` and the `recent-windows` switcher, so an older niri may refuse it;
+`make check` runs `niri validate` on it with yours and says so. CI builds everything and runs the self-tests on Arch
+for every push (`.github/workflows/build.yml`).
+
 Arch packages (other distros: the same libraries under their names):
 
     # build
@@ -48,6 +52,7 @@ Arch packages (other distros: the same libraries under their names):
 
 Then, from the repo root:
 
+    make check      # what is still missing here, and what each piece is for
     make            # build everything
     make test       # self-tests
     make preview    # every screen as PNGs at several font sizes, nothing shown on screen ($XDG_RUNTIME_DIR/niri-dots-preview)

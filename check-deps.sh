@@ -38,6 +38,9 @@ need lib libonnxruntime "subject-first wallpaper transition (ndepth)" optional
 
 echo "Run:"
 need cmd niri "the compositor"
+if command -v niri >/dev/null 2>&1 && ! niri validate -c "$(dirname "$0")/niri/config.kdl" >/dev/null 2>&1; then
+    printf '  TOO OLD   %-20s %s\n' "niri $(niri --version | cut -d' ' -f2)" "rejects niri/config.kdl (tested on niri 26.04)"; miss=$((miss + 1))
+fi
 fc-list : family 2>/dev/null | grep -qi "JetBrainsMono Nerd Font" || { printf '  MISSING   %-20s %s\n' "JetBrainsMono Nerd" "the font (icons included)"; miss=$((miss + 1)); }
 need cmd wpctl "volume keys (WirePlumber)"
 need cmd playerctl "media keys"

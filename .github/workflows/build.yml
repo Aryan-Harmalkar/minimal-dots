@@ -1,0 +1,22 @@
+# Builds every program and runs the self-tests on Arch Linux. No display needed: the tests draw offscreen.
+name: build
+on:
+  push:
+  pull_request:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    env:
+      XDG_RUNTIME_DIR: /tmp/xdg-runtime
+    steps:
+      - name: Packages
+        run: >-
+          pacman -Syu --noconfirm --needed base-devel git wayland wayland-protocols cairo pango librsvg libjpeg-turbo
+          libxkbcommon libpulse sdbus-cpp nlohmann-json curl pam glib2 tesseract tesseract-data-eng leptonica
+          mesa libglvnd fontconfig ttf-jetbrains-mono-nerd
+      - uses: actions/checkout@v4
+      - name: Build
+        run: make -j"$(nproc)"
+      - name: Self-tests
+        run: mkdir -p -m 700 "$XDG_RUNTIME_DIR" && make test
