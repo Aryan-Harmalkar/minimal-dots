@@ -1868,6 +1868,47 @@ void read_music_more() {
     if (music_top() != top || (music_app() >= 0) != vol) popup_resize();  // a row came or went
 }
 
+// playerctld makes whatever started playing last its active player, so a browser tab's notification sound (WhatsApp
+// Web) takes over, then stops: the bar hides and media keys go to that tab while the music plays on. How many Shifts
+// bring back a player still playing when the front one isn't: the one that played before, or with no history yet,
+// the first one playing. 0: leave it.
+int shifts_to_playing(const std::vector<std::string>& names, const std::vector<bool>& playing, const std::string& prev) {
+    if (names.empty() || playing[0]) return 0;
+    for (size_t i = 1; i < names.size(); i++)
+        if (playing[i] && (prev.empty() || names[i] == prev)) return int(i);
+    return 0;
+}
+
+std::string player_status(const std::string& bus) {
+    try {
+        auto p = sdbus::createProxy(*sbus, sdbus::ServiceName{bus}, sdbus::ObjectPath{"/org/mpris/MediaPlayer2"});
+        sdbus::Variant v = p->getProperty("PlaybackStatus").onInterface(PLAYER);
+        return v.containsValueOfType<std::string>() ? v.get<std::string>() : "";
+    } catch (const sdbus::Error&) { return ""; }
+}
+
+std::string play_cur, play_prev;  // the player that was in front while playing, and the one before it
+
+// True when it moved a playing player to the front (playerctld then signals, and read_music runs again for it).
+bool keep_playing_player(bool front_playing) {
+    std::vector<std::string> names;
+    try {
+        sdbus::Variant v = mpris->getProperty("PlayerNames").onInterface(PLAYERCTLD);
+        if (v.containsValueOfType<std::vector<std::string>>()) names = v.get<std::vector<std::string>>();
+    } catch (const sdbus::Error&) { return false; }
+    if (names.empty()) return false;
+    if (front_playing) {
+        if (names[0] != play_cur) { play_prev = play_cur; play_cur = names[0]; }
+        return false;
+    }
+    std::vector<bool> playing(names.size());
+    for (size_t i = 1; i < names.size(); i++) playing[i] = player_status(names[i]) == "Playing";
+    int n = shifts_to_playing(names, playing, play_prev);
+    try { for (int i = 0; i < n; i++) mpris->callMethod("Shift").onInterface(PLAYERCTLD); }
+    catch (const sdbus::Error& e) { fprintf(stderr, "nbar: player back to front: %s\n", e.what()); return false; }
+    return n > 0;
+}
+
 void read_music() {
     Music m;
     try {
@@ -1897,6 +1938,7 @@ void read_music() {
             m.pos = mus.pos;
         }
     } catch (const sdbus::Error&) {}  // no player: hide the module
+    if (keep_playing_player(m.status == "Playing")) return;  // don't show the stopped tab for a moment
     if (pop == P_MUSIC && !m.status.empty() && !mus.status.empty()) {  // the open popup animates what changed
         if (m.trackid != mus.trackid || m.title != mus.title) { track_t0 = mono_ms(); track_anim_dir = track_dir; track_dir = 1; }
         if (m.status != mus.status) pp_t0 = mono_ms();
@@ -6780,6 +6822,16 @@ void selftest() {
         std::vector<MemApp> apps = {{"app-niri-nbar-12.scope", "nbar", 9u << 30}, {"app-niri-sh-40.scope", "firefox", 3u << 30},
                                     {"app-niri-kitty-7.scope", "kitty", 1u << 30}};
         assert(biggest_app(apps).name == "firefox" && biggest_app({}).unit.empty());
+    }
+    {  // a notification sound took the front and stopped: the player still playing comes back; otherwise nothing moves
+        std::vector<std::string> n = {"tab", "spotify", "video"};
+        assert(shifts_to_playing(n, {false, true, false}, "spotify") == 1);
+        assert(shifts_to_playing(n, {false, true, true}, "video") == 2);    // the one that played before, not just any
+        assert(shifts_to_playing(n, {false, true, false}, "") == 1);        // no history yet: the first one playing
+        assert(shifts_to_playing(n, {false, false, false}, "spotify") == 0);  // you paused it: stays
+        assert(shifts_to_playing(n, {true, true, false}, "spotify") == 0);  // the front one plays
+        assert(shifts_to_playing(n, {false, false, true}, "spotify") == 0);  // the one before stopped too: don't jump to another
+        assert(shifts_to_playing({}, {}, "") == 0);
     }
     {  // now-playing popup: player names, heights per style and row, the progress counting on between reads
         assert(player_label("org.mpris.MediaPlayer2.firefox.instance_1_23") == "Firefox" && player_label("org.mpris.MediaPlayer2.spotify") == "Spotify");
