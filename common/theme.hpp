@@ -83,6 +83,12 @@ struct Theme {
     int week_start = 1;                       // calendar weeks start on: 0 Sunday, 1 Monday
     int corner_delay = 200;                   // ms the pointer rests in the hot corner before the side panel opens
     int edge_window = 1200;                   // ms: two pushes into the left edge within this open the tools panel
+    // the bar's now-playing popup (nbar)
+    std::string music_style = "compact";      // compact | cover | ambient (the cover blurred behind it)
+    std::string music_colours = "theme";      // theme | art: its accent from the cover's strongest colour
+    std::string music_motion = "full";        // full | subtle | off
+    bool music_smooth = true;                 // the progress bar moves every frame while the popup is open
+    std::map<std::string, bool> music_show;   // music.show.*; missing = the default in music_shows()
     // live (video) wallpaper, played by nlive
     bool live_enabled = true;
     std::string live_pause = "maximized";  // never | maximized | any: pause while a window covers the screen / any is open
@@ -151,6 +157,12 @@ inline bool saver_does(const std::string& action) {
 inline const char* tools_items[] = {"region", "screen", "window", "record_full", "record_area", "transfer", "compress"};
 inline constexpr int TOOLS_ITEMS = sizeof(tools_items) / sizeof(*tools_items);
 inline bool tools_shows(const std::string& m) { auto it = theme.tools_show.find(m); return it == theme.tools_show.end() || it->second; }
+inline const char* music_items[] = {"album", "shuffle", "player", "volume", "bars"};
+inline constexpr int MUSIC_ITEMS = sizeof(music_items) / sizeof(*music_items);
+inline bool music_shows(const std::string& m) {  // all shown by default but the volume row
+    auto it = theme.music_show.find(m);
+    return it == theme.music_show.end() ? m != "volume" : it->second;
+}
 
 inline const char* overlay_items[] = {"cpu", "gpu", "dgpu", "fans", "ram", "battery", "clock", "net", "fps"};
 inline constexpr int OVERLAY_ITEMS = sizeof(overlay_items) / sizeof(*overlay_items);
@@ -268,6 +280,11 @@ inline void load_theme() {
         else if (k == "calendar.week_start") theme.week_start = v == "sunday" || v == "0" ? 0 : 1;
         else if (k == "panel.corner_delay") theme.corner_delay = std::clamp(atoi(v.c_str()), 0, 2000);
         else if (k == "tools.edge_window") theme.edge_window = std::clamp(atoi(v.c_str()), 300, 5000);
+        else if (k == "music.style") theme.music_style = v == "cover" || v == "ambient" ? v : "compact";
+        else if (k == "music.colours") theme.music_colours = v == "art" ? "art" : "theme";
+        else if (k == "music.motion") theme.music_motion = v == "subtle" || v == "off" ? v : "full";
+        else if (k == "music.smooth") theme.music_smooth = yes(v);
+        else if (k.rfind("music.show.", 0) == 0) theme.music_show[k.substr(11)] = yes(v);
         else if (k.rfind("limit.", 0) == 0) { if (int m = std::clamp(atoi(v.c_str()), 0, 1440)) theme.app_limits[k.substr(6)] = m; }
         else if (k.rfind("saver.do.", 0) == 0) theme.saver_on[k.substr(9)] = yes(v);
         else if (k == "saver.dim") theme.saver_dim = std::clamp(atoi(v.c_str()), 0, 90);
@@ -426,7 +443,12 @@ inline bool save_theme() {
       << "shot.record_audio = " << (theme.shot_audio ? "true" : "false") << "   # recordings take the sound you hear\n"
       << "clock.24h = " << (theme.clock_24h ? "true" : "false") << "\n"
       << "clock.seconds = " << (theme.clock_seconds ? "true" : "false") << "\n"
-      << "calendar.week_start = " << (theme.week_start ? "monday" : "sunday") << "\n";
+      << "calendar.week_start = " << (theme.week_start ? "monday" : "sunday") << "\n"
+      << "music.style = " << theme.music_style << "   # now-playing popup: compact | cover | ambient\n"
+      << "music.colours = " << theme.music_colours << "   # theme | art (the cover's strongest colour)\n"
+      << "music.motion = " << theme.music_motion << "   # full | subtle | off\n"
+      << "music.smooth = " << (theme.music_smooth ? "true" : "false") << "   # progress moves every frame while open\n";
+    for (auto m : music_items) o << "music.show." << m << " = " << (music_shows(m) ? "true" : "false") << "\n";
     o << "\n"
       << "live.enabled = " << (theme.live_enabled ? "true" : "false") << "\n"
       << "live.pause = " << theme.live_pause << "   # never | maximized | any\n"

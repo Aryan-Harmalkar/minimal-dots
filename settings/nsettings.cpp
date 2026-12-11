@@ -56,7 +56,7 @@ namespace fs = std::filesystem;
 // ── config: every text, text size and pixel size lives here (colours: common/theme.hpp) ──
 // Pages in sidebar order; GROUP_FIRST below marks where each group starts.
 enum Page { APPEARANCE, FONTS, SIZES,
-            BAR, PANEL, TOOLS, NOTIFICATIONS, DISPLAY,
+            BAR, MUSIC, PANEL, TOOLS, NOTIFICATIONS, DISPLAY,
             WALLPAPER, LIVE, LOCKSCREEN,
             SCREENTIME, BREAKS, LIMITS, TIMER, GAME,
             BATTERY, SAVER, IDLE,
@@ -69,13 +69,13 @@ constexpr int MODULE_COUNT = sizeof(bar_modules) / sizeof(*bar_modules);
 struct Strings {
     std::string title = "Settings";
     std::string pages[PAGE_COUNT] = {"Appearance", "Fonts", "Sizes",
-                                     "Bar", "Side panel", "Tools panel", "Notifications", "Displays",
+                                     "Bar", "Now playing", "Side panel", "Tools panel", "Notifications", "Displays",
                                      "Wallpaper", "Live wallpaper", "Lock screen",
                                      "Screen time", "Breaks", "App limits", "Timer", "Game mode",
                                      "Battery", "Battery saver", "Idle & sleep",
                                      "Keyboard", "Clipboard", "Screenshots", "Storage", "Memory", "About"};
     std::string icons[PAGE_COUNT] = {"󰏘", "󰛖", "󰁌",
-                                     "󰕮", "󰍜", "󰙅", "󰂚", "󰍹",
+                                     "󰕮", "󰝚", "󰍜", "󰙅", "󰂚", "󰍹",
                                      "󰸉", "󰕧", "󰌾",
                                      "󱎫", "󰾪", "󰔟", "󰔛", "󰊴",
                                      "󰁹", "󰌪", "󰒲",
@@ -191,6 +191,18 @@ struct Strings {
     std::string mode_fmt = "%d × %d  ·  %.0f Hz";
     // bar
     std::string bar_card = "Style", bar_style = "Bar style", items_card = "Items";
+    // now playing (the bar's music popup)
+    std::string music_look_card = "Look", music_style = "Style", music_style_desc = "The popup of the bar's music item";
+    std::string music_styles[3] = {"Compact", "Cover", "Ambient"}, music_style_keys[3] = {"compact", "cover", "ambient"};
+    std::string music_colours = "Colours", music_colours_desc = "From album art: the cover's strongest colour";
+    std::string music_colour_opts[2] = {"Theme accent", "From album art"};
+    std::string music_motion_card = "Motion", music_motion = "Animations", music_motion_desc = "Opening, track changes, play / pause";
+    std::string music_motions[3] = {"Full", "Subtle", "Off"}, music_motion_keys[3] = {"full", "subtle", "off"};
+    std::string music_smooth = "Smooth progress", music_smooth_desc = "Moves every frame while open; off: once a second";
+    std::string music_show_card = "Show";
+    std::string music_show_names[MUSIC_ITEMS] = {"Album name", "Shuffle & repeat", "Player name & switcher", "Volume", "Playing bars"};
+    std::string music_show_descs[MUSIC_ITEMS] = {"Under the artist", "When the player has them", "Arrows with two or more players",
+                                                 "The player's own volume", "Small moving bars while it plays"};
     std::string clock_card = "Clock & calendar", clock_24h = "24-hour clock", clock_24h_desc = "Off: 1:30 PM", clock_secs = "Show seconds";
     std::string week_start = "Weeks start on", week_days[2] = {"Sunday", "Monday"};
     std::string styles[3] = {"Fixed", "Floating", "Minimal"};
@@ -925,6 +937,31 @@ void page_tools() {
     r = label(t, txt.compress_q, txt.compress_q_desc);
     segmented(r, t, {txt.compress_qs[0], txt.compress_qs[1], txt.compress_qs[2]}, theme.compress_quality,
               [](int i) { theme.compress_quality = i; commit(); });
+}
+
+// The bar's now-playing popup (theme music.*): nbar follows each change at once, also while the popup is open.
+void page_music() {
+    double t = card(txt.music_look_card, 2);
+    double r = label(t, txt.music_style, txt.music_style_desc);
+    int si = int(std::find(txt.music_style_keys, txt.music_style_keys + 3, theme.music_style) - txt.music_style_keys);
+    segmented(r, t, {txt.music_styles[0], txt.music_styles[1], txt.music_styles[2]}, si, [](int i) { theme.music_style = txt.music_style_keys[i]; commit(); });
+    double y = t + cfg.row_h;
+    r = label(y, txt.music_colours, txt.music_colours_desc);
+    segmented(r, y, {txt.music_colour_opts[0], txt.music_colour_opts[1]}, theme.music_colours == "art", [](int i) { theme.music_colours = i ? "art" : "theme"; commit(); });
+    t = card(txt.music_motion_card, 2);
+    r = label(t, txt.music_motion, txt.music_motion_desc);
+    int mi = int(std::find(txt.music_motion_keys, txt.music_motion_keys + 3, theme.music_motion) - txt.music_motion_keys);
+    segmented(r, t, {txt.music_motions[0], txt.music_motions[1], txt.music_motions[2]}, mi, [](int i) { theme.music_motion = txt.music_motion_keys[i]; commit(); });
+    y = t + cfg.row_h;
+    r = label(y, txt.music_smooth, txt.music_smooth_desc);
+    toggle(r, y, theme.music_smooth, [](bool on) { theme.music_smooth = on; commit(); });
+    t = card(txt.music_show_card, MUSIC_ITEMS);
+    for (int i = 0; i < MUSIC_ITEMS; i++) {
+        y = t + i * cfg.row_h;
+        r = label(y, txt.music_show_names[i], txt.music_show_descs[i]);
+        std::string key = music_items[i];
+        toggle(r, y, music_shows(key), [key](bool on) { theme.music_show[key] = on; commit(); });
+    }
 }
 
 void page_panel() {
@@ -2002,7 +2039,7 @@ void page_about() {
 }
 
 void (*pages[PAGE_COUNT])() = {page_appearance, page_fonts, page_sizes,
-                               page_bar, page_panel, page_tools, page_notifications, page_display,
+                               page_bar, page_music, page_panel, page_tools, page_notifications, page_display,
                                page_wallpaper, page_live, page_lockscreen,
                                page_screentime, page_breaks, page_limits, page_timer, page_game,
                                page_battery, page_saver, page_idle,
@@ -2629,6 +2666,7 @@ void selftest() {
             for (int i : search_in(found_index, q, cfg.search_max)) if (found_index[i].page == p) return true;
             return false;
         };
+        assert(on("animations", MUSIC) && on("playing bars", MUSIC));
         assert(on("weeks start", BAR) && on("oom", MEMORY) && on("clipboard history", CLIPBOARD) && on("preset", TIMER));
         assert(on("popup time", NOTIFICATIONS) && on("corner delay", PANEL) && on("record sound", SCREENSHOTS) && on("depth maps", STORAGE));
     }

@@ -19,6 +19,7 @@
 #include "shm.hpp"
 #include "wheel.hpp"
 #include "font.hpp"
+#include "colour.hpp"
 #include "theme.hpp"
 #include "battery.hpp"
 #include "fps.hpp"
@@ -80,6 +81,7 @@ struct Strings {
     std::string saver = "󰌪 saver", balanced = "󰾅 balanced", turbo = "󰓅 turbo";
     std::string music = "󰝚", unknown_title = "Unknown title";
     std::string prev = "󰒮", play = "󰐊", pause = "󰏤", next = "󰒭";
+    std::string shuffle = "󰒝", repeat = "󰑖", repeat_one = "󰑘", player_prev = "󰅁", player_next = "󰅂", music_vol = "󰕾";
     std::string wifi_title = "Wi-Fi", scanning = "Scanning…", wifi_off = "Wi-Fi is off";
     std::string connected = "connected", lock = "󰌾", forget = "󰆴", settings = "󰒓  Network settings";
     std::string osd_muted = "󰖁", rec = "󰑊", short_sep = "·";
@@ -268,7 +270,23 @@ struct Config {
     int icon_gap = 10;       // icon to label in popup rows
     int line_w = 1;          // borders and separators
     int gap_artist = 12, gap_progress = 6, gap_times = 10;  // music popup vertical gaps
-    int art_size = 56, art_radius = 8, art_gap = 12;      // album art square
+    int art_size = 64, art_radius = 10, art_gap = 14;     // album art square
+    // now-playing popup (theme music.*): its styles, controls and motion
+    int cover_radius = 12, cover_gap = 16;                    // cover style: the art across the top
+    int music_top_h = 22, music_top_gap = 12;                 // the row with the playing bars, the player's name and switcher
+    int eq_bars = 3, eq_bar_w = 3, eq_bar_gap = 2, eq_bar_h = 10;  // playing bars
+    double eq_low = 0.3;                                      // a bar's lowest height (share of eq_bar_h)
+    int eq_period_ms[3] = {900, 700, 1100};                   // each bar's beat
+    double music_caps_spacing = 1.5;                          // the player's name: small spaced capitals (pt)
+    int play_btn = 44, toggle_w = 32, toggle_dot = 4;         // the accent play button; shuffle / repeat and their "on" dot
+    int seek_thumb = 12, seek_grow = 2, hover_ms = 150;       // over the progress bar: a handle shows, the bar thickens
+    int press_ms = 120; double press_scale = 0.9;             // a clicked button dips
+    int music_vol_gap = 10, music_vol_row = 24, music_vol_h = 3, music_vol_knob = 4;  // the player's own volume
+    int ambient_px = 6;                                       // ambient: the cover shrunk to this and stretched back (the blur)
+    double ambient_zoom = 1.3, ambient_alpha = 0.6, ambient_veil = 0.55;
+    int cover_art_min = 200;                                  // cover style: a cached cover narrower than this is fetched bigger
+    struct Motion { int open_ms; double rise_px, scale; int track_ms; double slide_px; int icon_ms; double icon_turn; };
+    Motion motions[3] = {{220, 8, 0.96, 260, 14, 160, M_PI / 2}, {170, 6, 1, 200, 0, 120, 0}, {0, 0, 1, 0, 0, 0, 0}};  // full, subtle, off
     int seek_slop = 8;       // grab area above/below the progress bar
     // behaviour
     int vol_step = 5, bri_step = 5;  // percent per step
@@ -311,8 +329,9 @@ struct Config {
     std::string usage_dir = "quickshell";  // under $XDG_DATA_HOME; same file as the old DARK_NIRI tracker, so totals carry over
     long art_max_bytes = 2 << 20;               // refuse bigger downloads (data budget)
     int art_timeout_s = 15;
-    // shortcut: Spotify-only swap to its 64px cover (~3 KB instead of ~80 KB), other players fetch their URL as-is
-    std::string spotify_art_big = "ab67616d0000b273", spotify_art_small = "ab67616d00004851";
+    // shortcut: Spotify-only swap to its 64px cover (~3 KB instead of ~80 KB; 300 px for the cover style), other players
+    // fetch their URL as-is
+    std::string spotify_art_big = "ab67616d0000b273", spotify_art_small = "ab67616d00004851", spotify_art_mid = "ab67616d00001e02";
 } cfg;
 
 int line_h(double pt) { return std::max(int(pt * theme.font_scale * 96.0 / 72.0 * cfg.line_spacing + 0.5), text_h(pt)); }
@@ -346,6 +365,9 @@ void fit_sizes() {
                          {&cfg.osd_w, d.osd_w}, {&cfg.osd_h, d.osd_h}, {&cfg.osd_pad, d.osd_pad}, {&cfg.osd_gap, d.osd_gap},
                          {&cfg.icon_gap, d.icon_gap}, {&cfg.gap_artist, d.gap_artist}, {&cfg.gap_progress, d.gap_progress},
                          {&cfg.gap_times, d.gap_times}, {&cfg.art_size, d.art_size}, {&cfg.art_gap, d.art_gap},
+                         {&cfg.cover_gap, d.cover_gap}, {&cfg.music_top_h, d.music_top_h}, {&cfg.music_top_gap, d.music_top_gap},
+                         {&cfg.play_btn, d.play_btn}, {&cfg.toggle_w, d.toggle_w}, {&cfg.music_vol_gap, d.music_vol_gap},
+                         {&cfg.music_vol_row, d.music_vol_row},
                          {&cfg.break_w, d.break_w}, {&cfg.break_h, d.break_h}, {&cfg.break_pad, d.break_pad},
                          {&cfg.break_btn_h, d.break_btn_h}, {&cfg.break_btn_pad, d.break_btn_pad},
                          {&cfg.timer_w, d.timer_w}, {&cfg.timer_big_h, d.timer_big_h}})
@@ -491,10 +513,25 @@ struct Ws {
     bool operator==(const Ws&) const = default;
 };
 struct Music {
-    std::string status, title, artist, trackid, art_url;
+    std::string status, title, artist, album, trackid, art_url;
     int64_t len = 0, pos = 0;  // microseconds
     bool operator==(const Music&) const = default;
 };
+// The now-playing popup's extras, read only while it is open: shuffle and loop (-1: the player has none; loop 1 playlist,
+// 2 track) and playerctld's players, the active one first.
+struct MusicMore {
+    int shuffle = -1, loop = -1;
+    std::vector<std::string> players;
+    bool operator==(const MusicMore&) const = default;
+} mmore;
+int64_t pos_at;                                       // mono ms when mus.pos was read: the progress counts on from there
+int64_t track_t0, art_t0, pp_t0, hover_t0, press_t0;  // a track change, a late cover, play / pause, the seek hover, a click
+int track_dir = 1, track_anim_dir = 1;                // the next skip's side (set by a click), the running change's
+int press_act = -1;
+bool seek_hover;
+double seek_band_y0, seek_band_y1;
+bool music_top();
+int music_app();
 struct Ap {
     std::string path, ssid; int strength; bool secure, active, saved = false; std::string conn;
     bool operator==(const Ap&) const = default;
@@ -1613,7 +1650,7 @@ void pulse_state(pa_context* c, void*) {
                 mic_query();
             }
             query_sink();
-            if (pop == P_AUDIO) refresh_audio();
+            if (pop == P_AUDIO || (pop == P_MUSIC && music_shows("volume"))) refresh_audio();
         }, nullptr);
         pa_operation_unref(pa_context_subscribe(c, pa_subscription_mask_t(PA_SUBSCRIPTION_MASK_SINK | PA_SUBSCRIPTION_MASK_SERVER |
             PA_SUBSCRIPTION_MASK_SOURCE | PA_SUBSCRIPTION_MASK_SINK_INPUT), nullptr, nullptr));
@@ -1682,13 +1719,16 @@ void read_pos() {
         sdbus::Variant p = mpris->getProperty("Position").onInterface(PLAYER);
         Music m = mus;
         m.pos = as_int(p);
+        pos_at = mono_ms();
         set(mus, m);
     } catch (const sdbus::Error&) {}
 }
 
 // ── album art: cached on disk, fetched once on a worker thread ───────────────
 cairo_surface_t* art;
-std::string art_for, art_pending, art_failed;
+cairo_surface_t *art_small, *art_old, *art_old_small;  // ambient's few-pixel copy; the cover before a track change
+uint32_t art_tint;                                     // the cover's strongest colour (theme music.colours = art)
+std::string art_for, art_pending, art_failed, art_big_tried;
 int art_efd = -1;
 
 std::string art_path(const std::string& url) {
@@ -1716,23 +1756,55 @@ void download(const std::string& url, const std::string& path) {  // runs on a w
     else remove(part.c_str());
 }
 
-void ensure_art() {
+// A cover just loaded: its colour and ambient's few-pixel copy; `fade`: it came late, so it fades in.
+void art_ready(bool fade) {
+    if (art_small) { cairo_surface_destroy(art_small); art_small = nullptr; }
+    art_tint = 0;
+    if (!art) return;
+    art_tint = vivid_accent(art, theme.mode == "light");
+    int n = cfg.ambient_px;
+    art_small = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, n, n);
+    cairo_t* c = cairo_create(art_small);
+    cairo_scale(c, double(n) / cairo_image_surface_get_width(art), double(n) / cairo_image_surface_get_height(art));
+    cairo_set_source_surface(c, art, 0, 0);
+    cairo_pattern_set_filter(cairo_get_source(c), CAIRO_FILTER_GOOD);
+    cairo_paint(c);
+    cairo_destroy(c);
+    if (fade) art_t0 = mono_ms();
+}
+
+// `late`: the same track's cover again (downloaded, or bigger): swapped in place, not cross-faded as a new track's.
+void ensure_art(bool late = false) {
     const std::string& u = mus.art_url;
     if (u == art_for) return;
-    if (art) { cairo_surface_destroy(art); art = nullptr; }
+    bool had = art;
+    if (art && late) cairo_surface_destroy(art);
+    else if (art) {  // kept to cross-fade from while the track change animates
+        if (art_old) cairo_surface_destroy(art_old);
+        if (art_old_small) cairo_surface_destroy(art_old_small);
+        art_old = art;
+        art_old_small = art_small;
+        art_small = nullptr;
+    }
+    art = nullptr;
     art_for = u;
     pdirty = true;
     if (u.starts_with("file://")) {
         if (char* fn = g_filename_from_uri(u.c_str(), nullptr, nullptr)) { art = load_image(fn); g_free(fn); }
+        art_ready(late && !had);
         return;
     }
-    if (!u.starts_with("http") || u == art_failed) return;
-    std::string path = art_path(u);
-    if ((art = load_image(path)) || art_pending == u || !art_pending.empty()) return;
-    art_pending = u;
-    std::string fetch = u;
+    if (!u.starts_with("http") || u == art_failed) { art_ready(false); return; }
+    std::string path = art_path(u), fetch = u;
+    bool big = theme.music_style == "cover";
     if (auto i = fetch.find(cfg.spotify_art_big); i != std::string::npos)
-        fetch.replace(i, cfg.spotify_art_big.size(), cfg.spotify_art_small);
+        fetch.replace(i, cfg.spotify_art_big.size(), big ? cfg.spotify_art_mid : cfg.spotify_art_small);
+    art = load_image(path);
+    art_ready(late && !had && art);
+    if (art && (!big || fetch == u || art_big_tried == u || cairo_image_surface_get_width(art) >= cfg.cover_art_min)) return;
+    if (art_pending == u || !art_pending.empty()) return;
+    if (art) art_big_tried = u;  // once: the bigger cover goes over the small one (the lock screen reads the same file)
+    art_pending = u;
     // shortcut: cache never shrinks (~3 KB per Spotify song), add pruning if it ever matters
     std::thread([fetch, path] {
         download(fetch, path);
@@ -1747,7 +1819,7 @@ void art_done_cb(pa_mainloop_api*, pa_io_event*, int fd, pa_io_event_flags_t, vo
     if (!fs::exists(art_path(art_pending))) art_failed = art_pending;  // don't retry a broken URL
     art_pending.clear();
     art_for.clear();  // force ensure_art to look again
-    ensure_art();
+    ensure_art(true);
 }
 
 // ── seeking ──────────────────────────────────────────────────────────────────
@@ -1770,7 +1842,30 @@ void seek_commit() {
     }
     Music m = mus;
     m.pos = seek_pos;
+    pos_at = mono_ms();
     set(mus, m);
+}
+
+constexpr const char* PLAYERCTLD = "com.github.altdesktop.playerctld";
+
+// The popup's extras: shuffle, repeat and playerctld's player list. Read only while it is open.
+void read_music_more() {
+    MusicMore m;
+    try {
+        sdbus::Variant v = mpris->getProperty("Shuffle").onInterface(PLAYER);
+        if (v.containsValueOfType<bool>()) m.shuffle = v.get<bool>();
+    } catch (const sdbus::Error&) {}
+    try {
+        sdbus::Variant v = mpris->getProperty("LoopStatus").onInterface(PLAYER);
+        if (v.containsValueOfType<std::string>()) { auto l = v.get<std::string>(); m.loop = l == "Track" ? 2 : l == "Playlist" ? 1 : 0; }
+    } catch (const sdbus::Error&) {}
+    try {
+        sdbus::Variant v = mpris->getProperty("PlayerNames").onInterface(PLAYERCTLD);
+        if (v.containsValueOfType<std::vector<std::string>>()) m.players = v.get<std::vector<std::string>>();
+    } catch (const sdbus::Error&) {}
+    bool top = music_top(), vol = music_app() >= 0;
+    set(mmore, m);
+    if (music_top() != top || (music_app() >= 0) != vol) popup_resize();  // a row came or went
 }
 
 void read_music() {
@@ -1790,6 +1885,8 @@ void read_music() {
                     if (!a.empty()) m.artist = a[0];
                 } else if (it->second.containsValueOfType<std::string>()) m.artist = it->second.get<std::string>();
             }
+            if (auto it = meta.find("xesam:album"); it != meta.end() && it->second.containsValueOfType<std::string>())
+                m.album = it->second.get<std::string>();
             if (auto it = meta.find("mpris:length"); it != meta.end()) m.len = as_int(it->second);
             if (auto it = meta.find("mpris:trackid"); it != meta.end()) {
                 if (it->second.containsValueOfType<sdbus::ObjectPath>()) m.trackid = it->second.get<sdbus::ObjectPath>();
@@ -1800,9 +1897,13 @@ void read_music() {
             m.pos = mus.pos;
         }
     } catch (const sdbus::Error&) {}  // no player: hide the module
+    if (pop == P_MUSIC && !m.status.empty() && !mus.status.empty()) {  // the open popup animates what changed
+        if (m.trackid != mus.trackid || m.title != mus.title) { track_t0 = mono_ms(); track_anim_dir = track_dir; track_dir = 1; }
+        if (m.status != mus.status) pp_t0 = mono_ms();
+    }
     set(mus, m);
     if (m.status.empty() && pop == P_MUSIC) close_popup();
-    if (pop == P_MUSIC) { read_pos(); ensure_art(); }
+    if (pop == P_MUSIC) { read_pos(); ensure_art(); read_music_more(); }
 }
 
 void read_power() {
@@ -2620,7 +2721,8 @@ using Group = std::vector<Seg>;
 
 enum PAct { PA_PREV, PA_PLAY, PA_NEXT, PA_SEEK, PA_WIFI_TOGGLE, PA_CONNECT, PA_FORGET, PA_SETTINGS, PA_DND, PA_CLEAR, PA_BT_POWER, PA_BT_DEV, PA_BT_SETTINGS, PA_SINK, PA_SOURCE, PA_MUTE, PA_VOL, PA_CAL_PREV, PA_CAL_NEXT, PA_CAL_TODAY, PA_ST_DAY,
             PA_TRAY_EXPAND, PA_TRAY_OPEN, PA_TRAY_QUIT, PA_TRAY_ITEM,
-            PA_TM_TAB, PA_SW_TOGGLE, PA_SW_LAP, PA_SW_RESET, PA_CD_PRESET, PA_CD_TOGGLE, PA_CD_MINUS, PA_CD_PLUS, PA_CD_RESET };
+            PA_TM_TAB, PA_SW_TOGGLE, PA_SW_LAP, PA_SW_RESET, PA_CD_PRESET, PA_CD_TOGGLE, PA_CD_MINUS, PA_CD_PLUS, PA_CD_RESET,
+            PA_SHUFFLE, PA_LOOP, PA_PLAYER_PREV, PA_PLAYER_NEXT };
 struct PHit { double x0, y0, x1, y1; PAct act; int idx; };
 std::vector<PHit> phits;
 
@@ -2834,10 +2936,67 @@ void draw() {
 }
 
 // ── popups ───────────────────────────────────────────────────────────────────
+// ── now-playing popup (theme music.*): compact, cover or ambient; motion full, subtle or off ──
+double ease_out(double t);
+double ease_in(double t);
+const Config::Motion& motion() { return cfg.motions[theme.music_motion == "off" ? 2 : theme.music_motion == "subtle" ? 1 : 0]; }
+uint32_t music_accent() { return theme.music_colours == "art" && art_tint ? art_tint : pal.accent; }
+
+// Shown position (µs): counts on from the last read while playing, so the player isn't asked every frame.
+int64_t music_pos() {
+    if (seeking) return seek_pos;
+    int64_t pos = mus.pos;
+    if (mus.status == "Playing" && pos_at) pos += (mono_ms() - pos_at) * 1000;
+    return mus.len > 0 ? std::min(pos, mus.len) : pos;
+}
+
+std::string player_label(const std::string& bus) {  // org.mpris.MediaPlayer2.firefox.instance_1_23 -> Firefox
+    static const std::string pre = "org.mpris.MediaPlayer2.";
+    std::string n = bus.rfind(pre, 0) == 0 ? bus.substr(pre.size()) : bus;
+    n = n.substr(0, n.find('.'));
+    if (!n.empty()) n[0] = char(toupper((unsigned char)n[0]));
+    return n;
+}
+
+int music_app() {  // the shown player's own audio stream in `apps`, found by name; -1 = none
+    auto lower = [](std::string t) { for (auto& ch : t) ch = char(tolower((unsigned char)ch)); return t; };
+    std::string n = mmore.players.empty() ? "" : lower(player_label(mmore.players[0]));
+    if (n.empty()) return -1;
+    for (size_t i = 0; i < apps.size(); i++) if (lower(apps[i].label).find(n) != std::string::npos) return int(i);
+    return -1;
+}
+
+bool music_top() { return music_shows("bars") || (music_shows("player") && !mmore.players.empty()); }
+int music_text_h() { return line_h(cfg.title_pt) + line_h(cfg.popup_pt) + (music_shows("album") ? line_h(cfg.small_pt) : 0); }
+
+int music_height() {
+    int p = cfg.popup_pad, h = 2 * p, text = music_text_h();
+    if (music_top()) h += cfg.music_top_h + cfg.music_top_gap;
+    if (theme.music_style == "cover") h += cfg.music_w - 2 * p + cfg.cover_gap + text;
+    else h += std::max(cfg.art_size, text);
+    h += cfg.gap_artist + cfg.progress_h + cfg.gap_progress + line_h(cfg.small_pt) + cfg.gap_times + cfg.play_btn;
+    if (music_shows("volume") && music_app() >= 0) h += cfg.music_vol_gap + cfg.music_vol_row;
+    return h;
+}
+
+bool music_moving() {  // something in the popup changes by itself: draw it again next frame
+    const auto& mo = motion();
+    int64_t now = mono_ms();
+    auto on = [now](int64_t t0, int ms) { return t0 && now - t0 < ms; };
+    return on(track_t0, mo.track_ms) || on(art_t0, mo.track_ms) || on(pp_t0, mo.icon_ms) || on(hover_t0, cfg.hover_ms) ||
+           on(press_t0, cfg.press_ms) || (mus.status == "Playing" && (theme.music_smooth || (music_shows("bars") && mo.track_ms > 0)));
+}
+
+void music_hover(double x, double y) {  // over the progress bar: its handle shows
+    bool h = x >= seek_x0 && x <= seek_x0 + seek_w && y >= seek_band_y0 && y <= seek_band_y1;
+    if (h == seek_hover) return;
+    seek_hover = h;
+    hover_t0 = motion().track_ms ? mono_ms() : 0;
+    pdirty = true;
+}
+
 int popup_height(Pop p) {
-    if (p == P_MUSIC)
-        return 2 * cfg.popup_pad + cfg.art_size + cfg.gap_artist + cfg.progress_h + cfg.gap_progress +
-               line_h(cfg.small_pt) + cfg.gap_times + cfg.btn;
+    if (p == P_MUSIC) return music_height();
     if (p == P_NOTIF) return cfg.popup_pad + 2 * cfg.row_h + cfg.notif_rows * cfg.notif_row_h + 2 * cfg.line_w;
     if (p == P_BT) return cfg.popup_pad + (cfg.bt_rows + 2) * cfg.row_h + 2 * cfg.line_w;  // header + devices + footer
     if (p == P_TRAY) {  // title, one row per app, the expanded app's menu
@@ -2859,49 +3018,164 @@ int popup_height(Pop p) {
     return cfg.popup_pad + (cfg.wifi_rows + 2) * cfg.row_h + 2 * cfg.line_w;  // header + rows + footer + 2 separators
 }
 
+void rgba(cairo_t* cr, uint32_t c, double a) { cairo_set_source_rgba(cr, (c >> 16 & 255) / 255.0, (c >> 8 & 255) / 255.0, (c & 255) / 255.0, a); }
+
+// A cover cropped to fill the s x s square at (x, y), moved dx, at alpha a.
+void paint_cover(cairo_t* cr, cairo_surface_t* img, double x, double y, double s, double dx, double a) {
+    if (!img || a <= 0) return;
+    int w = cairo_image_surface_get_width(img), h = cairo_image_surface_get_height(img);
+    double k = s / std::min(w, h);
+    cairo_save(cr);
+    cairo_translate(cr, x + dx + (s - w * k) / 2, y + (s - h * k) / 2);
+    cairo_scale(cr, k, k);
+    cairo_set_source_surface(cr, img, 0, 0);
+    cairo_paint_with_alpha(cr, a);
+    cairo_restore(cr);
+}
+
+// Ambient: a cover's few-pixel copy stretched over the whole popup (the stretch is the blur), moved dx, at alpha a.
+void paint_backdrop(cairo_t* cr, cairo_surface_t* small, double dx, double a) {
+    if (!small || a <= 0) return;
+    int n = cairo_image_surface_get_width(small);
+    double k = std::max(PW, PH) * cfg.ambient_zoom / n;
+    cairo_save(cr);
+    cairo_translate(cr, PW / 2.0 + dx, PH / 2.0);
+    cairo_scale(cr, k, k);
+    cairo_set_source_surface(cr, small, -n / 2.0, -n / 2.0);
+    cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BILINEAR);
+    cairo_pattern_set_extend(cairo_get_source(cr), CAIRO_EXTEND_PAD);
+    cairo_paint_with_alpha(cr, a * cfg.ambient_alpha);
+    cairo_restore(cr);
+}
+
 void draw_music(cairo_t* cr, PangoLayout* L) {
-    int p = cfg.popup_pad, cw = PW - 2 * p, as = cfg.art_size;
-    double y = p;
-    round_rect(cr, p, y, as, as, cfg.art_radius);
-    if (art) {
-        int w = cairo_image_surface_get_width(art), h = cairo_image_surface_get_height(art);
-        double k = double(as) / std::min(w, h);  // cover: fill the square, crop the overflow
+    const auto& mo = motion();
+    int64_t now = mono_ms();
+    auto prog = [now](int64_t t0, int ms) { return t0 && ms > 0 ? std::clamp((now - t0) / double(ms), 0.0, 1.0) : 1.0; };
+    int p = cfg.popup_pad, cw = PW - 2 * p;
+    bool cover = theme.music_style == "cover", playing = mus.status == "Playing";
+    uint32_t acc = music_accent();
+    // a track change: the old cover leaves, the new one and the titles come in from the skip's side
+    double te = prog(track_t0, mo.track_ms), tin = ease_out(te), tout = ease_in(te), slide = mo.slide_px * track_anim_dir;
+    double art_a = tin * ease_out(prog(art_t0, mo.track_ms));
+    bool old = te < 1;
+    if (!old && art_old) {
+        cairo_surface_destroy(art_old);
+        art_old = nullptr;
+        if (art_old_small) cairo_surface_destroy(art_old_small);
+        art_old_small = nullptr;
+    }
+
+    if (theme.music_style == "ambient") {
         cairo_save(cr);
+        round_rect(cr, cfg.line_w, cfg.line_w, PW - 2 * cfg.line_w, PH - 2 * cfg.line_w, cfg.popup_radius - cfg.line_w);
         cairo_clip(cr);
-        cairo_translate(cr, p + (as - w * k) / 2, y + (as - h * k) / 2);
-        cairo_scale(cr, k, k);
-        cairo_set_source_surface(cr, art, 0, 0);
+        if (old) paint_backdrop(cr, art_old_small, -slide * tout, 1 - tout);
+        paint_backdrop(cr, art_small, slide * (1 - tin), art_a);
+        rgba(cr, pal.surface, cfg.ambient_veil);
         cairo_paint(cr);
         cairo_restore(cr);
-    } else {
-        rgb(cr, pal.border);
-        cairo_fill(cr);
-        set_font(L, cfg.title_pt);
-        auto [w, h] = layout(L, txt.music);
-        show(cr, L, p + (as - w) / 2.0, y + (as - h) / 2.0, pal.muted);
     }
-    int tx = p + as + cfg.art_gap, tw = cw - as - cfg.art_gap;
-    double ty = y + (as - line_h(cfg.title_pt) - line_h(cfg.popup_pt)) / 2.0;
-    set_font(L, cfg.title_pt, true);
-    layout(L, esc(mus.title.empty() ? txt.unknown_title : mus.title), tw);
-    show(cr, L, tx, ty, pal.text);
-    set_font(L, cfg.popup_pt);
-    layout(L, esc(mus.artist), tw);
-    show(cr, L, tx, ty + line_h(cfg.title_pt), pal.muted);
-    y += as + cfg.gap_artist;
 
-    int64_t pos = seeking ? seek_pos : mus.pos;
+    double y = p;
+    if (music_top()) {  // playing bars, the player's name, the switcher
+        double x = p, cy = y + cfg.music_top_h / 2.0, right = PW - p;
+        if (music_shows("bars")) {
+            rgb(cr, acc);
+            for (int i = 0; i < cfg.eq_bars; i++) {
+                double lvl = playing && mo.track_ms > 0 ? 0.5 + 0.5 * std::sin(2 * M_PI * now / cfg.eq_period_ms[i % 3] + i) : 0;
+                double h = cfg.eq_bar_h * (cfg.eq_low + (1 - cfg.eq_low) * lvl);
+                cairo_rectangle(cr, x + i * (cfg.eq_bar_w + cfg.eq_bar_gap), cy + cfg.eq_bar_h / 2.0 - h, cfg.eq_bar_w, h);
+            }
+            cairo_fill(cr);
+            x += cfg.eq_bars * (cfg.eq_bar_w + cfg.eq_bar_gap) + cfg.icon_gap;
+        }
+        if (music_shows("player") && !mmore.players.empty()) {
+            if (mmore.players.size() > 1) {  // playerctld's previous / next player
+                set_font(L, cfg.popup_pt);
+                for (int i = 1; i >= 0; i--) {
+                    auto [w, h] = layout(L, i ? txt.player_next : txt.player_prev);
+                    double bx = right - cfg.music_top_h;
+                    show(cr, L, bx + (cfg.music_top_h - w) / 2.0, cy - h / 2.0, pal.muted);
+                    phits.push_back({bx, y, right, y + cfg.music_top_h, i ? PA_PLAYER_NEXT : PA_PLAYER_PREV, 0});
+                    right = bx;
+                }
+            }
+            std::string name = player_label(mmore.players[0]);
+            for (auto& ch : name) ch = char(toupper((unsigned char)ch));
+            set_font(L, cfg.small_pt);
+            auto [w, h] = layout(L, "<span letter_spacing=\"" + std::to_string(int(cfg.music_caps_spacing * 1024)) + "\">" + esc(name) + "</span>",
+                                 int(right - x - cfg.icon_gap));
+            show(cr, L, x, cy - h / 2.0, pal.muted);
+        }
+        y += cfg.music_top_h + cfg.music_top_gap;
+    }
+
+    auto art_box = [&](double x, double ay, double s, double r) {
+        cairo_save(cr);
+        round_rect(cr, x, ay, s, s, r);
+        cairo_clip(cr);
+        rgb(cr, pal.border);
+        cairo_paint(cr);
+        if (!art) {
+            set_font(L, cfg.title_pt);
+            auto [w, h] = layout(L, txt.music);
+            show(cr, L, x + (s - w) / 2.0, ay + (s - h) / 2.0, pal.muted);
+        }
+        if (old) paint_cover(cr, art_old, x, ay, s, -slide * tout, 1 - tout);
+        paint_cover(cr, art, x, ay, s, slide * (1 - tin), art_a);
+        cairo_restore(cr);
+    };
+    auto titles = [&](double x, double ty, int w, bool centre) {  // title, artist, album
+        auto line = [&](const std::string& t, double pt, bool bold, uint32_t c) {
+            set_font(L, pt, bold);
+            auto [lw, lh] = layout(L, esc(t), w);
+            rgba(cr, c, tin);
+            cairo_move_to(cr, x + (centre ? (w - lw) / 2.0 : 0) + slide * (1 - tin), ty);
+            pango_cairo_show_layout(cr, L);
+            ty += line_h(pt);
+        };
+        line(mus.title.empty() ? txt.unknown_title : mus.title, cfg.title_pt, true, pal.text);
+        line(mus.artist, cfg.popup_pt, false, pal.muted);
+        if (music_shows("album")) line(mus.album, cfg.small_pt, false, pal.muted);
+    };
+    if (cover) {
+        art_box(p, y, cw, cfg.cover_radius);
+        y += cw + cfg.cover_gap;
+        titles(p, y, cw, true);
+        y += music_text_h();
+    } else {
+        int as = cfg.art_size, th = music_text_h(), row = std::max(as, th);
+        art_box(p, y + (row - as) / 2.0, as, cfg.art_radius);
+        titles(p + as + cfg.art_gap, y + (row - th) / 2.0, cw - as - cfg.art_gap, false);
+        y += row;
+    }
+    y += cfg.gap_artist;
+
+    // progress: thickens and shows a handle while the pointer is over it
+    int64_t pos = music_pos();
     double frac = mus.len > 0 ? std::clamp(double(pos) / mus.len, 0.0, 1.0) : 0;
+    double he = ease_out(prog(hover_t0, cfg.hover_ms));
+    if (seeking) he = 1;
+    else if (!seek_hover) he = 1 - he;
+    double th = cfg.progress_h + cfg.seek_grow * he, sy = y + (cfg.progress_h - th) / 2;
     rgb(cr, pal.border);
-    round_rect(cr, p, y, cw, cfg.progress_h, cfg.progress_h / 2.0);
+    round_rect(cr, p, sy, cw, th, th / 2);
     cairo_fill(cr);
+    rgb(cr, acc);
     if (frac > 0) {
-        rgb(cr, pal.accent);
-        round_rect(cr, p, y, std::max<double>(cfg.progress_h, cw * frac), cfg.progress_h, cfg.progress_h / 2.0);
+        round_rect(cr, p, sy, std::max(th, cw * frac), th, th / 2);
+        cairo_fill(cr);
+    }
+    if (he > 0) {
+        cairo_new_sub_path(cr);
+        cairo_arc(cr, p + cw * frac, y + cfg.progress_h / 2.0, cfg.seek_thumb / 2.0 * he, 0, 2 * M_PI);
         cairo_fill(cr);
     }
     seek_x0 = p; seek_w = cw;
-    if (mus.len > 0) phits.push_back({double(p), y - cfg.seek_slop, double(p + cw), y + cfg.progress_h + cfg.seek_slop, PA_SEEK, 0});
+    seek_band_y0 = y - cfg.seek_slop;
+    seek_band_y1 = y + cfg.progress_h + cfg.seek_slop;
+    if (mus.len > 0) phits.push_back({double(p), seek_band_y0, double(p + cw), seek_band_y1, PA_SEEK, 0});
     y += cfg.progress_h + cfg.gap_progress;
     set_font(L, cfg.small_pt);
     layout(L, fmt_time(pos));
@@ -2910,20 +3184,76 @@ void draw_music(cairo_t* cr, PangoLayout* L) {
     show(cr, L, PW - p - lw, y, pal.muted);
     y += line_h(cfg.small_pt) + cfg.gap_times;
 
-    std::string icons[] = {txt.prev, mus.status == "Playing" ? txt.pause : txt.play, txt.next};
-    PAct acts[] = {PA_PREV, PA_PLAY, PA_NEXT};
-    double bx = (PW - 3 * cfg.btn - 2 * cfg.btn_gap) / 2.0;
-    set_font(L, cfg.title_pt);
-    for (int i = 0; i < 3; i++) {
-        double x = bx + i * (cfg.btn + cfg.btn_gap);
-        if (i == 1) {
-            rgb(cr, pal.accent);
-            cairo_arc(cr, x + cfg.btn / 2.0, y + cfg.btn / 2.0, cfg.btn / 2.0, 0, 2 * M_PI);
+    // shuffle, previous, play / pause (the accent), next, repeat
+    struct Btn { PAct act; int w; };
+    std::vector<Btn> row;
+    bool toggles = music_shows("shuffle");
+    if (toggles && mmore.shuffle >= 0) row.push_back({PA_SHUFFLE, cfg.toggle_w});
+    row.insert(row.end(), {{PA_PREV, cfg.btn}, {PA_PLAY, cfg.play_btn}, {PA_NEXT, cfg.btn}});
+    if (toggles && mmore.loop >= 0) row.push_back({PA_LOOP, cfg.toggle_w});
+    double total = (row.size() - 1) * cfg.btn_gap;
+    for (auto& b : row) total += b.w;
+    double bx = (PW - total) / 2.0, cy = y + cfg.play_btn / 2.0, pe = prog(pp_t0, mo.icon_ms), pr = prog(press_t0, cfg.press_ms);
+    auto glyph = [&](const std::string& g, double pt, uint32_t c, double a, double k, double turn) {  // centred on the origin
+        if (a <= 0) return;
+        set_font(L, pt);
+        auto [w, h] = layout(L, g);
+        cairo_save(cr);
+        cairo_rotate(cr, turn);
+        cairo_scale(cr, k, k);
+        rgba(cr, c, a);
+        cairo_move_to(cr, -w / 2.0, -h / 2.0);
+        pango_cairo_show_layout(cr, L);
+        cairo_restore(cr);
+    };
+    for (auto& b : row) {
+        cairo_save(cr);
+        cairo_translate(cr, bx + b.w / 2.0, cy);
+        if (b.act == press_act && pr < 1) cairo_scale(cr, cfg.press_scale + (1 - cfg.press_scale) * pr, cfg.press_scale + (1 - cfg.press_scale) * pr);
+        if (b.act == PA_PLAY) {  // the old icon turns away as the new one turns in
+            rgb(cr, acc);
+            cairo_new_sub_path(cr);
+            cairo_arc(cr, 0, 0, cfg.play_btn / 2.0, 0, 2 * M_PI);
             cairo_fill(cr);
-        }
-        auto [w, h] = layout(L, icons[i]);
-        show(cr, L, x + (cfg.btn - w) / 2.0, y + (cfg.btn - h) / 2.0, i == 1 ? pal.surface : pal.text);
-        phits.push_back({x, y, x + cfg.btn, y + cfg.btn, acts[i], 0});
+            glyph(playing ? txt.play : txt.pause, cfg.title_pt, pal.surface, 1 - pe, 1 - 0.5 * pe, mo.icon_turn * pe);
+            glyph(playing ? txt.pause : txt.play, cfg.title_pt, pal.surface, pe, 0.5 + 0.5 * pe, -mo.icon_turn * (1 - pe));
+        } else if (b.act == PA_SHUFFLE || b.act == PA_LOOP) {  // secondary: muted, text colour with a dot when on
+            bool on = b.act == PA_SHUFFLE ? mmore.shuffle > 0 : mmore.loop > 0;
+            glyph(b.act == PA_SHUFFLE ? txt.shuffle : mmore.loop == 2 ? txt.repeat_one : txt.repeat, cfg.popup_pt, on ? pal.text : pal.muted, 1, 1, 0);
+            if (on) {
+                rgb(cr, pal.text);
+                cairo_new_sub_path(cr);
+                cairo_arc(cr, 0, cfg.play_btn / 2.0 - cfg.toggle_dot, cfg.toggle_dot / 2.0, 0, 2 * M_PI);
+                cairo_fill(cr);
+            }
+        } else glyph(b.act == PA_PREV ? txt.prev : txt.next, cfg.title_pt, pal.text, 1, 1, 0);
+        cairo_restore(cr);
+        phits.push_back({bx, y, bx + b.w, y + cfg.play_btn, b.act, 0});
+        bx += b.w + cfg.btn_gap;
+    }
+    y += cfg.play_btn;
+
+    if (int a = music_shows("volume") ? music_app() : -1; a >= 0) {  // the player's own volume
+        y += cfg.music_vol_gap;
+        double vy = y + cfg.music_vol_row / 2.0;
+        set_font(L, cfg.popup_pt);
+        auto [iw, ih] = layout(L, txt.music_vol);
+        show(cr, L, p, vy - ih / 2.0, pal.muted);
+        set_font(L, cfg.small_pt);
+        int widest = layout(L, "100%").first;
+        auto [pw, ph] = layout(L, std::to_string(apps[a].vol) + "%");
+        show(cr, L, PW - p - pw, vy - ph / 2.0, pal.muted);
+        double x0 = p + iw + cfg.icon_gap, x1 = PW - p - widest - cfg.icon_gap, f = std::clamp(apps[a].vol / 100.0, 0.0, 1.0);
+        rgb(cr, pal.border);
+        round_rect(cr, x0, vy - cfg.music_vol_h / 2.0, x1 - x0, cfg.music_vol_h, cfg.music_vol_h / 2.0);
+        cairo_fill(cr);
+        rgb(cr, pal.text);
+        round_rect(cr, x0, vy - cfg.music_vol_h / 2.0, std::max<double>(cfg.music_vol_h, (x1 - x0) * f), cfg.music_vol_h, cfg.music_vol_h / 2.0);
+        cairo_fill(cr);
+        cairo_new_sub_path(cr);
+        cairo_arc(cr, x0 + (x1 - x0) * f, vy, cfg.music_vol_knob, 0, 2 * M_PI);
+        cairo_fill(cr);
+        phits.push_back({x0 - cfg.vol_knob, y, x1 + cfg.vol_knob, y + cfg.music_vol_row, PA_VOL, 2000 + a});
     }
 }
 
@@ -3562,10 +3892,12 @@ void frame_sets(wl_surface* s, bool* flag) {  // redraw at the compositor's next
     wl_callback_add_listener(wl_surface_frame(s), &lis, flag);
 }
 
-template <class F> void paint_faded(cairo_t* cr, double v, double dx, double dy, F paint) {  // the frame at opacity v, moved (px)
+// The frame at opacity v, moved (px), grown to k around x = kx.
+template <class F> void paint_faded(cairo_t* cr, double v, double dx, double dy, F paint, double k = 1, double kx = 0) {
     if (v >= 1) { paint(cr); return; }
     cairo_push_group(cr);
     cairo_translate(cr, std::round(dx), std::round(dy));  // whole pixels: text stays sharp while it moves
+    if (k != 1) { cairo_translate(cr, kx, 0); cairo_scale(cr, k, k); cairo_translate(cr, -kx, 0); }
     paint(cr);
     cairo_pop_group_to_source(cr);
     cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_NEAREST);  // never resampled
@@ -3586,11 +3918,14 @@ void draw_popup() {
     cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, PBW, PBH, PBW * 4);
     cairo_t* cr = cairo_create(cs);
     cairo_scale(cr, double(PBW) / PSW, double(PBH) / PSH);  // the screen's scale
-    double v = anim_v(popup_t0, cfg.pop_anim_ms);  // drops into place from just above
-    paint_faded(cr, v, 0, -(1 - v) * cfg.pop_rise_px * PS, [](cairo_t* c) { paint_popup(c); });
+    bool music = pop == P_MUSIC;  // its own motion setting; it also grows in from a little smaller
+    int open_ms = music ? motion().open_ms : cfg.pop_anim_ms;
+    double v = open_ms ? anim_v(popup_t0, open_ms) : 1, rise = music ? motion().rise_px : cfg.pop_rise_px;
+    double k = music ? motion().scale + (1 - motion().scale) * v : 1;
+    paint_faded(cr, v, 0, -(1 - v) * rise * PS, [](cairo_t* c) { paint_popup(c); }, k, PSW / 2.0);  // drops into place from just above
     cairo_destroy(cr);
     cairo_surface_destroy(cs);
-    if (anim_on(popup_t0, cfg.pop_anim_ms)) frame_sets(psurf, &pdirty);
+    if (anim_on(popup_t0, open_ms) || (music && music_moving())) frame_sets(psurf, &pdirty);
 
     wl_surface_attach(psurf, b->b, 0, 0);
     wl_surface_damage_buffer(psurf, 0, 0, PBW, PBH);
@@ -3655,7 +3990,7 @@ void popup_fit() {
 }
 
 void popup_resize() {
-    if ((pop != P_AUDIO && pop != P_DISK && pop != P_TRAY && pop != P_TIMER) || !ppop || xdg_popup_get_version(ppop) < XDG_POPUP_REPOSITION_SINCE_VERSION) { dirty = true; return; }
+    if ((pop != P_AUDIO && pop != P_DISK && pop != P_TRAY && pop != P_TIMER && pop != P_MUSIC) || !ppop || xdg_popup_get_version(ppop) < XDG_POPUP_REPOSITION_SINCE_VERSION) { dirty = true; return; }
     int h = popup_height(pop);
     if (h == PH) { dirty = true; return; }
     PH = h;
@@ -3683,6 +4018,12 @@ void open_popup(Pop kind, const Hit& h, uint32_t serial, bool from_panel = false
     if (kind == P_DISK) { disk_prev_ms = 0; tick_disk(); ssd_read(); }  // partitions and drives decide the height; speeds come a second later
     if (kind == P_TRAY) tray_expanded.clear();
     if (kind == P_TIMER && timer_active(tmr)) timer_tab = cd_active(tmr) ? 1 : 0;  // opens on what is running
+    if (kind == P_MUSIC) {  // its rows decide the height; no animation left over from last time
+        track_t0 = art_t0 = pp_t0 = hover_t0 = press_t0 = 0;
+        seek_hover = false;
+        read_music_more();
+        if (music_shows("volume")) refresh_audio();
+    }
     PH = popup_height(kind);
     popup_t0 = mono_ms();
     popup_fit();
@@ -4642,9 +4983,25 @@ void popup_click() {
     for (auto& h : phits) {
         if (px < h.x0 || px > h.x1 || py < h.y0 || py > h.y1) continue;
         switch (h.act) {
-        case PA_PREV: mpris_call("Previous"); break;
-        case PA_PLAY: mpris_call("PlayPause"); break;
-        case PA_NEXT: mpris_call("Next"); break;
+        case PA_PREV: case PA_PLAY: case PA_NEXT:
+            press_act = h.act;
+            press_t0 = mono_ms();
+            if (h.act != PA_PLAY) track_dir = h.act == PA_NEXT ? 1 : -1;  // the new track comes from that side
+            mpris_call(h.act == PA_PREV ? "Previous" : h.act == PA_NEXT ? "Next" : "PlayPause");
+            pdirty = true;
+            break;
+        case PA_SHUFFLE: case PA_LOOP:
+            try {
+                if (h.act == PA_SHUFFLE) mpris->setProperty("Shuffle").onInterface(PLAYER).toValue(mmore.shuffle <= 0);
+                else mpris->setProperty("LoopStatus").onInterface(PLAYER).toValue(std::string(mmore.loop == 0 ? "Playlist" : mmore.loop == 1 ? "Track" : "None"));
+            } catch (const sdbus::Error& e) { fprintf(stderr, "nbar: shuffle / repeat: %s\n", e.what()); }
+            read_music_more();  // not every player says it changed
+            break;
+        case PA_PLAYER_PREV: case PA_PLAYER_NEXT:  // playerctld's previous / next player becomes the one shown
+            track_dir = h.act == PA_PLAYER_NEXT ? 1 : -1;
+            try { mpris->callMethod(h.act == PA_PLAYER_NEXT ? "Shift" : "Unshift").onInterface(PLAYERCTLD); }
+            catch (const sdbus::Error& e) { fprintf(stderr, "nbar: switch player: %s\n", e.what()); }
+            break;
         case PA_SEEK: seeking = true; seek_update(px); break;
         case PA_WIFI_TOGGLE: wifi_toggle(); break;
         case PA_CONNECT: if (size_t(h.idx) < aps.size()) wifi_connect(aps[h.idx]); close_popup(); break;
@@ -4970,6 +5327,7 @@ const wl_pointer_listener ptr_lis = {
     },
     .leave = [](void*, wl_pointer*, uint32_t, wl_surface* s) {
         if (seeking) seek_commit();
+        if (s && s == psurf && seek_hover) music_hover(-1, -1);
         ptr_surf = nullptr;
         corner_cancel();  // left the corner (or anything) before the dwell: no panel
         if (s && s == nsurf && !ndrag.on) panel_close_later();
@@ -4978,6 +5336,7 @@ const wl_pointer_listener ptr_lis = {
     .motion = [](void*, wl_pointer*, uint32_t, wl_fixed_t x, wl_fixed_t y) {
         px = wl_fixed_to_double(x) / scale_of(ptr_surf); py = wl_fixed_to_double(y) / scale_of(ptr_surf);
         if (seeking) seek_update(px);  // drag the progress bar
+        if (ptr_surf && ptr_surf == psurf && pop == P_MUSIC) music_hover(px, py);
         vol_drag(px);                  // or a volume slider
         if (ptr_surf && ptr_surf == nsurf) panel_drag(px);
     },
@@ -5118,6 +5477,7 @@ void theme_cb(pa_mainloop_api*, pa_io_event*, int fd, pa_io_event_flags_t, void*
     if (!theme_changed(fd)) return;
     double old_s = S, old_text = theme.font_scale;
     Style old_style = style;
+    std::string old_music = theme.music_style;
     load_theme();
     fit_sizes();
     S = ui_scale("bar");
@@ -5135,6 +5495,10 @@ void theme_cb(pa_mainloop_api*, pa_io_event*, int fd, pa_io_event_flags_t, void*
     edge_update();
     kbd_follow_accent();
     if (ov_on) ov_show();  // position / opacity / items may have changed
+    if (pop == P_MUSIC) {  // Settings > Now playing while it is open
+        if (theme.music_style != old_music) { art_for.clear(); ensure_art(true); }  // the cover style wants a bigger cover
+        popup_resize();
+    }
     hide_osd();
     dirty = true;
 }
@@ -6417,6 +6781,29 @@ void selftest() {
                                     {"app-niri-kitty-7.scope", "kitty", 1u << 30}};
         assert(biggest_app(apps).name == "firefox" && biggest_app({}).unit.empty());
     }
+    {  // now-playing popup: player names, heights per style and row, the progress counting on between reads
+        assert(player_label("org.mpris.MediaPlayer2.firefox.instance_1_23") == "Firefox" && player_label("org.mpris.MediaPlayer2.spotify") == "Spotify");
+        mmore = {1, 0, {"org.mpris.MediaPlayer2.spotify"}};
+        apps = {{4, "a1", "Spotify", 70, false, 2}};
+        int compact = music_height();
+        theme.music_style = "cover";
+        int cover = music_height();
+        theme.music_style = "compact";
+        theme.music_show["volume"] = true;
+        assert(music_app() == 0 && music_height() == compact + cfg.music_vol_gap + cfg.music_vol_row && cover > compact + 150);
+        apps.clear();
+        assert(music_app() == -1 && music_height() == compact);  // no stream of its own: no volume row
+        theme.music_show.clear();
+        mus.status = "Playing"; mus.len = 200'000'000; mus.pos = 10'000'000; pos_at = mono_ms() - 500;
+        int64_t at = music_pos();
+        assert(at >= 10'500'000 && at < 10'700'000);
+        mus.status = "Paused";
+        assert(music_pos() == 10'000'000);
+        theme.music_motion = "off";
+        assert(motion().open_ms == 0 && motion().track_ms == 0);
+        theme.music_motion = "full";
+        mus = {}; mmore = {}; pos_at = 0;
+    }
     {  // timer presets read as minutes, then hours
         assert(preset_label(25) == "25" && preset_label(60) == "1h" && preset_label(90) == "1h30" && preset_label(120) == "2h");
     }
@@ -6622,7 +7009,24 @@ void preview(const std::string& dir) {
     };
     // sample state
     workspaces = {{1, 1, true, true, true, ""}, {2, 2, false, false, true, ""}, {3, 3, false, false, false, ""}};
-    mus = {"Playing", "Midnight City (Extended Mix)", "M83", "/t/1", "", 240'000'000, 83'000'000};
+    mus = {"Playing", "Slow Orbit (Extended Version)", "Kaia Mori", "Low Gravity", "/t/1", "", 287'000'000, 83'000'000};
+    mmore = {1, 1, {"org.mpris.MediaPlayer2.spotify", "org.mpris.MediaPlayer2.firefox"}};
+    art = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 300, 300);  // a made-up cover: a sunset gradient and a sun
+    {
+        cairo_t* c = cairo_create(art);
+        cairo_pattern_t* g = cairo_pattern_create_linear(0, 0, 300, 300);
+        cairo_pattern_add_color_stop_rgb(g, 0, 0.12, 0.17, 0.42);
+        cairo_pattern_add_color_stop_rgb(g, 0.5, 0.24, 0.35, 0.95);
+        cairo_pattern_add_color_stop_rgb(g, 1, 0.97, 0.46, 0.56);
+        cairo_set_source(c, g);
+        cairo_paint(c);
+        cairo_pattern_destroy(g);
+        cairo_set_source_rgb(c, 1, 0.82, 0.48);
+        cairo_arc(c, 190, 120, 44, 0, 2 * M_PI);
+        cairo_fill(c);
+        cairo_destroy(c);
+    }
+    art_ready(false);
     clock_text = "Sat 28 Nov  10:42";
     speed = col(pal.muted, txt.down) + " 1.2 MB/s  " + col(pal.muted, txt.up) + " 86 KB/s";
     rate_rx = 1'200'000; rate_tx = 86'000;
@@ -6687,6 +7091,20 @@ void preview(const std::string& dir) {
         static const char* names[] = {"", "music", "wifi", "notifications", "bluetooth", "audio", "calendar", "system", "screentime", "disk", "tray", "timer"};
         png(std::string("popup-") + names[p], PW, PH, [](cairo_t* cr) { paint_popup(cr); });
     }
+    for (const char* st : {"cover", "ambient"}) {  // the other two styles
+        theme.music_style = st;
+        pop = P_MUSIC;
+        PW = popup_width(P_MUSIC);
+        PH = popup_height(P_MUSIC);
+        png(std::string("popup-music-") + st, PW, PH, [](cairo_t* cr) { paint_popup(cr); });
+    }
+    theme.music_style = "compact";  // with the volume row and the cover's colour
+    theme.music_show["volume"] = true;
+    theme.music_colours = "art";
+    PH = popup_height(P_MUSIC);
+    png("popup-music-volume-art", PW, PH, [](cairo_t* cr) { paint_popup(cr); });
+    theme.music_show.erase("volume");
+    theme.music_colours = "theme";
     timer_tab = 1;
     tmr.cd_left = 24 * 60000LL + 59000;  // paused countdown
     PH = popup_height(P_TIMER);

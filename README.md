@@ -266,6 +266,11 @@ Album art is cached in `~/.cache/nbar/art`. New secured networks ask for the pas
   prev/play/next; right click: next), network opens a Wi-Fi popup (on/off, tap a network to switch or connect,
   trash icon forgets a saved network, Network settings), volume mutes,
   power mode cycles. Scroll on volume or brightness: ±5%.
+- Now playing popup (Settings > Now playing, `music.*`): Compact, Cover (large art on top) or Ambient (the cover
+  stretched blurry behind it); accent from the theme or the cover's strongest colour. Shuffle and repeat, the player's
+  name with ‹ › to switch players (playerctld), album name, the player's own volume and small playing bars, each
+  switchable. Motion Full / Subtle / Off: it grows in, a skip slides the new cover and titles in from that side, play /
+  pause turns, the progress bar shows a handle on hover and moves smoothly (`music.smooth`). It redraws only while open.
 - Digital wellbeing (󱎫 item / panel tile): today's total; click for the top apps, a 7-day chart (click a day to see
   it) and the week's total, daily average and top 3. A weekly summary notification (wellbeing.weekly_report) and a
   Settings > Screen time page with the same figures. Counts the focused window's app

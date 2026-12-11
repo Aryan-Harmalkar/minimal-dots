@@ -10,6 +10,7 @@ int main() {
     std::filesystem::remove_all(d);
     load_theme();  // no file: defaults
     assert(pal.accent == 0x7aa2f7 && theme.scale == 1.0 && ui_scale("bar") == 1.0);
+    assert(theme.music_style == "compact" && theme.music_motion == "full" && theme.music_smooth && !music_shows("volume") && music_shows("player"));
     assert(fit_scale(1.2, 860, 600, 1920, 1080, 24) == 1.2);                    // room enough: unchanged
     assert(std::abs(fit_scale(1.0, 860, 600, 800, 600, 24) - 752.0 / 860) < 1e-9);    // a narrow screen: width decides
     assert(std::abs(fit_scale(1.2, 860, 700, 1366, 768, 24) - 720.0 / 700) < 1e-9);  // a short screen: height decides
@@ -41,6 +42,8 @@ int main() {
     theme.timer_presets[5] = 150; theme.timer_step = 15; theme.timer_default = 90;
     theme.notify_timeout = 8; theme.clip_history = 120; theme.shot_audio = false;
     theme.clock_24h = false; theme.clock_seconds = true; theme.week_start = 0;
+    theme.music_style = "ambient"; theme.music_colours = "art"; theme.music_motion = "off"; theme.music_smooth = false;
+    theme.music_show["volume"] = true; theme.music_show["bars"] = false;
     theme.corner_delay = 350; theme.edge_window = 900;
     theme.compress_quality = 2;
     theme.idle_screen_off_min = 3;
@@ -85,6 +88,8 @@ int main() {
     assert(theme.outputs["HDMI-A-1"].mode == "2560x1440@59.951" && theme.outputs["HDMI-A-1"].position == "1920,0");
     assert(theme.scene_image == art && scene_image_path() == art);
     assert(theme.timer_presets[5] == 150 && theme.timer_presets[0] == 5 && theme.timer_step == 15 && theme.timer_default == 90);
+    assert(theme.music_style == "ambient" && theme.music_colours == "art" && theme.music_motion == "off" && !theme.music_smooth);
+    assert(music_shows("volume") && !music_shows("bars") && music_shows("album"));
     assert(theme.notify_timeout == 8 && theme.clip_history == 120 && !theme.shot_audio && !theme.clock_24h && theme.clock_seconds);
     assert(theme.week_start == 0 && theme.corner_delay == 350 && theme.edge_window == 900);
     assert(!theme.tools_edge && !tools_shows("compress") && tools_shows("region") && theme.compress_quality == 2 && theme.lock_wallpaper == "/no/such dir/lock.png" && lock_wallpaper_path() != theme.lock_wallpaper);  // missing file: the desktop's
