@@ -76,15 +76,16 @@ struct Config {
     // OCR
     std::string ocr_lang = "eng";
     int ocr_scale = 2, ocr_dpi = 192;  // screen text is ~96 dpi; doubling helps tesseract a lot
-    // recording (VAAPI on the AMD iGPU keeps the CPU idle)
+    // recording: VAAPI H.264 on the GPU keeps the CPU idle (AMD and Intel with Mesa / intel-media-driver)
     std::string recorder = "wf-recorder", rec_codec = "h264_vaapi";
     std::string rec_device = "";            // empty: first render node not driven by nvidia (no VAAPI encode there)
-    std::string rec_soft_codec = "libx264"; // CPU fallback when no such GPU exists
+    std::string rec_soft_codec = "libx264"; // CPU fallback: no such GPU, or one without a VAAPI H.264 encoder
+    int rec_gpu_try_s = 3;                  // a GPU recording that ends by itself this soon, with no file, goes again on the CPU
     std::string drm_dir = "/dev/dri", drm_sys = "/sys/class/drm";
     std::string rec_audio = "@DEFAULT_MONITOR@";  // what you hear, not the microphone
     std::string rec_file = "nshot-rec";           // in $XDG_RUNTIME_DIR: "<pid> <start> <path>"; SIGUSR1 to <pid> stops
     std::string rec_log = "nshot-rec.log";        // wf-recorder output, in $XDG_RUNTIME_DIR
-    int rec_min = 128;       // VAAPI H.264 on this GPU fails (or hangs) below 128 px per side
+    int rec_min = 128;       // VAAPI H.264 fails (or hangs) below 128 px per side on some GPUs
     int rec_stop_s = 5;      // after a stop request, kill a recorder that has not finished by then
     int notify_ms = 4000;
 } cfg;
@@ -328,48 +329,59 @@ void record(Rect r, int lock_fd) {
     std::string dev = render_node();
     double k = out_lw > 0 ? double(cap.w) / out_lw : 1;  // capture pixels to the desktop's (logical) ones
     Rect lr{int(r.x / k), int(r.y / k), int(r.w / k), int(r.h / k)};
-    std::vector<std::string> args = {cfg.recorder, "-y", "-g", rec_geometry(lr, out_x, out_y), "-f", path};
-    if (theme.shot_audio) args.insert(args.begin() + 4, "--audio=" + cfg.rec_audio);  // Settings > Screenshots
-    if (dev.empty()) args.insert(args.end(), {"-c", cfg.rec_soft_codec});
-    else args.insert(args.end(), {"-c", cfg.rec_codec, "-d", dev});
-    std::vector<char*> argv;
-    for (auto& a : args) argv.push_back(a.data());
-    argv.push_back(nullptr);
     // we supervise: SIGUSR1 = stop request, SIGALRM = recorder did not finish in time, SIGCHLD = it exited
     sigset_t ss, none;
     sigemptyset(&ss);
     sigemptyset(&none);
     for (int sig : {SIGUSR1, SIGALRM, SIGCHLD}) sigaddset(&ss, sig);
     sigprocmask(SIG_BLOCK, &ss, nullptr);
-    posix_spawnattr_t at;
-    posix_spawnattr_init(&at);
-    posix_spawnattr_setsigmask(&at, &none);  // the recorder must not inherit our blocked signals
-    posix_spawnattr_setflags(&at, POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGMASK);
     std::string log = runtime(cfg.rec_log);
-    posix_spawn_file_actions_t fa;
-    posix_spawn_file_actions_init(&fa);
-    posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0);
-    posix_spawn_file_actions_addopen(&fa, 2, log.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    auto spawn = [&](bool soft, pid_t& pid) {  // the recorder on the GPU's encoder, or on the CPU's
+        std::vector<std::string> args = {cfg.recorder, "-y", "-g", rec_geometry(lr, out_x, out_y), "-f", path};
+        if (theme.shot_audio) args.insert(args.begin() + 4, "--audio=" + cfg.rec_audio);  // Settings > Screenshots
+        if (soft) args.insert(args.end(), {"-c", cfg.rec_soft_codec});
+        else args.insert(args.end(), {"-c", cfg.rec_codec, "-d", dev});
+        std::vector<char*> argv;
+        for (auto& a : args) argv.push_back(a.data());
+        argv.push_back(nullptr);
+        posix_spawnattr_t at;
+        posix_spawnattr_init(&at);
+        posix_spawnattr_setsigmask(&at, &none);  // the recorder must not inherit our blocked signals
+        posix_spawnattr_setflags(&at, POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGMASK);
+        posix_spawn_file_actions_t fa;
+        posix_spawn_file_actions_init(&fa);
+        posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0);
+        posix_spawn_file_actions_addopen(&fa, 2, log.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        int rc = posix_spawnp(&pid, cfg.recorder.c_str(), &fa, &at, argv.data(), environ);
+        posix_spawn_file_actions_destroy(&fa);
+        posix_spawnattr_destroy(&at);
+        return rc;
+    };
+    bool soft = dev.empty(), stopping = false;
     pid_t pid;
-    int rc = posix_spawnp(&pid, cfg.recorder.c_str(), &fa, &at, argv.data(), environ);
-    posix_spawn_file_actions_destroy(&fa);
-    posix_spawnattr_destroy(&at);
+    int rc = spawn(soft, pid);
     if (rc != 0) { notify(txt.rec_failed, cfg.recorder + ": " + strerror(rc)); return; }
+    time_t started = time(nullptr);
     { std::ofstream(runtime(cfg.rec_file)) << getpid() << " " << time(nullptr) << " " << path << "\n"; }
     close(lock_fd);  // the selector is gone: the next Mod+Shift+R must reach the "stop" branch
     wl_display_disconnect(dpy);
     dpy = nullptr;
     int status = 0;
     bool killed = false;
+    std::error_code ec;
     for (;;) {
         siginfo_t si;
         if (sigwaitinfo(&ss, &si) < 0) continue;
-        if (si.si_signo == SIGUSR1) { kill(pid, SIGINT); alarm(cfg.rec_stop_s); }  // wf-recorder finalises on SIGINT
+        if (si.si_signo == SIGUSR1) { stopping = true; kill(pid, SIGINT); alarm(cfg.rec_stop_s); }  // wf-recorder finalises on SIGINT
         else if (si.si_signo == SIGALRM) { kill(pid, SIGKILL); killed = true; }
-        else if (waitpid(pid, &status, WNOHANG) == pid) break;
+        else if (waitpid(pid, &status, WNOHANG) == pid) {
+            // a GPU without a VAAPI H.264 encoder (no media driver, a virtual GPU) makes the recorder quit at once
+            bool empty = !fs::exists(path, ec) || fs::file_size(path, ec) == 0;
+            if (!soft && !stopping && empty && time(nullptr) - started <= cfg.rec_gpu_try_s && spawn(soft = true, pid) == 0) continue;
+            break;
+        }
     }
     unlink(runtime(cfg.rec_file).c_str());
-    std::error_code ec;
     if (!killed && fs::exists(path, ec) && fs::file_size(path, ec) > 0) { notify(txt.rec_saved, path); return; }
     std::ifstream lf(log);  // explain the failure with the recorder's last message
     std::string line, last;

@@ -59,6 +59,18 @@ Arch packages (other distros: the same libraries under their names):
     # `make -C depth model` fetches its 50 MB depth model (Depth Anything V2 Small, Apache-2.0) once, checked against its sha256
     sudo pacman -S --needed onnxruntime-cpu
 
+Other distros, the build libraries (sdbus-c++ must be 2.0 or newer; on older releases build it from source). The
+runtime programs keep their names; JetBrainsMono Nerd Font comes from nerdfonts.com. `make check` lists what's missing.
+
+    # Debian / Ubuntu
+    sudo apt install build-essential pkg-config libwayland-dev wayland-protocols libcairo2-dev libpango1.0-dev \
+        librsvg2-dev libturbojpeg0-dev libxkbcommon-dev libpulse-dev libsdbus-c++-dev nlohmann-json3-dev \
+        libcurl4-openssl-dev libpam0g-dev libglib2.0-dev libtesseract-dev libleptonica-dev libegl-dev libgles-dev
+    # Fedora
+    sudo dnf install gcc-c++ make pkgconf wayland-devel wayland-protocols-devel cairo-devel pango-devel \
+        librsvg2-devel turbojpeg-devel libxkbcommon-devel pulseaudio-libs-devel sdbus-cpp-devel json-devel \
+        libcurl-devel pam-devel glib2-devel tesseract-devel leptonica-devel libglvnd-devel
+
 Then, from the repo root:
 
     make check      # what is still missing here, and what each piece is for
@@ -145,7 +157,7 @@ Build: `cd screenshot && make && make test && make install`. Needs tesseract (+ 
 - Saved to `~/Pictures/Screenshots/%Y-%m-%d_%H-%M-%S.png`, put on the clipboard via nclip (`add i PATH`),
   notification with thumbnail.
 - `Mod+Shift+X` OCR: drag over text, tesseract (`cfg.ocr_lang`) reads it at 2×, text goes to the clipboard.
-- `Mod+Shift+R` record: drag a region (or full screen; `nshot record screen` skips the selector); wf-recorder with VAAPI H.264 on the AMD iGPU + desktop
+- `Mod+Shift+R` record: drag a region (or full screen; `nshot record screen` skips the selector); wf-recorder with VAAPI H.264 on the GPU (AMD, or Intel with intel-media-driver; else libx264 on the CPU) + desktop
   audio (Settings > Screenshots > Record sound) to `~/Videos/Recordings/*.mp4`. The bar shows `● mm:ss`; click it or press `Mod+Shift+R` again to stop.
   Selections under 128 px per side grow to 128 (the GPU encoder fails or hangs below that); a recorder that does
   not finish within 5 s of a stop is killed. wf-recorder output: `$XDG_RUNTIME_DIR/nshot-rec.log`.
@@ -240,8 +252,8 @@ Build: `cd wallpaper && make && make test && make install`.
   `~/.cache/nwall/posters`) that nwall draws as usual (lock screen and accent use it) and writes the video to
   `~/.local/state/nwall/live`; nwall then starts `nlive` on top. A picture ends it.
 - `nlive` (wallpaper/nlive.cpp): libmpv drawing into an EGL surface, silent, looped, VA-API decoding with frames shared
-  with GL (no CPU copies). It uses Mesa's EGL only (probing NVIDIA's wakes a sleeping dGPU) and VA-API only (probing
-  CUDA does too). Pauses while a window is maximized / any window is open / on battery (Settings > Live wallpaper,
+  with GL (no CPU copies). It prefers Mesa's EGL when installed (probing NVIDIA's wakes a sleeping dGPU) and decodes
+  with VA-API only (probing CUDA does too); on an NVIDIA-only machine it runs on NVIDIA's EGL and decodes on the CPU. Pauses while a window is maximized / any window is open / on battery (Settings > Live wallpaper,
   greyed out while off). Paused 30 s, it re-executes itself without libmpv loaded (~1 MB instead of ~105 MB)
   and resumes at the same spot when uncovered. Measured at 1080p30: ~4.6 % of one core and ~2 % GPU while visible.
 - A video more than 1.25x the screen on either side, or faster than the screen's refresh rate, is converted once
