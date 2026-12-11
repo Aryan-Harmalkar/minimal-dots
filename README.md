@@ -52,7 +52,8 @@ Then, from the repo root:
     make test       # self-tests
     make preview    # every screen as PNGs at several font sizes, nothing shown on screen ($XDG_RUNTIME_DIR/niri-dots-preview)
     make install    # binaries to ~/.local/bin (change with PREFIX=... / DESTDIR=...)
-    make config     # link niri/config.kdl into ~/.config/niri (an existing file is kept as config.kdl.<date>)
+    make config     # copy niri/config.kdl to ~/.config/niri (an existing one is kept as config.kdl.<date>);
+                    # run it again after updating; LINK=1 links it instead, to edit it here in the clone
 
 `$(PREFIX)/bin` must be on niri's `$PATH`, because niri starts the programs by name; log out and in to start them.
 Each program also builds on its own: `make -C <dir>`, `make -C <dir> test`, `make -C <dir> install`.

@@ -1,5 +1,5 @@
 # Every program at once: make, make test, make preview, make install [PREFIX=... DESTDIR=...], make clean.
-# make config links niri/config.kdl into the niri config dir.
+# make config copies niri/config.kdl into the niri config dir (LINK=1: links it).
 PROGRAMS := bar launcher keys notify wallpaper lock idle clipboard screenshot power settings fps copy
 # ndepth (wallpaper "subject first" reveal) only when ONNX Runtime is installed; without it that transition is a fade
 PROGRAMS += $(if $(shell pkg-config --exists libonnxruntime && echo y),depth)
@@ -44,11 +44,15 @@ docs:
 	$(MAKE) -C settings
 	python3 docs/make_pdf.py
 
-# A real config.kdl already there is kept as config.kdl.<date>; an old symlink is replaced
+# Copies niri/config.kdl into the niri config dir; LINK=1 links it instead (edits in the clone apply at once).
+# A real config.kdl already there (and different) is kept as config.kdl.<date>; an old symlink is replaced.
 config:
 	mkdir -p "$(NIRI_DIR)"
-	if [ -e "$(NIRI_DIR)/config.kdl" ] && [ ! -L "$(NIRI_DIR)/config.kdl" ]; then \
-		mv "$(NIRI_DIR)/config.kdl" "$(NIRI_DIR)/config.kdl.$$(date +%Y%m%d-%H%M%S)"; fi
-	ln -sfn "$(CURDIR)/niri/config.kdl" "$(NIRI_DIR)/config.kdl"
+	if [ -e "$(NIRI_DIR)/config.kdl" ] && [ ! -L "$(NIRI_DIR)/config.kdl" ] && ! cmp -s "$(NIRI_DIR)/config.kdl" niri/config.kdl; then \
+		b="$(NIRI_DIR)/config.kdl.$$(date +%Y%m%d-%H%M%S)"; while [ -e "$$b" ]; do b="$$b.1"; done; \
+		mv "$(NIRI_DIR)/config.kdl" "$$b"; fi
+	rm -f "$(NIRI_DIR)/config.kdl"  # a link: copying onto it would write into the clone
+	if [ -n "$(LINK)" ]; then ln -s "$(CURDIR)/niri/config.kdl" "$(NIRI_DIR)/config.kdl"; \
+	else cp niri/config.kdl "$(NIRI_DIR)/config.kdl"; fi
 
 .PHONY: preview all test install uninstall clean config docs check
