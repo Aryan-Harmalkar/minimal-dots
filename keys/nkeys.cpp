@@ -324,12 +324,17 @@ void draw_keys(const Row& r, double right, double cy) {  // right-aligned keycap
     }
 }
 
-bool row_matches(const Row& r, const std::string& q) {
+bool row_matches(const Section& s, const Row& r, const std::string& q) {
     if (q.empty()) return true;
-    if (lower(r.desc).find(q) != std::string::npos) return true;
-    for (auto& k : r.keys)
-        for (auto& c : keycaps(k)) if (lower(c).find(q) != std::string::npos) return true;
-    return false;
+    std::string hay = lower(s.name) + " " + lower(r.desc);
+    for (auto& k : r.keys) {
+        hay += " " + lower(k);
+        for (auto& c : keycaps(k)) hay += " " + lower(c);
+    }
+    std::istringstream ss(q);
+    for (std::string tok; ss >> tok;)
+        if (hay.find(tok) == std::string::npos) return false;
+    return true;
 }
 
 // Everything on the surface into cr: the screen buffer, or a --preview PNG.
@@ -351,7 +356,7 @@ void paint() {
     std::vector<double> colh(cols, 0);
     for (auto& s : sections) {
         std::vector<const Row*> rows;
-        for (auto& r : s.rows) if (row_matches(r, q) || lower(s.name).find(q) != std::string::npos) rows.push_back(&r);
+        for (auto& r : s.rows) if (row_matches(s, r, q)) rows.push_back(&r);
         if (rows.empty()) continue;
         int c = int(std::min_element(colh.begin(), colh.end()) - colh.begin());
         placed.push_back({&s, rows, c, colh[c]});
@@ -382,13 +387,12 @@ void paint() {
     rgb(cr, pal.background);
     cairo_fill(cr);
     double ix = sx0 + 14 + text(txt.search, cfg.row_pt, false, sx0 + 14, hy, pal.muted) + 8;
+    double cx = ix;
     if (query.empty()) text(txt.placeholder, cfg.row_pt, false, ix, hy, pal.muted);
-    else {
-        double tw = text(esc(query), cfg.row_pt, false, ix, hy, pal.text, int(sx1 - ix - 14));
-        cairo_rectangle(cr, ix + tw + 1, hy - 8, 2, 16);  // caret
-        rgb(cr, pal.accent);
-        cairo_fill(cr);
-    }
+    else cx += text(esc(query), cfg.row_pt, false, ix, hy, pal.text, int(sx1 - ix - 14));
+    cairo_rectangle(cr, cx + 1, hy - 8, 2, 16);  // caret
+    rgb(cr, pal.accent);
+    cairo_fill(cr);
     double hint_x = sx0 - 18 - measure(txt.hint, cfg.small_pt, false).first;
     if (hint_x > title_end + 18) text(txt.hint, cfg.small_pt, false, hint_x, hy, pal.muted);  // only where it fits
     double line_y = card_y0 + cfg.pad + cfg.header_h - 4;
@@ -448,6 +452,8 @@ xkb_state* kstate;
 
 void handle_key(uint32_t code) {
     xkb_keysym_t sym = xkb_state_key_get_one_sym(kstate, code);
+    bool ctrl = xkb_state_mod_name_is_active(kstate, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE) > 0;
+    if (ctrl && (sym == XKB_KEY_u || sym == XKB_KEY_U)) { query.clear(); scroll = 0; dirty = true; return; }
     switch (sym) {
     case XKB_KEY_Escape: running = false; return;
     case XKB_KEY_Up: scroll_by(-cfg.row_h); return;
@@ -603,6 +609,9 @@ window-rule { }
     assert(system_section().rows.size() == txt.system_keys.size() && keycaps("Alt+Print+F")[1] == "PrtSc");
     auto s2 = parse_binds(f2);
     assert(s2.size() == 1 && s2[0].name == txt.tools && s2[0].rows.size() == 2);  // one-row sections merged
+    Section ts{"Tools", {{"Lock / unlock current app (pin)", {"Mod+K"}}}};
+    assert(row_matches(ts, ts.rows[0], "app lock") && row_matches(ts, ts.rows[0], "super k") && row_matches(ts, ts.rows[0], "mod k"));
+    assert(!row_matches(ts, ts.rows[0], "firefox"));
     puts("selftest ok");
 }
 

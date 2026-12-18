@@ -71,6 +71,7 @@ int main() {
     theme.live_scaling = "fit";
     theme.game_profile = "balanced";
     theme.game_hide_bar = false;
+    theme.app_lock_password = true;
     theme.bat_suspend = 0;
     theme.panel_show["media"] = false;
     theme.panel_notifs = 5;
@@ -98,7 +99,7 @@ int main() {
            theme.break_len == 120 && theme.break_wait == 5 && theme.break_waits == 1 && theme.picker == "fan" &&
            theme.app_limits == std::map<std::string, int>{{"Minecraft", 120}} &&
            theme.tray_hidden == std::vector<std::string>{"nm-applet", "blueman"} && !theme.windows_max && theme.disk_write_gb == 5 && !theme.timer_sound &&
-           theme.saver_keep.size() == 2 && saver_does("profile") && saver_does("nowall") && !saver_does("wifi") && !theme.live_enabled && theme.live_pause == "any" && theme.live_scaling == "fit" && theme.game_profile == "balanced" && !theme.game_hide_bar && theme.bat_suspend == 0);
+           theme.saver_keep.size() == 2 && saver_does("profile") && saver_does("nowall") && !saver_does("wifi") && !theme.live_enabled && theme.live_pause == "any" && theme.live_scaling == "fit" && theme.game_profile == "balanced" && !theme.game_hide_bar && theme.app_lock_password && theme.bat_suspend == 0);
     assert(!panel_shows("media") && panel_shows("wifi") && theme.panel_notifs == 5);
     assert(theme.ov_pos == "custom" && theme.ov_x == 40 && theme.ov_style == "pills" && theme.ov_alpha == 60 && overlay_shows("net") && !overlay_shows("cpu") && overlay_shows("gpu") && !overlay_shows("battery"));
     theme.wall_fx.clear();

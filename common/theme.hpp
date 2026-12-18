@@ -97,6 +97,7 @@ struct Theme {
     bool live_hwdec = true;                // decode on the GPU
     std::string game_profile = "performance";  // game mode (nbar)
     bool game_dnd = true, game_hide_bar = true, game_pause_idle = true;
+    bool app_lock_password = false;        // require login password (PAM) to unlock an app (Mod+K)
     bool bat_warnings = true;              // low-battery notifications and on-screen warning (nbar)
     int bat_suspend = 3;                   // suspend at this % while discharging, 0 = never
     // game overlay (Mod+O, drawn by nbar): where, how see-through, column or row, which items
@@ -305,6 +306,7 @@ inline void load_theme() {
         else if (k == "game.dnd") theme.game_dnd = yes(v);
         else if (k == "game.hide_bar") theme.game_hide_bar = yes(v);
         else if (k == "game.pause_idle") theme.game_pause_idle = yes(v);
+        else if (k == "app_lock.password") theme.app_lock_password = yes(v);
         else if (k == "battery.warnings") theme.bat_warnings = yes(v);
         else if (k == "panel.hot_corner") theme.panel_corner = yes(v);
         else if (k == "tools.left_edge") theme.tools_edge = yes(v);
@@ -459,6 +461,7 @@ inline bool save_theme() {
       << "game.dnd = " << (theme.game_dnd ? "true" : "false") << "\n"
       << "game.hide_bar = " << (theme.game_hide_bar ? "true" : "false") << "\n"
       << "game.pause_idle = " << (theme.game_pause_idle ? "true" : "false") << "\n\n"
+      << "app_lock.password = " << (theme.app_lock_password ? "true" : "false") << "   # require your password to unlock an app (Mod+K)\n\n"
       << "battery.warnings = " << (theme.bat_warnings ? "true" : "false") << "\n"
       << "battery.suspend_percent = " << theme.bat_suspend << "   # 0 = never\n\n"
       << "overlay.position = " << theme.ov_pos << "   # top-left | top-right | bottom-left | bottom-right | top | custom\n"

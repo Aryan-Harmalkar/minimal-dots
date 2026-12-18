@@ -103,7 +103,7 @@ Build: `cd settings && make && make test && make install`. Needs gio, sdbus-c++,
 - One theme for everything: `$XDG_CONFIG_HOME/niri-dots/theme.conf` — mode (dark/light), font family / size /
   weight, global and per-program size, bar style and items, lock timing, displays, colours. Missing file =
   built-in defaults; hand edits are fine.
-- `Mod+Comma` opens the settings window: 25 pages in six groups (Look, Desktop, Wallpaper, Focus, Power, System).
+- `Mod+Comma` opens the settings window: 27 pages in six groups (Look, Desktop, Wallpaper, Focus, Power, System).
   Search with the field at the top, `/` or Ctrl+F: Enter opens the page at that row. Mouse or keyboard (↑↓ in the
   sidebar, → into a page, ↑↓ between controls, ←→ change, Esc back).
   Every change is saved at once. Light/dark also switches GTK apps (color-scheme and the -dark GTK theme).
@@ -122,7 +122,7 @@ also effect, any colour (hue + saturation; Breathe has two), speed, "use the acc
 - Mod+Slash: every shortcut from the `binds` block of niri's config.kdl, read each time it opens. Sections come from
   the `// comment` above a group of binds (runs of one-bind sections are shown together as Tools); names from
   `hotkey-overlay-title` (null hides a bind), else from the action. Same action on several keys shows once
-  (`Super ← / H`), numbered binds as a range (`1–9`). Type to filter, wheel / arrows scroll, Esc / click outside /
+  (`Super ← / H`), numbered binds as a range (`1–9`). Type to filter (multi-word and keycap names supported; Ctrl+U clears), wheel / arrows scroll, Esc / click outside /
   Mod+Slash closes. Runs only while open.
 - A last System (kernel) section lists keys niri doesn't own: Alt+PrtSc+F (kill the biggest app when memory runs
   out), +S (sync), +R E I S U B (safe reboot), Ctrl+Alt+F1–F6 (consoles). SysRq needs `kernel.sysrq` to allow it,
@@ -322,6 +322,11 @@ Album art is cached in `~/.cache/nbar/art`. New secured networks ask for the pas
   are never picked. For an app that runs away before the system freezes; Settings > Memory explains the OOM options.
 - Game mode (Mod+Shift+G or the 󰊴 item): what it does is set in Settings > Game mode (power profile, Do Not
   Disturb, hide the bar, pause nidle's idle lock / screen-off); off undoes exactly what it changed, also after a bar crash.
+- App lock (`Mod+K` or the bar pill): pins focus strictly to the active window (`win_id` plus dialogs opened while
+  locked), blocks sibling windows, other workspaces/overview, `Alt+F4` and `Ctrl+Alt+Escape` via `niri-dots-lock.kdl`,
+  and covers the screen with a lock shield if that window closes until unlocked (`Mod+Shift+E` and `Mod+Escape` stay
+  active as safety valves). **Require password to unlock** (`app_lock.password` in theme.conf / Settings > Focus >
+  App lock) checks your user password through `nlock --unlock` (`Esc` / `Mod+K` / `Cancel` dismisses the prompt).
 - Game overlay (Mod+O): a small click-through box over games with CPU / iGPU / NVIDIA (use + temperature), RAM,
   fan speeds, battery, clock, network, FPS (All / None); style (Minimal, Pills, Outline, Shadow, Bars), background and overall opacity, size, position
   (corners, top, custom X/Y), column or row and items in Settings >

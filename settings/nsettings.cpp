@@ -58,7 +58,7 @@ namespace fs = std::filesystem;
 enum Page { APPEARANCE, FONTS, SIZES,
             BAR, MUSIC, PANEL, TOOLS, NOTIFICATIONS, DISPLAY,
             WALLPAPER, LIVE, LOCKSCREEN,
-            SCREENTIME, BREAKS, LIMITS, TIMER, GAME,
+            SCREENTIME, BREAKS, LIMITS, TIMER, GAME, APPLOCK,
             BATTERY, SAVER, IDLE,
             KEYBOARD, CLIPBOARD, SCREENSHOTS, STORAGE, MEMORY, ABOUT, PAGE_COUNT };
 constexpr int GROUP_COUNT = 6;
@@ -71,13 +71,13 @@ struct Strings {
     std::string pages[PAGE_COUNT] = {"Appearance", "Fonts", "Sizes",
                                      "Bar", "Now playing", "Side panel", "Tools panel", "Notifications", "Displays",
                                      "Wallpaper", "Live wallpaper", "Lock screen",
-                                     "Screen time", "Breaks", "App limits", "Timer", "Game mode",
+                                     "Screen time", "Breaks", "App limits", "Timer", "Game mode", "App lock",
                                      "Battery", "Battery saver", "Idle & sleep",
                                      "Keyboard", "Clipboard", "Screenshots", "Storage", "Memory", "About"};
     std::string icons[PAGE_COUNT] = {"󰏘", "󰛖", "󰁌",
                                      "󰕮", "󰝚", "󰍜", "󰙅", "󰂚", "󰍹",
                                      "󰸉", "󰕧", "󰌾",
-                                     "󱎫", "󰾪", "󰔟", "󰔛", "󰊴",
+                                     "󱎫", "󰾪", "󰔟", "󰔛", "󰊴", "󰌾",
                                      "󰁹", "󰌪", "󰒲",
                                      "󰌌", "󰅍", "󰹑", "󰋊", "󰍛", "󰋽"};
     std::string groups[GROUP_COUNT] = {"Look", "Desktop", "Wallpaper", "Focus", "Power", "System"};
@@ -114,6 +114,15 @@ struct Strings {
     std::string game_card = "Game mode", game_profile = "Power profile", game_dnd = "Do Not Disturb", game_dnd_desc = "Silence notifications";
     std::string game_hide = "Hide the bar", game_pause = "Pause idle lock", game_pause_desc = "No lock or screen-off while playing";
     std::string game_toggle = "Game mode now", game_toggle_desc = "Mod+Shift+G, or the 󰊴 bar item", game_switch = "Switch";
+    std::string applock_card = "App lock", applock_toggle = "Lock / unlock current app",
+                applock_toggle_desc = "Pins focus to the active app on this workspace", applock_key = "Mod+K",
+                applock_pw = "Require password to unlock",
+                applock_pw_desc = "Uses your login password (same as lock screen)",
+                applock_rules_card = "While locked",
+                applock_switch = "Switching apps and workspaces is blocked",
+                applock_switch_desc = "Other windows, Alt+Tab, Overview and launchers stay disabled",
+                applock_close = "Closing the app is blocked",
+                applock_close_desc = "Alt+F4 is disabled; closing from inside keeps the screen locked";
     std::string profiles[3] = {"Saver", "Balanced", "Turbo"};
     const char* profile_keys[3] = {"power-saver", "balanced", "performance"};
     std::string limit_card = "Daily app limits", limit_off = "Off";
@@ -1724,6 +1733,20 @@ void page_game() {
     label(t + cfg.row_h + (OVERLAY_ITEMS + 1) / 2 * cfg.row_h, "", txt.ov_fps_note);
 }
 
+void row_value(double right, double y, const std::string& v, uint32_t c);
+void page_applock() {
+    double t = card(txt.applock_card, 2);
+    double r = label(t, txt.applock_toggle, txt.applock_toggle_desc);
+    row_value(r, t, txt.applock_key, 0);
+    double y = t + cfg.row_h;
+    r = label(y, txt.applock_pw, txt.applock_pw_desc);
+    toggle(r, y, theme.app_lock_password, [](bool on) { theme.app_lock_password = on; commit(); });
+
+    t = card(txt.applock_rules_card, 2);
+    label(t, txt.applock_switch, txt.applock_switch_desc);
+    label(t + cfg.row_h, txt.applock_close, txt.applock_close_desc);
+}
+
 std::vector<std::string> tray_names;  // background apps running now (the bar's tray), for Max's never-pause list
 std::vector<std::pair<std::string, std::string>> tray_ids;  // the same apps' Ids and titles, for the bar's hide list
 
@@ -2041,7 +2064,7 @@ void page_about() {
 void (*pages[PAGE_COUNT])() = {page_appearance, page_fonts, page_sizes,
                                page_bar, page_music, page_panel, page_tools, page_notifications, page_display,
                                page_wallpaper, page_live, page_lockscreen,
-                               page_screentime, page_breaks, page_limits, page_timer, page_game,
+                               page_screentime, page_breaks, page_limits, page_timer, page_game, page_applock,
                                page_battery, page_saver, page_idle,
                                page_keyboard, page_clipboard, page_screenshots, page_storage, page_memory, page_about};
 
@@ -2669,6 +2692,7 @@ void selftest() {
         assert(on("animations", MUSIC) && on("playing bars", MUSIC));
         assert(on("weeks start", BAR) && on("oom", MEMORY) && on("clipboard history", CLIPBOARD) && on("preset", TIMER));
         assert(on("popup time", NOTIFICATIONS) && on("corner delay", PANEL) && on("record sound", SCREENSHOTS) && on("depth maps", STORAGE));
+        assert(on("require password", APPLOCK) && on("app lock", APPLOCK));
     }
     std::error_code ec;
     std::filesystem::remove_all(d, ec);

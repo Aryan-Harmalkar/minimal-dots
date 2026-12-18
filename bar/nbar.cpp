@@ -6,6 +6,8 @@
 //   SIGRTMIN+3  side panel open / close (Mod+Shift+C)
 //   SIGRTMIN+4  game overlay on / off (Mod+O)
 //   SIGRTMIN+5  close the app using the most memory: first press names it, the second closes it (Ctrl+Alt+Escape)
+//   SIGRTMIN+6  app lock on / off: pin focus to the current app (Mod+K)
+//   SIGRTMIN+7  app lock reminder: show the locked OSD when a blocked key is pressed
 #include <cairo.h>
 #include <curl/curl.h>
 #include <pango/pangocairo.h>
@@ -87,6 +89,10 @@ struct Strings {
     std::string osd_muted = "󰖁", rec = "󰑊", short_sep = "·";
     std::string mem_icon = "󰍛", mem_ask = "Close %s · %.1f GB? Press again", mem_closed = "Closed %s · %.1f GB freed",
                 mem_none = "No app to close";
+    std::string app_lock_on = "Locked to %s", app_lock_off = "App unlocked",
+                app_lock_none = "No app to lock", app_lock_closed = "%s closed",
+                app_lock_shield_sub = "Locked · press Mod+K to unlock",
+                app_lock_unlock_btn = "Unlock", app_lock_no_auth = "Cannot run nlock";
     std::string audio_output = "Output", audio_input = "Input", audio_apps = "Playing";
     std::string cal_title_fmt = "%B %Y", cal_prev = "󰅁", cal_next = "󰅂";
     std::string weekdays[7] = {"Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"};  // Monday first; the calendar starts on theme calendar.week_start
@@ -264,6 +270,11 @@ struct Config {
     int osd_pad = 16, osd_bar_h = 6, osd_gap = 12;
     int osd_ms = 1200;                             // shown this long after the last change
     int mem_osd_w = 440, mem_arm_ms = 4000;        // the close-biggest-app line: its width; the second press counts this long
+    int app_lock_osd_w = 340, app_lock_pill_max_w = 180, app_lock_osd_ms = 1200;  // current-app lock OSD & bar pill
+    int app_lock_shield_w = 380, app_lock_shield_pad = 24, app_lock_shield_radius = 16,
+        app_lock_shield_chip = 36, app_lock_shield_btn_h = 34, app_lock_shield_btn_pad = 16, app_lock_shield_gap = 12;
+    double app_lock_shield_alpha = 0.88, app_lock_chip_alpha = 0.14;
+    double app_lock_shield_title_pt = 13, app_lock_shield_sub_pt = 9.5;
     std::vector<std::string> mem_spared = {"nbar", "nwall", "nidle", "nclip", "nnotify", "nlive", "ndepth"};  // never closed
     double osd_icon_pt = 14, osd_text_pt = 10;
     std::string rec_file = "nshot-rec";  // in $XDG_RUNTIME_DIR, written by nshot while recording: "<pid> <start> <path>"; SIGUSR1 stops
@@ -363,6 +374,10 @@ void fit_sizes() {
                          {&cfg.audio_w, d.audio_w}, {&cfg.audio_header_h, d.audio_header_h}, {&cfg.cal_cell, d.cal_cell},
                          {&cfg.cal_today_r, d.cal_today_r}, {&cfg.vol_pct_w, d.vol_pct_w}, {&cfg.app_name_w, d.app_name_w}, {&cfg.radio, d.radio},
                          {&cfg.osd_w, d.osd_w}, {&cfg.osd_h, d.osd_h}, {&cfg.osd_pad, d.osd_pad}, {&cfg.osd_gap, d.osd_gap},
+                         {&cfg.app_lock_osd_w, d.app_lock_osd_w}, {&cfg.app_lock_pill_max_w, d.app_lock_pill_max_w},
+                         {&cfg.app_lock_shield_w, d.app_lock_shield_w}, {&cfg.app_lock_shield_pad, d.app_lock_shield_pad},
+                         {&cfg.app_lock_shield_chip, d.app_lock_shield_chip}, {&cfg.app_lock_shield_btn_h, d.app_lock_shield_btn_h},
+                         {&cfg.app_lock_shield_btn_pad, d.app_lock_shield_btn_pad}, {&cfg.app_lock_shield_gap, d.app_lock_shield_gap},
                          {&cfg.icon_gap, d.icon_gap}, {&cfg.gap_artist, d.gap_artist}, {&cfg.gap_progress, d.gap_progress},
                          {&cfg.gap_times, d.gap_times}, {&cfg.art_size, d.art_size}, {&cfg.art_gap, d.art_gap},
                          {&cfg.cover_gap, d.cover_gap}, {&cfg.music_top_h, d.music_top_h}, {&cfg.music_top_gap, d.music_top_gap},
@@ -638,7 +653,7 @@ pa_mainloop_api* api;
 
 Buf pbufs[2], obufs[2], nbufs[2], vbufs[2];
 
-enum Osd { OSD_VOL, OSD_BRI, OSD_BAT, OSD_GAME, OSD_MEM };
+enum Osd { OSD_VOL, OSD_BRI, OSD_BAT, OSD_GAME, OSD_MEM, OSD_LOCK };
 void show_osd(Osd kind);
 
 void bt_scan(bool on);
@@ -927,8 +942,129 @@ void check_battery() {
 
 // ── screen time: the focused app per day, from niri's window events ─────────
 std::map<uint64_t, std::string> win_app;  // window id -> app id
+std::map<uint64_t, uint64_t> win_ws;      // window id -> workspace id
 std::map<uint64_t, int> win_pid;          // window id -> pid (battery saver: apps with a window are never paused)
+uint64_t focused_win = 0, focused_ws = 0; // currently focused window / workspace id (0 = none)
+std::string focused_app_id;               // raw app_id of focused_win
 void saver_apps();
+
+struct AppLock {
+    bool active = false;
+    std::string app_id;              // locked app_id (empty = match strictly by win_id)
+    uint64_t win_id = 0;             // primary locked window id (0 = closed, shield active)
+    uint64_t ws_id = 0;
+    std::set<uint64_t> allowed_wins; // primary window + child dialogs opened while locked
+} app_lock;
+enum LockStep { LOCK_ALLOW, LOCK_SNAP, LOCK_SHIELD };
+std::string app_lock_text;
+bool app_lock_osd_on = false;
+int64_t app_lock_osd_at = 0;
+
+uint64_t find_pinned_win(const AppLock& st, const std::map<uint64_t, std::string>& windows) {
+    return st.win_id && windows.count(st.win_id) ? st.win_id : 0;
+}
+
+LockStep app_lock_on_focus(AppLock& st, bool has_focus, uint64_t id, uint64_t ws_id,
+                           const std::map<uint64_t, std::string>& windows, uint64_t& snap_id) {
+    if (!st.active) return LOCK_ALLOW;
+    if (has_focus && st.win_id && (id == st.win_id || st.allowed_wins.count(id))) {
+        if (id == st.win_id && ws_id) st.ws_id = ws_id;
+        return LOCK_ALLOW;
+    }
+    snap_id = find_pinned_win(st, windows);
+    if (snap_id) return LOCK_SNAP;
+    st.win_id = 0;
+    return LOCK_SHIELD;  // keep locked even if the app has no open window left
+}
+
+bool app_lock_on_close(AppLock& st, uint64_t closed_id) {
+    if (!st.active) return false;
+    st.allowed_wins.erase(closed_id);
+    if (closed_id != st.win_id) return false;  // child dialog closed; primary window stays alive
+    st.win_id = 0;
+    return true;  // primary window closed: stay locked and raise the lock shield
+}
+
+std::string strip_kdl_comment(const std::string& line) {
+    bool q = false;
+    for (size_t i = 0; i < line.size(); i++) {
+        if (line[i] == '"' && (i == 0 || line[i - 1] != '\\')) q = !q;
+        else if (!q && line[i] == '/' && i + 1 < line.size() && line[i + 1] == '/') return line.substr(0, i);
+    }
+    return line;
+}
+
+int count_kdl_braces(const std::string& s) {
+    bool q = false;
+    int d = 0;
+    for (size_t i = 0; i < s.size(); i++) {
+        if (s[i] == '"' && (i == 0 || s[i - 1] != '\\')) q = !q;
+        else if (!q && s[i] == '{') d++;
+        else if (!q && s[i] == '}') d--;
+    }
+    return d;
+}
+
+// Generates a niri config include that disables recent-windows (Alt+Tab) and overrides navigation/spawn binds
+// from config.kdl while app lock is active. Keeps unlock, screen lock, close/fullscreen, and media/volume/brightness.
+std::string build_niri_lock_kdl(const std::string& config_kdl) {
+    std::ostringstream out;
+    out << "// Generated by nbar while app lock is active; removed on unlock.\n"
+        << "recent-windows {\n    off\n}\n"
+        << "binds {\n";
+    std::istringstream in(config_kdl);
+    int depth = 0;
+    bool in_binds = false;
+    for (std::string raw; std::getline(in, raw);) {
+        std::string s = strip_kdl_comment(raw);
+        size_t a = s.find_first_not_of(" \t\r");
+        if (a == std::string::npos) continue;
+        s = s.substr(a);
+        if (!in_binds) {
+            if (depth == 0 && (s.rfind("binds ", 0) == 0 || s.rfind("binds{", 0) == 0) && s.find('{') != std::string::npos)
+                in_binds = true;
+            depth += count_kdl_braces(s);
+            continue;
+        }
+        int prev_depth = depth;
+        depth += count_kdl_braces(s);
+        if (depth <= 0) { in_binds = false; continue; }
+        if (prev_depth != 1 || s.find('{') == std::string::npos) continue;
+        size_t sp = s.find_first_of(" \t{");
+        std::string key = s.substr(0, sp);
+        bool keep = key == "Mod+K" || key == "Mod+Alt+L" || key == "Mod+F" ||
+                    key == "Mod+Shift+E" || key == "Mod+Escape" ||
+                    s.find("wpctl") != std::string::npos || s.find("playerctl") != std::string::npos ||
+                    s.find("brightnessctl") != std::string::npos;
+        if (!keep)
+            out << "    " << key << " hotkey-overlay-title=null { spawn \"pkill\" \"--signal\" \"SIGRTMIN+7\" \"-x\" \"nbar\"; }\n";
+    }
+    out << "}\n";
+    return out.str();
+}
+
+std::string niri_lock_path() { return config_home() + "/niri/niri-dots-lock.kdl"; }
+std::string niri_config_path() { return config_home() + "/niri/config.kdl"; }
+
+void sync_niri_lock(bool on) {
+    std::string p = niri_lock_path();
+    std::error_code ec;
+    if (!on) {
+        if (fs::exists(p, ec)) { fs::remove(p, ec); niri_reload(); }
+        return;
+    }
+    std::ifstream cfg_in(niri_config_path());
+    std::string cfg_txt((std::istreambuf_iterator<char>(cfg_in)), {});
+    std::string content = build_niri_lock_kdl(cfg_txt);
+    fs::create_directories(fs::path(p).parent_path(), ec);
+    std::string tmp = p + ".tmp";
+    {
+        std::ofstream o(tmp);
+        o << content;
+        if (!o) return;
+    }
+    if (std::rename(tmp.c_str(), p.c_str()) == 0) niri_reload();
+}
 std::string st_app, st_day, st_total_text;  // app being counted (empty: none), date of st_today, bar text
 int64_t st_since;                           // monotonic ms the current stretch began: suspend never counts
 bool st_idle, st_changed;
@@ -1399,6 +1535,148 @@ void niri_focus(uint64_t id) {
     close(fd);
 }
 
+void niri_focus_window(uint64_t id) {
+    niri_request(R"({"Action":{"FocusWindow":{"id":)" + std::to_string(id) + "}}}");
+}
+
+void app_lock_show(bool on, const std::string& fmt, const std::string& name) {
+    if (name.empty()) app_lock_text = fmt;
+    else {
+        char b[160];
+        snprintf(b, sizeof b, fmt.c_str(), name.c_str());
+        app_lock_text = b;
+    }
+    app_lock_osd_on = on;
+    show_osd(OSD_LOCK);
+}
+
+pid_t unlock_pid = 0;
+int unlock_fd = -1;
+pa_io_event* unlock_io = nullptr;
+
+void app_lock_remind() {
+    if (!app_lock.active || unlock_pid > 0) return;
+    int64_t now = st_now();
+    if (now - app_lock_osd_at < cfg.app_lock_osd_ms) return;
+    app_lock_osd_at = now;
+    app_lock_show(true, txt.app_lock_on, app_label(app_lock.app_id));
+}
+
+void lock_shield_show();
+void lock_shield_hide();
+void close_popup();
+void panel_close();
+void tools_close();
+void niri_focus_window(uint64_t id);
+
+void app_lock_unlock() {
+    if (unlock_pid > 0) kill(unlock_pid, SIGTERM);
+    app_lock = {};
+    app_lock_osd_at = 0;
+    lock_shield_hide();
+    sync_niri_lock(false);
+    app_lock_show(false, txt.app_lock_off, "");
+    dirty = true;
+}
+
+void app_lock_prompt_unlock() {
+    if (unlock_pid > 0) { kill(unlock_pid, SIGTERM); return; }
+    // Hide the shield before mapping nlock so two exclusive overlay surfaces never fight for keyboard focus.
+    lock_shield_hide();
+    int pfd[2];
+    if (pipe2(pfd, O_NONBLOCK) != 0) {
+        perror("nbar: pipe2");
+        if (app_lock.active && !find_pinned_win(app_lock, win_app)) lock_shield_show();
+        return;
+    }
+    fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
+    std::string app = app_label(app_lock.app_id);
+    std::string fds = std::to_string(pfd[1]);
+    posix_spawnattr_t a;
+    posix_spawnattr_init(&a);
+    sigset_t none, def;
+    sigemptyset(&none);
+    sigemptyset(&def);
+    sigaddset(&def, SIGCHLD);
+    posix_spawnattr_setsigmask(&a, &none);
+    posix_spawnattr_setsigdefault(&a, &def);
+    posix_spawnattr_setflags(&a, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSID);
+    char* argv[] = {const_cast<char*>(cfg.locker.c_str()), const_cast<char*>("--unlock"), const_cast<char*>(app.c_str()),
+                    const_cast<char*>("--fd"), const_cast<char*>(fds.c_str()), nullptr};
+    pid_t pid = 0;
+    int rc = posix_spawnp(&pid, cfg.locker.c_str(), nullptr, &a, argv, environ);
+    posix_spawnattr_destroy(&a);
+    close(pfd[1]);
+    if (rc != 0) {
+        close(pfd[0]);
+        fprintf(stderr, "nbar: cannot run %s: %s\n", cfg.locker.c_str(), strerror(rc));
+        app_lock_show(false, txt.app_lock_no_auth, "");
+        if (app_lock.active && !find_pinned_win(app_lock, win_app)) lock_shield_show();
+        return;
+    }
+    unlock_pid = pid;
+    unlock_fd = pfd[0];
+    unlock_io = api->io_new(api, unlock_fd, pa_io_event_flags_t(PA_IO_EVENT_INPUT | PA_IO_EVENT_HANGUP),
+        [](pa_mainloop_api* m, pa_io_event* e, int fd, pa_io_event_flags_t, void*) {
+            char buf[16];
+            ssize_t n = read(fd, buf, sizeof buf);
+            bool ok = n > 0 && std::string_view(buf, n).find('1') != std::string_view::npos;
+            if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR) || ok) {
+                m->io_free(e);
+                close(fd);
+                unlock_io = nullptr;
+                unlock_fd = -1;
+                unlock_pid = 0;
+                if (ok && app_lock.active) app_lock_unlock();
+                else if (app_lock.active) {
+                    if (uint64_t snap = find_pinned_win(app_lock, win_app)) niri_focus_window(snap);
+                    else { app_lock.win_id = 0; lock_shield_show(); }
+                }
+            }
+        }, nullptr);
+}
+
+void app_lock_toggle() {
+    if (app_lock.active) {
+        if (theme.app_lock_password) app_lock_prompt_unlock();
+        else app_lock_unlock();
+    } else if (focused_win == 0 || !win_app.count(focused_win)) {
+        app_lock_show(false, txt.app_lock_none, "");
+    } else {
+        close_popup();
+        panel_close();
+        tools_close();
+        app_lock = {true, focused_app_id, focused_win, focused_ws, {focused_win}};
+        app_lock_osd_at = st_now();
+        sync_niri_lock(true);
+        app_lock_show(true, txt.app_lock_on, app_label(app_lock.app_id));
+        dirty = true;
+    }
+}
+
+void handle_focus(bool any, uint64_t id, const std::string& app_id, uint64_t ws_id) {
+    focused_win = any ? id : 0;
+    focused_app_id = any ? app_id : "";
+    focused_ws = any ? ws_id : 0;
+    if (!any) {
+        if (!st_app.empty()) st_focus("", false);
+    } else if (app_label(app_id) != st_app) {
+        st_focus(app_id, true);
+    }
+    if (unlock_pid > 0) return;  // pause snap/shield while nlock --unlock owns keyboard focus
+    uint64_t snap = 0;
+    LockStep step = app_lock_on_focus(app_lock, any, id, ws_id, win_app, snap);
+    if (step == LOCK_ALLOW) {
+        lock_shield_hide();
+    } else if (step == LOCK_SNAP) {
+        lock_shield_hide();
+        niri_focus_window(snap);
+        app_lock_remind();
+    } else if (step == LOCK_SHIELD) {
+        lock_shield_show();
+    }
+}
+
 std::string niri_buf;
 
 void niri_event(const std::string& line) {
@@ -1422,35 +1700,69 @@ void niri_event(const std::string& line) {
                 if (w.output == out) w.active = w.id == id;
                 if (focused) w.focused = w.id == id;
             }
+            if (app_lock.active && unlock_pid == 0 && focused && app_lock.ws_id && id != app_lock.ws_id) {
+                if (uint64_t snap = find_pinned_win(app_lock, win_app)) {
+                    niri_focus_window(snap);
+                    app_lock_remind();
+                }
+            }
             dirty = true;
+        } else if (j.contains("OverviewOpenedOrClosed")) {
+            if (app_lock.active && j["OverviewOpenedOrClosed"]["is_open"].get<bool>()) {
+                niri_request(R"({"Action":{"CloseOverview":{}}})");
+                app_lock_remind();
+            }
         } else if (j.contains("WindowsChanged")) {
             win_app.clear();
+            win_ws.clear();
             win_pid.clear();
             bool any = false;
+            uint64_t fid = 0, fws = 0;
             std::string focused;
             for (auto& w : j["WindowsChanged"]["windows"]) {
+                uint64_t id = w["id"];
+                uint64_t ws = w["workspace_id"].is_number_unsigned() ? w["workspace_id"].get<uint64_t>() : 0;
                 std::string a = w["app_id"].is_string() ? w["app_id"].get<std::string>() : "";
-                win_app[w["id"]] = a;
-                if (w["pid"].is_number()) win_pid[w["id"]] = w["pid"];
-                if (w["is_focused"].get<bool>()) { any = true; focused = a; }
+                win_app[id] = a;
+                if (ws) win_ws[id] = ws;
+                if (w["pid"].is_number()) win_pid[id] = w["pid"];
+                if (w["is_focused"].get<bool>()) { any = true; fid = id; fws = ws; focused = a; }
             }
-            st_focus(focused, any);
+            handle_focus(any, fid, focused, fws);
         } else if (j.contains("WindowOpenedOrChanged")) {
             auto& w = j["WindowOpenedOrChanged"]["window"];
+            uint64_t id = w["id"].get<uint64_t>();
+            uint64_t ws = w["workspace_id"].is_number_unsigned() ? w["workspace_id"].get<uint64_t>() : 0;
             std::string a = w["app_id"].is_string() ? w["app_id"].get<std::string>() : "";
-            bool fresh = !win_pid.count(w["id"].get<uint64_t>());
-            win_app[w["id"]] = a;
-            if (w["pid"].is_number()) win_pid[w["id"]] = w["pid"];
+            bool is_new = !win_app.count(id);
+            bool fresh = !win_pid.count(id);
+            win_app[id] = a;
+            if (ws) win_ws[id] = ws; else win_ws.erase(id);
+            if (w["pid"].is_number()) win_pid[id] = w["pid"];
             if (fresh && theme.saver > 0) saver_apps();  // a new window: its app is no background one
-            if (w["is_focused"].get<bool>() && app_label(a) != st_app) st_focus(a, true);
+            if (is_new && app_lock.active && app_lock.win_id && ws == app_lock.ws_id && !app_lock.app_id.empty() && a == app_lock.app_id)
+                app_lock.allowed_wins.insert(id);  // allow new child/dialog window opened while locked
+            if (w["is_focused"].get<bool>()) handle_focus(true, id, a, ws);
+            else if (app_lock.active && id == app_lock.win_id && ws && app_lock.ws_id && ws != app_lock.ws_id) {
+                app_lock.ws_id = ws;  // track if compositor moved the locked window
+            }
         } else if (j.contains("WindowClosed")) {
-            win_app.erase(j["WindowClosed"]["id"].get<uint64_t>());
-            win_pid.erase(j["WindowClosed"]["id"].get<uint64_t>());
+            uint64_t id = j["WindowClosed"]["id"].get<uint64_t>();
+            win_app.erase(id);
+            win_ws.erase(id);
+            win_pid.erase(id);
+            if (id == focused_win) { focused_win = 0; focused_ws = 0; focused_app_id.clear(); }
+            if (app_lock_on_close(app_lock, id)) lock_shield_show();
             if (theme.saver > 0) saver_apps();  // its app may be a background one now
         } else if (j.contains("WindowFocusChanged")) {
-            auto& id = j["WindowFocusChanged"]["id"];
-            auto it = id.is_null() ? win_app.end() : win_app.find(id.get<uint64_t>());
-            st_focus(it == win_app.end() ? "" : it->second, it != win_app.end());
+            auto& idj = j["WindowFocusChanged"]["id"];
+            if (idj.is_null()) handle_focus(false, 0, "", 0);
+            else {
+                uint64_t id = idj.get<uint64_t>();
+                auto it = win_app.find(id);
+                auto wit = win_ws.find(id);
+                handle_focus(it != win_app.end(), id, it == win_app.end() ? "" : it->second, wit == win_ws.end() ? 0 : wit->second);
+            }
         } else if (j.contains("WorkspaceActiveWindowChanged")) {
             auto& e = j["WorkspaceActiveWindowChanged"];
             uint64_t id = e["workspace_id"];
@@ -2758,7 +3070,7 @@ void dbus_init() {
 }
 
 // ── drawing ──────────────────────────────────────────────────────────────────
-enum Act { NONE, WS, MUSIC, VOL, BRI, NET, NOTIF, POWER, REC, BT, CLOCK, SYS, GAME, TIME, COPY, TRAY, TIMER };
+enum Act { NONE, WS, MUSIC, VOL, BRI, NET, NOTIF, POWER, REC, BT, CLOCK, SYS, GAME, TIME, COPY, TRAY, TIMER, LOCK };
 struct Seg { std::string text; Act act = NONE; uint64_t arg = 0; bool dot = false, on = false; uint32_t c = 0; int maxw = 0, w = 0;
             int drop = 0;          // > 0: may be hidden when the bar is too narrow, highest first
             std::string compact;   // shorter text used before anything is hidden
@@ -2809,6 +3121,7 @@ void build(std::vector<Group>& left, std::vector<Group>& center, std::vector<Gro
 
     if (!rec_text.empty()) center.push_back({{.text = txt.rec + " " + rec_text, .act = REC, .c = pal.warn}});  // click stops
     if (!copy_text.empty()) center.push_back({{.text = txt.copy + " " + copy_text, .act = COPY, .c = pal.accent}});  // click shows it
+    if (app_lock.active) center.push_back({{.text = txt.lock + " " + esc(app_label(app_lock.app_id)), .act = LOCK, .c = pal.accent, .maxw = cfg.app_lock_pill_max_w, .compact = txt.lock}});  // click unlocks
     if (shows("clock")) center.push_back({{.text = "<b>" + clock_text + "</b>", .act = CLOCK}});
 
     Group net;
@@ -4201,6 +4514,7 @@ const zwlr_layer_surface_v1_listener nlsurf_lis = {
 };
 
 void panel_open_now(wl_output* where) {  // where: the screen it opens on
+    if (app_lock.active) { app_lock_remind(); return; }
     if (panel_closing) {  // back in from where it was
         panel_closing = false;
         panel_t0 = mono_ms() - int64_t(cfg.panel_anim_ms * 0.4);
@@ -4623,8 +4937,8 @@ void panel_click(double x, double y, uint32_t serial) {
         case NA_PLAY: mpris_call("PlayPause"); break;
         case NA_NEXT: mpris_call("Next"); break;
         case NA_CLEAR: notif_call("Clear"); break;
-        case NA_SETTINGS: spawn(cfg.panel_settings_cmd.c_str()); panel_close(); break;
-        case NA_POWERMENU: spawn(cfg.panel_power_cmd.c_str()); panel_close(); break;
+        case NA_SETTINGS: if (app_lock.active) { app_lock_remind(); break; } spawn(cfg.panel_settings_cmd.c_str()); panel_close(); break;
+        case NA_POWERMENU: if (app_lock.active) { app_lock_remind(); break; } spawn(cfg.panel_power_cmd.c_str()); panel_close(); break;
         }
         return;
     }
@@ -5052,14 +5366,14 @@ void popup_click() {
         case PA_WIFI_TOGGLE: wifi_toggle(); break;
         case PA_CONNECT: if (size_t(h.idx) < aps.size()) wifi_connect(aps[h.idx]); close_popup(); break;
         case PA_FORGET: if (size_t(h.idx) < aps.size()) wifi_forget(aps[h.idx]); break;
-        case PA_SETTINGS: spawn(cfg.settings_cmd.c_str()); close_popup(); break;
+        case PA_SETTINGS: if (app_lock.active) { app_lock_remind(); close_popup(); break; } spawn(cfg.settings_cmd.c_str()); close_popup(); break;
         case PA_TM_TAB: case PA_SW_TOGGLE: case PA_SW_LAP: case PA_SW_RESET: case PA_CD_PRESET: case PA_CD_TOGGLE:
         case PA_CD_MINUS: case PA_CD_PLUS: case PA_CD_RESET: timer_action(h.act, h.idx); break;
         case PA_DND: notif_call("SetDnd", !dnd_on); break;
         case PA_CLEAR: notif_call("Clear"); break;
         case PA_BT_POWER: bt_power(!bt_powered); break;
         case PA_BT_DEV: if (size_t(h.idx) < bt_devs.size()) bt_click(bt_devs[h.idx]); break;
-        case PA_BT_SETTINGS: spawn(cfg.bt_settings_cmd.c_str()); close_popup(); break;
+        case PA_BT_SETTINGS: if (app_lock.active) { app_lock_remind(); close_popup(); break; } spawn(cfg.bt_settings_cmd.c_str()); close_popup(); break;
         case PA_SINK: audio_set_default(0, h.idx); break;
         case PA_SOURCE: audio_set_default(1, h.idx); break;
         case PA_CAL_PREV: cal_offset--; pdirty = true; break;
@@ -5074,8 +5388,8 @@ void popup_click() {
                 popup_resize();
             }
             break;
-        case PA_TRAY_OPEN: if (size_t(h.idx) < tray.size()) tray_open(*tray[h.idx]); close_popup(); break;
-        case PA_TRAY_QUIT: if (size_t(h.idx) < tray.size()) tray_quit(*tray[h.idx]); break;  // the row goes when the app does
+        case PA_TRAY_OPEN: if (app_lock.active) { app_lock_remind(); close_popup(); break; } if (size_t(h.idx) < tray.size()) tray_open(*tray[h.idx]); close_popup(); break;
+        case PA_TRAY_QUIT: if (app_lock.active) { app_lock_remind(); close_popup(); break; } if (size_t(h.idx) < tray.size()) tray_quit(*tray[h.idx]); break;  // the row goes when the app does
         case PA_TRAY_ITEM:
             if (size_t(h.idx / 1000) < tray.size() && size_t(h.idx % 1000) < tray[h.idx / 1000]->entries.size())
                 tray_menu_click(*tray[h.idx / 1000], tray[h.idx / 1000]->entries[h.idx % 1000].id);
@@ -5097,7 +5411,7 @@ void bar_click(Bar& b, uint32_t button, uint32_t serial) {
     if (!h) return;
     auto pop_up = [&](Pop p) { open_popup(p, *h, serial, false, &b); };
     switch (h->act) {
-    case WS: niri_focus(h->arg); break;
+    case WS: if (app_lock.active) app_lock_remind(); else niri_focus(h->arg); break;
     case MUSIC: if (button == BTN_RIGHT) mpris_call("Next"); else pop_up(P_MUSIC); break;
     case NET: pop_up(P_WIFI); break;
     case NOTIF: pop_up(P_NOTIF); break;
@@ -5110,8 +5424,9 @@ void bar_click(Bar& b, uint32_t button, uint32_t serial) {
     case VOL: if (button == BTN_RIGHT) volume_mute(); else pop_up(P_AUDIO); break;
     case POWER: power_cycle(); break;
     case REC: if (rec_pid > 0) kill(rec_pid, SIGUSR1); break;  // nshot stops the recorder (and kills it if it hangs)
-    case COPY: spawn(cfg.tools_cmd[5]); break;
-    case TRAY: pop_up(P_TRAY); break;
+    case COPY: if (app_lock.active) app_lock_remind(); else spawn(cfg.tools_cmd[5]); break;
+    case LOCK: app_lock_toggle(); break;
+    case TRAY: if (app_lock.active) app_lock_remind(); else pop_up(P_TRAY); break;
     default: break;
     }
 }
@@ -5173,6 +5488,7 @@ void tools_later(int ms, pa_time_event_cb_t cb) {
 }
 
 void tools_run(int tool) {
+    if (app_lock.active) { app_lock_remind(); tools_close(); return; }
     if ((tool == 3 || tool == 4) && rec_pid > 0) { kill(rec_pid, SIGUSR1); tools_close(); return; }  // stop, like the bar's REC item
     tools_pending = tool;
     tools_close();
@@ -5207,6 +5523,7 @@ const zwlr_layer_surface_v1_listener tlsurf_lis = {
 };
 
 void tools_open_now(wl_output* where) {  // where: the screen it opens on
+    if (app_lock.active) { app_lock_remind(); return; }
     if (tools_closing) {
         tools_closing = false;
         tools_t0 = mono_ms() - int64_t(cfg.panel_anim_ms * 0.4);
@@ -5337,6 +5654,8 @@ void edge_update() {  // follow theme tools.left_edge, on every screen whose lef
 }
 
 bool break_mirror_click(wl_surface* s);
+bool lock_shield_click(wl_surface* s);
+bool lock_shield_shown();
 double scale_of(wl_surface* s) { return s && s == psurf ? PS : s && s == tsurf ? TS : S; }  // a surface's drawing scale
 
 int64_t zone_opened;              // when a hot corner / edge last opened a panel (its clicks wait zone_click_guard_ms)
@@ -5400,7 +5719,7 @@ const wl_pointer_listener ptr_lis = {
         else if (ptr_surf == psurf) popup_click();
         else if (ptr_surf == bsurf) break_click();
         else if (Bar* b = bar_of(ptr_surf)) bar_click(*b, button, serial);
-        else break_mirror_click(ptr_surf);  // the break page on another screen
+        else if (!lock_shield_click(ptr_surf)) break_mirror_click(ptr_surf);  // the break page on another screen
     },
     .axis = [](void*, wl_pointer*, uint32_t, uint32_t axis, wl_fixed_t v) {
         if (axis != WL_POINTER_AXIS_VERTICAL_SCROLL) return;
@@ -5436,6 +5755,7 @@ const wl_keyboard_listener kbd_lis = {
     .leave = [](void*, wl_keyboard*, uint32_t, wl_surface*) {},
     .key = [](void*, wl_keyboard*, uint32_t, uint32_t, uint32_t key, uint32_t state) {
         if (state != WL_KEYBOARD_KEY_STATE_PRESSED || break_key(key)) return;
+        if (lock_shield_shown() && (key == KEY_ENTER || key == KEY_KPENTER || key == KEY_SPACE)) { app_lock_toggle(); return; }
         if (key == KEY_ESC) { break_escape(); panel_close(); tools_close(); }
     },
     .modifiers = [](void*, wl_keyboard*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {},
@@ -5528,7 +5848,8 @@ void theme_cb(pa_mainloop_api*, pa_io_event*, int fd, pa_io_event_flags_t, void*
     fit_sizes();
     S = ui_scale("bar");
     parse_style(theme.bar_style);
-    sync_niri_theme();  // niri can't read theme.conf: keep its include in step, hand edits included
+    sync_niri_theme();
+    if (!app_lock.active) sync_niri_lock(false);  // niri can't read theme.conf: keep its include in step, hand edits included
     if (!theme.break_on && bsurf && alert_app.empty() && !alert_timer) break_hide();
     if (theme.tray_hidden != tray_hidden_applied) tray_apply_hidden();  // Settings > Bar > Background apps
     if (!alert_app.empty() && !theme.app_limits.count(alert_app)) break_hide();  // that limit was removed
@@ -5628,7 +5949,7 @@ struct Sheets {
     void hide() { while (!all.empty()) drop(all.front()); }
 
     // On every screen but `skip`; input: takes the clicks (else they go through).
-    void show(const char* ns, bool input, const std::string& skip = "") {
+    void show(const char* ns, bool input, const std::string& skip = "", bool take_keys = false) {
         static const zwlr_layer_surface_v1_listener lis = {
             .configure = [](void* d, zwlr_layer_surface_v1* l, uint32_t serial, uint32_t w, uint32_t h) {
                 zwlr_layer_surface_v1_ack_configure(l, serial);
@@ -5647,6 +5968,7 @@ struct Sheets {
             zwlr_layer_surface_v1_set_anchor(o.ls, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
                                                        ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
             zwlr_layer_surface_v1_set_exclusive_zone(o.ls, -1);
+            if (take_keys) zwlr_layer_surface_v1_set_keyboard_interactivity(o.ls, 1);
             zwlr_layer_surface_v1_add_listener(o.ls, &lis, &o);
             scale_attach(o.scale, o.surf, [](Scale& x) {
                 auto* o = static_cast<One*>(x.data);
@@ -5661,7 +5983,85 @@ struct Sheets {
             wl_surface_commit(o.surf);
         }
     }
-} flash, break_dim;
+} flash, break_dim, lock_shield;
+
+void paint_lock_shield(cairo_t* cr, Sheets::One& o) {
+    double lw = o.w / S, lh = o.h / S;
+    cairo_scale(cr, S, S);
+    cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+    uint32_t bg = pal.background;
+    cairo_set_source_rgba(cr, (bg >> 16 & 255) / 255.0, (bg >> 8 & 255) / 255.0, (bg & 255) / 255.0, cfg.app_lock_shield_alpha);
+    cairo_paint(cr);
+    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+
+    PangoLayout* L = pango_cairo_create_layout(cr);
+    pango_layout_set_ellipsize(L, PANGO_ELLIPSIZE_END);
+    char tb[160];
+    snprintf(tb, sizeof tb, txt.app_lock_closed.c_str(), app_label(app_lock.app_id).c_str());
+
+    double cw = std::min<double>(cfg.app_lock_shield_w, lw - 2 * cfg.app_lock_shield_pad);
+    double p = cfg.app_lock_shield_pad, g = cfg.app_lock_shield_gap;
+    double text_w = std::max(60.0, cw - 2 * p - cfg.app_lock_shield_chip - g);
+    set_font(L, cfg.app_lock_shield_title_pt, true);
+    auto [tw_unused, th] = layout(L, esc(tb), int(text_w));
+    set_font(L, cfg.app_lock_shield_sub_pt);
+    auto [sw_unused, sh] = layout(L, esc(txt.app_lock_shield_sub), int(text_w));
+    (void)tw_unused; (void)sw_unused;
+    double head_h = std::max<double>(cfg.app_lock_shield_chip, th + sh);
+    double ch = p + head_h + g + cfg.app_lock_shield_btn_h + p;
+    double cx = (lw - cw) / 2.0, cy = (lh - ch) / 2.0;
+
+    round_rect(cr, cx, cy, cw, ch, cfg.app_lock_shield_radius);
+    rgb(cr, pal.surface);
+    cairo_fill_preserve(cr);
+    rgb(cr, pal.border);
+    cairo_set_line_width(cr, cfg.line_w);
+    cairo_stroke(cr);
+
+    double ix = cx + p, iy = cy + p + (head_h - cfg.app_lock_shield_chip) / 2.0;
+    uint32_t ac = pal.accent;
+    cairo_set_source_rgba(cr, (ac >> 16 & 255) / 255.0, (ac >> 8 & 255) / 255.0, (ac & 255) / 255.0, cfg.app_lock_chip_alpha);
+    cairo_arc(cr, ix + cfg.app_lock_shield_chip / 2.0, iy + cfg.app_lock_shield_chip / 2.0, cfg.app_lock_shield_chip / 2.0, 0, 2 * M_PI);
+    cairo_fill(cr);
+    set_font(L, cfg.osd_icon_pt);
+    auto [iw, ih] = layout(L, txt.lock);
+    show(cr, L, ix + (cfg.app_lock_shield_chip - iw) / 2.0, iy + (cfg.app_lock_shield_chip - ih) / 2.0, pal.accent);
+
+    double tx = ix + cfg.app_lock_shield_chip + g, ty = cy + p + (head_h - th - sh) / 2.0;
+    set_font(L, cfg.app_lock_shield_title_pt, true);
+    layout(L, esc(tb), int(text_w));
+    show(cr, L, tx, ty, pal.text);
+    set_font(L, cfg.app_lock_shield_sub_pt);
+    layout(L, esc(txt.app_lock_shield_sub), int(text_w));
+    show(cr, L, tx, ty + th, pal.muted);
+
+    o.hits.clear();
+    double by = cy + ch - p - cfg.app_lock_shield_btn_h;
+    set_font(L, cfg.popup_pt, true);
+    auto [bw, bh] = layout(L, esc(txt.app_lock_unlock_btn));
+    double bbw = bw + 2 * cfg.app_lock_shield_btn_pad, bx = cx + cw - p - bbw;
+    round_rect(cr, bx, by, bbw, cfg.app_lock_shield_btn_h, cfg.app_lock_shield_btn_h / 2.0);
+    rgb(cr, pal.accent);
+    cairo_fill(cr);
+    show(cr, L, bx + cfg.app_lock_shield_btn_pad, by + (cfg.app_lock_shield_btn_h - bh) / 2.0, pal.surface);
+    o.hits.push_back({bx, by, bx + bbw, by + cfg.app_lock_shield_btn_h, true});
+    g_object_unref(L);
+}
+
+void lock_shield_show() {
+    if (!lsh || !lock_shield.all.empty()) return;
+    lock_shield.painter = paint_lock_shield;
+    lock_shield.show("nbar-lock-shield", true, "", true);
+}
+
+void lock_shield_hide() { lock_shield.hide(); }
+bool lock_shield_shown() { return !lock_shield.all.empty(); }
+bool lock_shield_click(wl_surface* s) {
+    Sheets::One* o = lock_shield.find(s);
+    if (!o) return false;
+    for (auto& h : o->hits) if (px >= h.x0 && px <= h.x1 && py >= h.y0 && py <= h.y1) { app_lock_toggle(); break; }
+    return true;
+}
 
 // ── break alert: overlay layer, so it shows over fullscreen apps and games; the card takes the keyboard only over a
 // fullscreen app or in game mode (where the pointer is often locked), the full-screen break always ──
@@ -6366,6 +6766,10 @@ bool break_key(uint32_t key) {  // Enter / Space: the accent button, Esc: the ot
     return false;
 }
 
+int osd_width(Osd kind) {
+    return kind == OSD_MEM ? cfg.mem_osd_w : kind == OSD_LOCK ? cfg.app_lock_osd_w : cfg.osd_w;
+}
+
 void show_osd(Osd kind) {
     if (!lsh || (kind == OSD_VOL ? vol : kind == OSD_BRI ? bri : kind == OSD_BAT ? bat : 0) < 0) return;
     osd_kind = kind;
@@ -6375,7 +6779,7 @@ void show_osd(Osd kind) {
         osd_t0 = mono_ms();
         olsurf = zwlr_layer_shell_v1_get_layer_surface(lsh, osurf, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "nbar-osd");
         zwlr_layer_surface_v1_set_anchor(olsurf, ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM);
-        zwlr_layer_surface_v1_set_size(olsurf, int((kind == OSD_MEM ? cfg.mem_osd_w : cfg.osd_w) * S), int(cfg.osd_h * S));
+        zwlr_layer_surface_v1_set_size(olsurf, int(osd_width(kind) * S), int(cfg.osd_h * S));
         zwlr_layer_surface_v1_set_margin(olsurf, 0, 0, int(cfg.osd_bottom * S), 0);
         zwlr_layer_surface_v1_set_exclusive_zone(olsurf, -1);
         zwlr_layer_surface_v1_add_listener(olsurf, &olsurf_lis, nullptr);
@@ -6384,7 +6788,7 @@ void show_osd(Osd kind) {
         wl_surface_set_input_region(osurf, r);
         wl_region_destroy(r);
         wl_surface_commit(osurf);
-    } else if (int w = int((kind == OSD_MEM ? cfg.mem_osd_w : cfg.osd_w) * S); w != OSW) {  // the memory line is wider
+    } else if (int w = int(osd_width(kind) * S); w != OSW) {  // the memory and lock lines are wider
         zwlr_layer_surface_v1_set_size(olsurf, w, int(cfg.osd_h * S));
         wl_surface_commit(osurf);
     }
@@ -6416,16 +6820,20 @@ void paint_osd(cairo_t* cr) {
     cairo_set_line_width(cr, lw);
     cairo_stroke(cr);
 
-    if (osd_kind == OSD_MEM) {  // icon and one line, cut with "…" if long
+    if (osd_kind == OSD_MEM || osd_kind == OSD_LOCK) {  // icon and one line, cut with "…" if long
         extern std::string mem_text;
         extern bool mem_asking;
+        bool is_mem = osd_kind == OSD_MEM;
+        const std::string& ic = is_mem ? txt.mem_icon : txt.lock;
+        const std::string& msg = is_mem ? mem_text : app_lock_text;
+        uint32_t ic_col = is_mem ? (mem_asking ? pal.warn : pal.muted) : (app_lock_osd_on ? pal.accent : pal.muted);
         PangoLayout* M = pango_cairo_create_layout(cr);
         set_font(M, cfg.osd_icon_pt);
-        auto [iw, ih] = layout(M, txt.mem_icon);
-        show(cr, M, cfg.osd_pad, (OH - ih) / 2.0, mem_asking ? pal.warn : pal.muted);
+        auto [iw, ih] = layout(M, ic);
+        show(cr, M, cfg.osd_pad, (OH - ih) / 2.0, ic_col);
         set_font(M, cfg.osd_text_pt);
         pango_layout_set_ellipsize(M, PANGO_ELLIPSIZE_END);
-        auto [tw, th] = layout(M, esc(mem_text), int(OW - 2 * cfg.osd_pad - iw - cfg.osd_gap));
+        auto [tw, th] = layout(M, esc(msg), int(OW - 2 * cfg.osd_pad - iw - cfg.osd_gap));
         show(cr, M, cfg.osd_pad + iw + cfg.osd_gap, (OH - th) / 2.0, pal.text);
         g_object_unref(M);
         return;
@@ -6737,6 +7145,7 @@ std::vector<MemApp> app_memory() {
 }
 
 void mem_key() {
+    if (app_lock.active) { app_lock_remind(); return; }
     char b[160];
     int64_t now = mono_ms();
     if (!mem_target.unit.empty() && now - mem_armed_at <= cfg.mem_arm_ms) {  // the second press: close it, all of it
@@ -6777,6 +7186,8 @@ void signal_cb(pa_mainloop_api*, pa_io_event*, int fd, pa_io_event_flags_t, void
         else if (int(si.ssi_signo) == SIGRTMIN + 3) panel_toggle();
         else if (int(si.ssi_signo) == SIGRTMIN + 4) ov_toggle();
         else if (int(si.ssi_signo) == SIGRTMIN + 5) mem_key();
+        else if (int(si.ssi_signo) == SIGRTMIN + 6) app_lock_toggle();
+        else if (int(si.ssi_signo) == SIGRTMIN + 7) app_lock_remind();
         else pa_mainloop_quit(ml, 0);
     }
 }
@@ -7018,6 +7429,27 @@ void selftest() {
         s.media_errors = 0, s.critical = {"temperature"};
         assert(ssd_problems(s) == std::vector<std::string>{"temperature"});
     }
+    {  // app lock: pin strictly to locked window (sibling window on same workspace blocked; closing primary raises shield, never shifts to sibling)
+        std::map<uint64_t, std::string> w = {{10, "kitty"}, {11, "kitty"}, {12, "kitty"}, {20, "firefox"}};
+        AppLock st{true, "kitty", 10, 1, {10}};
+        uint64_t snap = 0;
+        assert(app_lock_on_focus(st, true, 11, 1, w, snap) == LOCK_SNAP && snap == 10);  // sibling kitty on same workspace blocked
+        assert(app_lock_on_focus(st, true, 12, 2, w, snap) == LOCK_SNAP && snap == 10);  // other workspace blocked
+        assert(app_lock_on_focus(st, true, 20, 1, w, snap) == LOCK_SNAP && snap == 10);
+        assert(app_lock_on_focus(st, false, 0, 0, w, snap) == LOCK_SNAP && snap == 10);
+        st.allowed_wins.insert(99);  // child dialog opened while locked
+        std::map<uint64_t, std::string> wd = {{10, "kitty"}, {11, "kitty"}, {99, "kitty"}};
+        assert(app_lock_on_focus(st, true, 99, 1, wd, snap) == LOCK_ALLOW);
+        assert(!app_lock_on_close(st, 99) && st.active && st.win_id == 10);  // dialog closed: primary stays locked
+        assert(app_lock_on_close(st, 10) && st.active && st.win_id == 0);   // primary closed: shield, never shifts to sibling 11
+        assert(app_lock_on_focus(st, true, 11, 1, {{11, "kitty"}}, snap) == LOCK_SHIELD && st.active);
+        std::string lk = build_niri_lock_kdl("binds {\n    Mod+K { spawn \"pkill\"; }\n    Mod+Shift+E { quit; }\n    Mod+Escape { toggle-keyboard-shortcuts-inhibit; }\n    Alt+F4 { close-window; }\n    Mod+Space { spawn \"nlaunch\"; }\n    XF86AudioMute { spawn \"wpctl\"; }\n    Mod+Tab { toggle-overview; }\n}\n");
+        assert(lk.find("recent-windows {\n    off\n}") != std::string::npos);
+        assert(lk.find("Alt+F4 hotkey-overlay-title=null") != std::string::npos);
+        assert(lk.find("Mod+Space hotkey-overlay-title=null") != std::string::npos && lk.find("Mod+Tab ") != std::string::npos);
+        assert(lk.find("Mod+K ") == std::string::npos && lk.find("XF86AudioMute") == std::string::npos);
+        assert(lk.find("Mod+Shift+E") == std::string::npos && lk.find("Mod+Escape") == std::string::npos);
+    }
     {  // battery saver: medium, max, a switched-off action, and off giving the snapshot back
         SaverSnap s{true, "balanced", 80, 2, true, true, true};
         theme.saver = 1;
@@ -7136,6 +7568,12 @@ void preview(const std::string& dir) {
         pb.H = cfg.bar_h[style];
         png(std::string("bar-") + style_names[st], pb.W, pb.H, [](cairo_t* cr) { paint_bar(cr, pb); });
     }
+    app_lock = {true, "firefox", 1};
+    style = FLOATING;
+    pb.W = int(sw / S) - 2 * cfg.bar_side[style];
+    pb.H = cfg.bar_h[style];
+    png("bar-app-lock", pb.W, pb.H, [](cairo_t* cr) { paint_bar(cr, pb); });
+    app_lock = {};
     style = FIXED;
     tmr.sw_acc = 754300;  // 12:34.3, paused, three laps
     tmr.laps = {612000, 301500, 62300};
@@ -7181,9 +7619,11 @@ void preview(const std::string& dir) {
     }
     OW = cfg.osd_w;
     OH = cfg.osd_h;
-    for (Osd k : {OSD_VOL, OSD_BRI, OSD_BAT, OSD_GAME}) {
+    for (Osd k : {OSD_VOL, OSD_BRI, OSD_BAT, OSD_GAME, OSD_LOCK}) {
         osd_kind = k;
-        static const char* names[] = {"osd-volume", "osd-brightness", "osd-battery", "osd-game"};
+        if (k == OSD_LOCK) { app_lock_osd_on = true; app_lock_text = "Locked to Firefox"; }
+        OW = osd_width(k);
+        static const char* names[] = {"osd-volume", "osd-brightness", "osd-battery", "osd-game", "", "osd-app-lock"};
         png(names[k], OW, OH, [](cairo_t* cr) { paint_osd(cr); });
     }
     ov_lines = {{"CPU", "23% 54°", "100% 100°", 0.23}, {"GPU", "12% 41°", "100% 100°", 0.12}, {"RAM", "6.4 / 15.6 GB", "00.0 / 00.0 GB", 0.41},
@@ -7219,6 +7659,14 @@ void preview(const std::string& dir) {
     alert_timer = true;
     png("timer-card", BKW, BKH, [](cairo_t* cr) { paint_break(cr); });
     alert_timer = false;
+    app_lock = {true, "firefox", 0, 1};
+    png("lock-shield", int(sw / S), int(sh / S), [&](cairo_t* cr) {
+        Sheets::One o{};
+        o.w = uint32_t(sw);
+        o.h = uint32_t(sh);
+        paint_lock_shield(cr, o);
+    });
+    app_lock = {};
 }
 
 int main(int argc, char** argv) {
@@ -7242,11 +7690,12 @@ int main(int argc, char** argv) {
     }
     if (!style_set) parse_style(theme.bar_style);
     sync_niri_theme();
+    sync_niri_lock(false);  // clear any stale lock binds from an earlier crashed session
 
     signal(SIGCHLD, SIG_IGN);  // auto-reap spawned apps
     sigset_t ss;
     sigemptyset(&ss);
-    for (int s : {SIGUSR1, SIGUSR2, SIGTERM, SIGINT, SIGHUP, SIGRTMIN + 1, SIGRTMIN + 2, SIGRTMIN + 3, SIGRTMIN + 4, SIGRTMIN + 5}) sigaddset(&ss, s);
+    for (int s : {SIGUSR1, SIGUSR2, SIGTERM, SIGINT, SIGHUP, SIGRTMIN + 1, SIGRTMIN + 2, SIGRTMIN + 3, SIGRTMIN + 4, SIGRTMIN + 5, SIGRTMIN + 6, SIGRTMIN + 7}) sigaddset(&ss, s);
     sigprocmask(SIG_BLOCK, &ss, nullptr);
     int sfd = signalfd(-1, &ss, SFD_CLOEXEC);
 
@@ -7319,6 +7768,8 @@ int main(int argc, char** argv) {
     edge_update();
     int ret = 0;
     pa_mainloop_run(ml, &ret);
+    if (unlock_pid > 0) kill(unlock_pid, SIGTERM);
+    if (app_lock.active) sync_niri_lock(false);
     save_usage();
     break_save();
     st_flush(st_now());

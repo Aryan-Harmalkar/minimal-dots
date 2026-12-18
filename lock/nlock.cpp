@@ -7,6 +7,9 @@
 #include <wayland-client.h>
 #include <xkbcommon/xkbcommon.h>
 #include "ext-session-lock-v1-client-protocol.h"
+#define namespace namespace_  // the generated header uses a C++ keyword as a parameter name
+#include "wlr-layer-shell-unstable-v1-client-protocol.h"
+#undef namespace
 #include "image.hpp"
 #include "xdg.hpp"
 #include "shm.hpp"
@@ -32,7 +35,9 @@
 #include <linux/input-event-codes.h>
 #include <poll.h>
 #include <pwd.h>
+#include <signal.h>
 #include <sys/eventfd.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/timerfd.h>
 #include <unistd.h>
@@ -48,6 +53,8 @@ struct Strings {
     std::string suspend = "󰤄", reboot = "󰜉", poweroff = "󰐥";
     std::string confirm_reboot = "Click again to restart", confirm_poweroff = "Click again to shut down";
     std::string charging = "󰂄";
+    std::string lock_icon = "󰌾", unlock_title = "Unlock %s", unlock_sub = "Enter your password",
+                unlock_btn = "Unlock", cancel_btn = "Cancel", app_fallback = "app";
     std::vector<std::string> battery = {"󰁺", "󰁻", "󰁼", "󰁽", "󰁾", "󰁿", "󰂀", "󰂁", "󰂂", "󰁹"};  // low to full
 } txt;
 
@@ -58,6 +65,11 @@ struct Config {
     int gap = 16;                   // between clock, date, field, message
     int field_offset = 80;          // field centre below the screen centre
     int line_w = 1;
+    // app-unlock modal (--unlock <app>)
+    int unlock_w = 380, unlock_pad = 22, unlock_radius = 16, unlock_chip = 36;
+    int unlock_btn_h = 34, unlock_btn_pad = 16, unlock_gap = 12;
+    double unlock_dim = 0.55, unlock_chip_alpha = 0.14;
+    double unlock_title_pt = 13, unlock_sub_pt = 9.5, unlock_btn_pt = 10;
     // music card (shown while a player is playing or paused)
     int music_w = 380, music_bottom = 48;  // width, gap to the screen bottom
     int art = 56, art_radius = 8, music_pad = 12, music_gap = 12;
@@ -80,10 +92,14 @@ struct Config {
 // Sizes that hold text grow with font.scale above 100 % (common/font.hpp).
 void fit_sizes() {
     static const Config d = cfg;
-    grow_sizes({{&cfg.field_w, d.field_w}, {&cfg.field_h, d.field_h}, {&cfg.gap, d.gap}, {&cfg.field_offset, d.field_offset}, {&cfg.music_w, d.music_w}, {&cfg.art, d.art}, {&cfg.music_pad, d.music_pad}, {&cfg.music_gap, d.music_gap}, {&cfg.btn, d.btn}, {&cfg.btn_gap, d.btn_gap}, {&cfg.power_btn, d.power_btn}, {&cfg.power_gap, d.power_gap}, {&cfg.dot, d.dot}, {&cfg.dot_gap, d.dot_gap}});
+    grow_sizes({{&cfg.field_w, d.field_w}, {&cfg.field_h, d.field_h}, {&cfg.gap, d.gap}, {&cfg.field_offset, d.field_offset}, {&cfg.music_w, d.music_w}, {&cfg.art, d.art}, {&cfg.music_pad, d.music_pad}, {&cfg.music_gap, d.music_gap}, {&cfg.btn, d.btn}, {&cfg.btn_gap, d.btn_gap}, {&cfg.power_btn, d.power_btn}, {&cfg.power_gap, d.power_gap}, {&cfg.dot, d.dot}, {&cfg.dot_gap, d.dot_gap},
+                {&cfg.unlock_w, d.unlock_w}, {&cfg.unlock_pad, d.unlock_pad}, {&cfg.unlock_chip, d.unlock_chip}, {&cfg.unlock_btn_h, d.unlock_btn_h}, {&cfg.unlock_btn_pad, d.unlock_btn_pad}, {&cfg.unlock_gap, d.unlock_gap}});
 }
 
 bool locked, running = true, failed, dirty;
+bool unlock_mode;
+std::string unlock_app;
+int reply_fd = -1, sig_efd = -1;
 double S = 1;  // ui scale from the theme
 
 // ── PAM on a worker thread so the screen keeps drawing while it checks ────────
@@ -207,6 +223,7 @@ wl_display* dpy;
 wl_compositor* comp;
 wl_shm* shm;
 wl_seat* seat;
+zwlr_layer_shell_v1* lsh;
 ext_session_lock_manager_v1* lock_mgr;
 ext_session_lock_v1* lock;
 
@@ -364,6 +381,52 @@ int centred(cairo_t* cr, PangoLayout* L, int w, double y, const std::string& s, 
     return th;
 }
 
+void draw_password_field(cairo_t* cr, PangoLayout* L, double fx, double fy, double fw, double fh) {
+    round_rect(cr, fx, fy, fw, fh, fh / 2.0);
+    rgb(cr, pal.surface);
+    cairo_fill_preserve(cr);
+    rgb(cr, pal.border);
+    cairo_set_line_width(cr, cfg.line_w);
+    cairo_stroke(cr);
+    set_font(L, cfg.text_pt);
+    if (password.empty()) {
+        const std::string& ph = checking ? txt.checking : txt.placeholder;
+        int tw, th;
+        pango_layout_set_text(L, ph.c_str(), -1);
+        pango_layout_get_pixel_size(L, &tw, &th);
+        rgb(cr, pal.muted);
+        cairo_move_to(cr, fx + (fw - tw) / 2.0, fy + (fh - th) / 2.0);
+        pango_cairo_show_layout(cr, L);
+    } else {
+        int max = std::max(1, int(fw - fh) / (cfg.dot + cfg.dot_gap));
+        int n = std::min<int>(max, password.size());  // count bytes; enough to show typing feedback
+        double x = fx + (fw - (n * cfg.dot + (n - 1) * cfg.dot_gap)) / 2.0 + cfg.dot / 2.0;
+        rgb(cr, pal.text);
+        for (int i = 0; i < n; i++) {
+            cairo_arc(cr, x + i * (cfg.dot + cfg.dot_gap), fy + fh / 2.0, cfg.dot / 2.0, 0, 2 * M_PI);
+            cairo_fill(cr);
+        }
+    }
+}
+
+void draw_auth_msg(cairo_t* cr, PangoLayout* L, int w, double my) {
+    set_font(L, cfg.text_pt);
+    if (int m = lockout_minutes()) {
+        char b[160];
+        snprintf(b, sizeof b, txt.locked_out.c_str(), m);
+        my += centred(cr, L, w, my, b, pal.warn);
+    } else if (failed) {
+        my += centred(cr, L, w, my, txt.wrong, pal.warn);
+        int left = fl.deny - my_failures().first;
+        if (fl.deny > 0 && left > 0) {
+            char b[160];
+            snprintf(b, sizeof b, (left == 1 ? txt.attempt_left : txt.attempts_left).c_str(), left);
+            my += centred(cr, L, w, my, b, left == 1 ? pal.warn : pal.text);
+        }
+    }
+    if (caps_on) centred(cr, L, w, my, txt.caps, pal.accent);
+}
+
 // The lock screen for one output into cr: its buffer, or a --preview PNG.
 void paint(Output& o, cairo_t* cr) {
     cairo_set_source_surface(cr, o.bg, 0, 0);
@@ -394,47 +457,13 @@ void paint(Output& o, cairo_t* cr) {
     set_font(L, cfg.date_pt);
     centred(cr, L, o.w, dy, db, pal.text);
 
-    double fx = (o.w - cfg.field_w) / 2.0, lw = cfg.line_w;
-    round_rect(cr, fx, fy, cfg.field_w, cfg.field_h, cfg.field_h / 2.0);
-    rgb(cr, pal.surface);
-    cairo_fill_preserve(cr);
-    rgb(cr, pal.border);  // wrong / checking: the text under it says so
-    cairo_set_line_width(cr, lw);
-    cairo_stroke(cr);
-    set_font(L, cfg.text_pt);
-    if (password.empty()) {
-        int th;
-        pango_layout_set_text(L, (checking ? txt.checking : txt.placeholder).c_str(), -1);
-        pango_layout_get_pixel_size(L, nullptr, &th);
-        centred(cr, L, o.w, fy + (cfg.field_h - th) / 2.0, checking ? txt.checking : txt.placeholder, pal.muted);
-    } else {
-        int max = (cfg.field_w - cfg.field_h) / (cfg.dot + cfg.dot_gap);
-        int n = std::min<int>(max, password.size());  // count bytes; enough to show typing feedback
-        double x = (o.w - (n * cfg.dot + (n - 1) * cfg.dot_gap)) / 2.0 + cfg.dot / 2.0;
-        rgb(cr, pal.text);
-        for (int i = 0; i < n; i++) {
-            cairo_arc(cr, x + i * (cfg.dot + cfg.dot_gap), fy + cfg.field_h / 2.0, cfg.dot / 2.0, 0, 2 * M_PI);
-            cairo_fill(cr);
-        }
-    }
-    double my = fy + cfg.field_h + cfg.gap;
-    if (int m = lockout_minutes()) {
-        char b[160];
-        snprintf(b, sizeof b, txt.locked_out.c_str(), m);
-        my += centred(cr, L, o.w, my, b, pal.warn);
-    } else if (failed) {
-        my += centred(cr, L, o.w, my, txt.wrong, pal.warn);
-        int left = fl.deny - my_failures().first;
-        if (fl.deny > 0 && left > 0) {
-            char b[160];
-            snprintf(b, sizeof b, (left == 1 ? txt.attempt_left : txt.attempts_left).c_str(), left);
-            my += centred(cr, L, o.w, my, b, left == 1 ? pal.warn : pal.text);
-        }
-    }
-    if (caps_on) centred(cr, L, o.w, my, txt.caps, pal.accent);
+    double fx = (o.w - cfg.field_w) / 2.0;
+    draw_password_field(cr, L, fx, fy, cfg.field_w, cfg.field_h);
+    draw_auth_msg(cr, L, o.w, fy + cfg.field_h + cfg.gap);
 
     o.hits.clear();
     if (!mus.status.empty()) {
+        double lw = cfg.line_w;
         int p = cfg.music_pad, a = cfg.art, ch = 2 * p + a;
         double cx = (o.w - cfg.music_w) / 2.0, cy = o.h - cfg.music_bottom - ch;
         round_rect(cr, cx, cy, cfg.music_w, ch, cfg.art_radius + p);
@@ -556,14 +585,116 @@ void paint(Output& o, cairo_t* cr) {
     g_object_unref(L);
 }
 
+void paint_unlock(Output& o, cairo_t* cr) {
+    cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+    uint32_t bg = pal.background;
+    cairo_set_source_rgba(cr, (bg >> 16 & 255) / 255.0, (bg >> 8 & 255) / 255.0, (bg & 255) / 255.0, cfg.unlock_dim);
+    cairo_paint(cr);
+    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+    double k = o.sw > 0 ? double(o.bw) / o.sw : 1;
+    cairo_scale(cr, S * k, S * k);
+
+    PangoLayout* L = pango_cairo_create_layout(cr);
+    pango_layout_set_ellipsize(L, PANGO_ELLIPSIZE_END);
+    char tb[160];
+    snprintf(tb, sizeof tb, txt.unlock_title.c_str(), unlock_app.empty() ? txt.app_fallback.c_str() : unlock_app.c_str());
+
+    double cw = std::min<double>(cfg.unlock_w, o.w - 2 * cfg.corner), p = cfg.unlock_pad, g = cfg.unlock_gap;
+    double text_w = std::max(60.0, cw - 2 * p - cfg.unlock_chip - g);
+    set_font(L, cfg.unlock_title_pt, true);
+    pango_layout_set_width(L, int(text_w * PANGO_SCALE));
+    pango_layout_set_text(L, tb, -1);
+    int th = 0; pango_layout_get_pixel_size(L, nullptr, &th);
+    set_font(L, cfg.unlock_sub_pt);
+    pango_layout_set_text(L, txt.unlock_sub.c_str(), -1);
+    int sh = 0; pango_layout_get_pixel_size(L, nullptr, &sh);
+    pango_layout_set_width(L, -1);
+
+    set_font(L, cfg.text_pt);
+    pango_layout_set_text(L, "X", -1);
+    int mh = 0; pango_layout_get_pixel_size(L, nullptr, &mh);
+    bool has_msg = lockout_minutes() > 0 || failed || caps_on;
+    int msg_lines = (lockout_minutes() > 0 || failed ? (fl.deny > 0 && !lockout_minutes() ? 2 : 1) : 0) + (caps_on ? 1 : 0);
+
+    double head_h = std::max<double>(cfg.unlock_chip, th + sh);
+    double ch = p + head_h + g + cfg.field_h + (has_msg ? g * 0.6 + msg_lines * mh : 0) + g + cfg.unlock_btn_h + p;
+    double cx = (o.w - cw) / 2.0, cy = (o.h - ch) / 2.0;
+
+    round_rect(cr, cx, cy, cw, ch, cfg.unlock_radius);
+    rgb(cr, pal.surface);
+    cairo_fill_preserve(cr);
+    rgb(cr, pal.border);
+    cairo_set_line_width(cr, cfg.line_w);
+    cairo_stroke(cr);
+
+    double ix = cx + p, iy = cy + p + (head_h - cfg.unlock_chip) / 2.0;
+    uint32_t ac = pal.accent;
+    cairo_set_source_rgba(cr, (ac >> 16 & 255) / 255.0, (ac >> 8 & 255) / 255.0, (ac & 255) / 255.0, cfg.unlock_chip_alpha);
+    cairo_arc(cr, ix + cfg.unlock_chip / 2.0, iy + cfg.unlock_chip / 2.0, cfg.unlock_chip / 2.0, 0, 2 * M_PI);
+    cairo_fill(cr);
+    set_font(L, cfg.icon_pt);
+    int iw = 0, ih = 0;
+    pango_layout_set_text(L, txt.lock_icon.c_str(), -1);
+    pango_layout_get_pixel_size(L, &iw, &ih);
+    rgb(cr, pal.accent);
+    cairo_move_to(cr, ix + (cfg.unlock_chip - iw) / 2.0, iy + (cfg.unlock_chip - ih) / 2.0);
+    pango_cairo_show_layout(cr, L);
+
+    double tx = ix + cfg.unlock_chip + g, ty = cy + p + (head_h - th - sh) / 2.0;
+    pango_layout_set_width(L, int(text_w * PANGO_SCALE));
+    set_font(L, cfg.unlock_title_pt, true);
+    pango_layout_set_text(L, tb, -1);
+    rgb(cr, pal.text);
+    cairo_move_to(cr, tx, ty);
+    pango_cairo_show_layout(cr, L);
+    set_font(L, cfg.unlock_sub_pt);
+    pango_layout_set_text(L, txt.unlock_sub.c_str(), -1);
+    rgb(cr, pal.muted);
+    cairo_move_to(cr, tx, ty + th);
+    pango_cairo_show_layout(cr, L);
+    pango_layout_set_width(L, -1);
+
+    double fy = cy + p + head_h + g, fw = cw - 2 * p;
+    draw_password_field(cr, L, cx + p, fy, fw, cfg.field_h);
+    if (has_msg) draw_auth_msg(cr, L, o.w, fy + cfg.field_h + g * 0.5);
+
+    o.hits.clear();
+    double by = cy + ch - p - cfg.unlock_btn_h;
+    set_font(L, cfg.unlock_btn_pt, true);
+    int uw = 0, uh = 0;
+    pango_layout_set_text(L, txt.unlock_btn.c_str(), -1);
+    pango_layout_get_pixel_size(L, &uw, &uh);
+    double ubw = uw + 2 * cfg.unlock_btn_pad, ux = cx + cw - p - ubw;
+    round_rect(cr, ux, by, ubw, cfg.unlock_btn_h, cfg.unlock_btn_h / 2.0);
+    rgb(cr, pal.accent);
+    cairo_fill(cr);
+    rgb(cr, pal.surface);
+    cairo_move_to(cr, ux + cfg.unlock_btn_pad, by + (cfg.unlock_btn_h - uh) / 2.0);
+    pango_cairo_show_layout(cr, L);
+    o.hits.push_back({ux, by, ux + ubw, by + cfg.unlock_btn_h, 11});
+
+    set_font(L, cfg.unlock_btn_pt, false);
+    int kw = 0, kh = 0;
+    pango_layout_set_text(L, txt.cancel_btn.c_str(), -1);
+    pango_layout_get_pixel_size(L, &kw, &kh);
+    double kbw = kw + 2 * cfg.unlock_btn_pad, kx = ux - g / 2.0 - kbw;
+    rgb(cr, pal.muted);
+    cairo_move_to(cr, kx + cfg.unlock_btn_pad, by + (cfg.unlock_btn_h - kh) / 2.0);
+    pango_cairo_show_layout(cr, L);
+    o.hits.push_back({kx, by, kx + kbw, by + cfg.unlock_btn_h, 10});
+    o.hits.push_back({cx, cy, cx + cw, cy + ch, 12});  // inside card: absorb click
+    g_object_unref(L);
+}
+
 void draw(Output& o) {
     if (!o.configured) return;
     Buf* b = get_buf(shm, o.bufs, o.bw, o.bh);
     if (!b) { dirty = true; return; }
-    if (!o.bg) o.bg = blurred_wallpaper(o.bw, o.bh);  // full pixel size, painted before the UI scale
+    if (!unlock_mode && !o.bg) o.bg = blurred_wallpaper(o.bw, o.bh);  // full pixel size, painted before the UI scale
     cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, o.bw, o.bh, o.bw * 4);
     cairo_t* cr = cairo_create(cs);
-    paint(o, cr);
+    if (unlock_mode) paint_unlock(o, cr);
+    else paint(o, cr);
     cairo_destroy(cr);
     cairo_surface_destroy(cs);
     wl_surface_attach(o.surf, b->b, 0, 0);
@@ -617,9 +748,16 @@ void pop_utf8(std::string& s) {
 }
 
 void handle_key(uint32_t code) {
-    if (checking) return;
     xkb_keysym_t sym = xkb_state_key_get_one_sym(kstate, code);
+    if (unlock_mode && sym == XKB_KEY_Escape) { wipe(password); running = false; return; }
+    if (checking) return;
     failed = false;
+    bool ctrl = xkb_state_mod_name_is_active(kstate, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE) > 0;
+    if (ctrl && (sym == XKB_KEY_u || sym == XKB_KEY_U || sym == XKB_KEY_BackSpace)) {
+        wipe(password);
+        dirty = true;
+        return;
+    }
     switch (sym) {
     case XKB_KEY_Return: case XKB_KEY_KP_Enter: start_auth(); break;
     case XKB_KEY_Escape: wipe(password); break;
@@ -650,7 +788,7 @@ const wl_keyboard_listener kb_lis = {
         }
         close(fd);
     },
-    .enter = [](void*, wl_keyboard*, uint32_t, wl_surface*, wl_array*) {},
+    .enter = [](void*, wl_keyboard*, uint32_t, wl_surface*, wl_array*) { dirty = true; },
     .leave = [](void*, wl_keyboard*, uint32_t, wl_surface*) {},
     .key = [](void*, wl_keyboard*, uint32_t, uint32_t, uint32_t key, uint32_t st) {
         if (kstate && st == WL_KEYBOARD_KEY_STATE_PRESSED) handle_key(key + 8);
@@ -665,6 +803,9 @@ const wl_keyboard_listener kb_lis = {
 };
 
 void press(int action) {
+    if (action == 10) { wipe(password); running = false; return; }
+    if (action == 11) { start_auth(); return; }
+    if (action == 12) return;
     static const char* media[] = {"Previous", "PlayPause", "Next"};
     if (action < 3) { mpris_call(media[action]); return; }
     if (action == 3) { power("Suspend"); return; }
@@ -693,6 +834,7 @@ const wl_pointer_listener ptr_lis = {
         if (!ptr_out || st != WL_POINTER_BUTTON_STATE_PRESSED || button != BTN_LEFT) return;
         for (auto& h : ptr_out->hits)
             if (px >= h.x0 && px <= h.x1 && py >= h.y0 && py <= h.y1) { press(h.action); return; }
+        if (unlock_mode) { wipe(password); running = false; return; }
         if (armed_action >= 0) { armed_action = -1; dirty = true; }  // clicking elsewhere disarms
     },
     .axis = [](void*, wl_pointer*, uint32_t, uint32_t, wl_fixed_t) {},
@@ -721,9 +863,10 @@ const wl_registry_listener reg_lis = {
         if (hidpi_global(r, name, iface)) return;
         if (i == wl_compositor_interface.name) comp = (wl_compositor*)wl_registry_bind(r, name, &wl_compositor_interface, 4);
         else if (i == wl_shm_interface.name) shm = (wl_shm*)wl_registry_bind(r, name, &wl_shm_interface, 1);
+        else if (i == zwlr_layer_shell_v1_interface.name) lsh = (zwlr_layer_shell_v1*)wl_registry_bind(r, name, &zwlr_layer_shell_v1_interface, std::min(ver, 4u));
         else if (i == ext_session_lock_manager_v1_interface.name)
             lock_mgr = (ext_session_lock_manager_v1*)wl_registry_bind(r, name, &ext_session_lock_manager_v1_interface, 1);
-        else if (i == wl_output_interface.name) {
+        else if (i == wl_output_interface.name && !unlock_mode) {
             auto o = std::make_unique<Output>();
             o->out = (wl_output*)wl_registry_bind(r, name, &wl_output_interface, std::min(ver, 3u));
             if (lock) add_lock_surface(*o);  // monitor plugged in while locked
@@ -787,21 +930,119 @@ void preview(const std::string& dir) {
     failed = false;
     caps_on = true;
     shot("caps");
+    caps_on = false;
+    unlock_app = "Firefox";
+    password = "secret";
+    preview_png(dir + "/unlock-app.png", o.bw, o.bh, 1, [&](cairo_t* cr) { paint_unlock(o, cr); });
+}
+
+int run_unlock_prompt() {
+    int lfd = open((runtime_dir() + "/nlock-unlock.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (lfd >= 0 && flock(lfd, LOCK_EX | LOCK_NB) != 0) {
+        char b[16] = {};
+        if (pread(lfd, b, sizeof b - 1, 0) > 0 && atoi(b) > 0) kill(atoi(b), SIGTERM);
+        return 1;
+    }
+    if (lfd >= 0) {
+        std::string pid = std::to_string(getpid());
+        if (ftruncate(lfd, 0) != 0 || pwrite(lfd, pid.data(), pid.size(), 0) < 0) perror("nlock: lock");
+    }
+    sig_efd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    auto on_sig = [](int) {
+        running = false;
+        if (sig_efd >= 0) { uint64_t one = 1; (void)!write(sig_efd, &one, sizeof one); }
+    };
+    struct sigaction sa{};
+    sa.sa_handler = on_sig;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGTERM, &sa, nullptr);
+    sigaction(SIGINT, &sa, nullptr);
+    dpy = wl_display_connect(nullptr);
+    if (!dpy) { fprintf(stderr, "nlock: cannot connect to wayland\n"); return 1; }
+    wl_registry_add_listener(wl_display_get_registry(dpy), &reg_lis, nullptr);
+    wl_display_roundtrip(dpy);
+    wl_display_roundtrip(dpy);  // wait for wl_seat capabilities so kb/ptr bind before surface commit
+    if (!comp || !shm || !lsh) { fprintf(stderr, "nlock: compositor lacks layer-shell\n"); return 1; }
+
+    auto o = std::make_unique<Output>();
+    o->surf = wl_compositor_create_surface(comp);
+    zwlr_layer_surface_v1* ls = zwlr_layer_shell_v1_get_layer_surface(lsh, o->surf, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "nlock-unlock");
+    static const zwlr_layer_surface_v1_listener u_lis = {
+        .configure = [](void* d, zwlr_layer_surface_v1* s, uint32_t serial, uint32_t w, uint32_t h) {
+            auto* out = static_cast<Output*>(d);
+            zwlr_layer_surface_v1_ack_configure(s, serial);
+            if (!w || !h) return;
+            out->sw = w; out->sh = h; out->w = int(w / S); out->h = int(h / S); out->configured = true;
+            fit_buffer(*out);
+        },
+        .closed = [](void*, zwlr_layer_surface_v1*) { running = false; },
+    };
+    zwlr_layer_surface_v1_set_anchor(ls, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
+                                         ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+    zwlr_layer_surface_v1_set_exclusive_zone(ls, -1);
+    zwlr_layer_surface_v1_set_keyboard_interactivity(ls, 1);
+    zwlr_layer_surface_v1_add_listener(ls, &u_lis, o.get());
+    scale_attach(o->sc, o->surf, [](Scale& sc) { fit_buffer(*static_cast<Output*>(sc.data)); }, o.get());
+    wl_surface_commit(o->surf);
+    outputs.push_back(std::move(o));
+
+    auth_efd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    bool unlock = false;
+    while (running && !unlock) {
+        wl_display_dispatch_pending(dpy);
+        if (dirty && !outputs.empty()) { dirty = false; draw(*outputs[0]); }
+        while (wl_display_prepare_read(dpy) != 0) wl_display_dispatch_pending(dpy);
+        if (!running) { wl_display_cancel_read(dpy); break; }
+        wl_display_flush(dpy);
+        pollfd fds[3] = {{wl_display_get_fd(dpy), POLLIN, 0}, {auth_efd, POLLIN, 0}, {sig_efd, POLLIN, 0}};
+        if (poll(fds, 3, -1) < 0) { wl_display_cancel_read(dpy); if (errno == EINTR) continue; break; }
+        if (fds[0].revents & POLLIN) { if (wl_display_read_events(dpy) < 0) break; }
+        else wl_display_cancel_read(dpy);
+        if (fds[0].revents & (POLLERR | POLLHUP)) break;
+        if (fds[1].revents & POLLIN) {
+            uint64_t v;
+            (void)!read(auth_efd, &v, sizeof v);
+            checking = false;
+            if (auth_ok) unlock = true;
+            else { failed = true; dirty = true; }
+        }
+        if (fds[2].revents & POLLIN) break;
+    }
+    zwlr_layer_surface_v1_destroy(ls);
+    if (!outputs.empty()) {
+        scale_detach(outputs[0]->sc);
+        wl_surface_destroy(outputs[0]->surf);
+        for (auto& b : outputs[0]->bufs) buf_free(b);
+        outputs.clear();
+    }
+    wl_display_flush(dpy);
+    if (sig_efd >= 0) close(sig_efd);
+    if (auth_efd >= 0) close(auth_efd);
+    if (unlock && reply_fd >= 0) { (void)!write(reply_fd, "1", 1); close(reply_fd); }
+    wipe(password);
+    return unlock ? 0 : 1;
 }
 
 int main(int argc, char** argv) {
+    buf_released = [] { dirty = true; };
     if (argc > 1 && std::string(argv[1]) == "--selftest") { selftest(); return 0; }
     if (argc > 2 && std::string(argv[1]) == "--preview") { preview(argv[2]); return 0; }
+    for (int i = 1; i < argc; i++) {
+        std::string a = argv[i];
+        if (a == "--unlock" && i + 1 < argc) { unlock_mode = true; unlock_app = argv[++i]; }
+        else if (a == "--fd" && i + 1 < argc) { reply_fd = atoi(argv[++i]); }
+    }
     password.reserve(256);
     load_theme();
     fit_sizes();
     S = ui_scale("lock");
     read_faillock_conf();
+    mlock(password.data(), password.capacity());  // keep the typed password out of swap
+    if (unlock_mode) return run_unlock_prompt();
     std::error_code ec;
     for (auto& e : std::filesystem::directory_iterator("/sys/class/power_supply", ec))
         if (e.path().filename().string().starts_with("BAT")) { bat_dir = e.path(); break; }
     read_battery();
-    mlock(password.data(), password.capacity());  // keep the typed password out of swap
 
     dpy = wl_display_connect(nullptr);
     if (!dpy) { fprintf(stderr, "nlock: cannot connect to wayland\n"); return 1; }

@@ -404,6 +404,8 @@ SIGNALS = [
     ("SIGRTMIN+3", "Side panel open / close", "Mod+Shift+C"),
     ("SIGRTMIN+4", "Game overlay on / off", "Mod+O"),
     ("SIGRTMIN+5", "Close the app using the most memory (press twice)", "Ctrl+Alt+Escape"),
+    ("SIGRTMIN+6", "Lock / unlock switching away from current app", "Mod+K"),
+    ("SIGRTMIN+7", "Show app-lock reminder OSD", "blocked keys while locked"),
 ]
 
 MEMORY = """
