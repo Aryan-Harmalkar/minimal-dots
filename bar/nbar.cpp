@@ -28,6 +28,8 @@
 #include "kbd.hpp"
 #include "session.hpp"
 #include "wellbeing.hpp"
+#define NIRI_DOTS_DEVICES_DBUS
+#include "devices.hpp"
 #include "preview.hpp"
 #include "hidpi.hpp"
 #include "output.hpp"
@@ -60,6 +62,7 @@
 #include <signal.h>
 #include <spawn.h>
 #include <sys/eventfd.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/statvfs.h>
 #include <sys/signalfd.h>
@@ -92,7 +95,14 @@ struct Strings {
     std::string app_lock_on = "Locked to %s", app_lock_off = "App unlocked",
                 app_lock_none = "No app to lock", app_lock_closed = "%s closed",
                 app_lock_shield_sub = "Locked · press Mod+K to unlock",
-                app_lock_unlock_btn = "Unlock", app_lock_no_auth = "Cannot run nlock";
+                app_lock_unlock_btn = "Unlock", app_lock_no_auth = "Cannot run nlock",
+                dev_allow_title = "Device allowed", dev_reject_title = "Device rejected",
+                dev_reject_body = "%s removed until replugged", dev_no_auth = "Cannot run nlock for device",
+                dev_connected_title = "External device connected", dev_err_title = "Device action failed",
+                dev_trusted_fmt = "%s · %s (trusted)", dev_auto_fmt = "%s · %s (allowed)",
+                dev_blocked_fmt = "%s · %s (blocked)", dev_hint_fmt = "%s · %s (enable USBGuard in Settings to gate)",
+                dev_waiting_fmt = "%s waiting for password approval",
+                dev_display_title = "External display connected", dev_tb_title = "Thunderbolt device connected";
     std::string audio_output = "Output", audio_input = "Input", audio_apps = "Playing";
     std::string cal_title_fmt = "%B %Y", cal_prev = "󰅁", cal_next = "󰅂";
     std::string weekdays[7] = {"Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"};  // Monday first; the calendar starts on theme calendar.week_start
@@ -1473,6 +1483,8 @@ void burst_tick() {
     burst_at = now;
 }
 
+void dev_gate_pump();
+
 void tick_misc() {
     char b[64];
     time_t t = time(nullptr);
@@ -1517,6 +1529,7 @@ void tick_misc() {
             c = b;
         }
     }
+    dev_gate_pump();
     set(copy_text, c);
 }
 
@@ -1553,9 +1566,12 @@ void app_lock_show(bool on, const std::string& fmt, const std::string& name) {
 pid_t unlock_pid = 0;
 int unlock_fd = -1;
 pa_io_event* unlock_io = nullptr;
+pid_t dev_prompt_pid = 0;
+int dev_prompt_fd = -1;
+pa_io_event* dev_prompt_io = nullptr;
 
 void app_lock_remind() {
-    if (!app_lock.active || unlock_pid > 0) return;
+    if (!app_lock.active || unlock_pid > 0 || dev_prompt_pid > 0) return;
     int64_t now = st_now();
     if (now - app_lock_osd_at < cfg.app_lock_osd_ms) return;
     app_lock_osd_at = now;
@@ -1569,8 +1585,45 @@ void panel_close();
 void tools_close();
 void niri_focus_window(uint64_t id);
 
+bool settings_yielded = false;
+
+pid_t lockfile_pid(const char* name) {
+    int fd = open((runtime_dir() + "/" + name).c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    pid_t pid = 0;
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0 && errno == EWOULDBLOCK) {
+        char b[16] = {};
+        if (pread(fd, b, sizeof b - 1, 0) > 0) pid = atoi(b);
+    }
+    close(fd);
+    return pid > 0 ? pid : 0;
+}
+
+void prepare_for_unlock_prompt() {
+    close_popup();
+    panel_close();
+    tools_close();
+    lock_shield_hide();
+    // Dismiss any other exclusive overlay before nlock asks for keyboard focus.
+    for (const char* lf : {"nkeys.lock", "nkeys-scripts.lock", "nlaunch.lock", "nclip-pick.lock", "npower.lock", "nwall-pick.lock", "nshot.lock"}) {
+        if (pid_t p = lockfile_pid(lf); p > 0) kill(p, SIGTERM);
+    }
+    if (pid_t sp = lockfile_pid("nsettings.lock"); sp > 0) {
+        kill(sp, SIGUSR1);
+        settings_yielded = true;
+    }
+    if (dpy) wl_display_roundtrip(dpy);
+}
+
+void restore_after_unlock_prompt() {
+    if (!settings_yielded) return;
+    settings_yielded = false;
+    if (pid_t sp = lockfile_pid("nsettings.lock"); sp > 0) kill(sp, SIGUSR2);
+}
+
 void app_lock_unlock() {
     if (unlock_pid > 0) kill(unlock_pid, SIGTERM);
+    restore_after_unlock_prompt();
     app_lock = {};
     app_lock_osd_at = 0;
     lock_shield_hide();
@@ -1581,11 +1634,11 @@ void app_lock_unlock() {
 
 void app_lock_prompt_unlock() {
     if (unlock_pid > 0) { kill(unlock_pid, SIGTERM); return; }
-    // Hide the shield before mapping nlock so two exclusive overlay surfaces never fight for keyboard focus.
-    lock_shield_hide();
+    prepare_for_unlock_prompt();
     int pfd[2];
     if (pipe2(pfd, O_NONBLOCK) != 0) {
         perror("nbar: pipe2");
+        restore_after_unlock_prompt();
         if (app_lock.active && !find_pinned_win(app_lock, win_app)) lock_shield_show();
         return;
     }
@@ -1610,6 +1663,7 @@ void app_lock_prompt_unlock() {
     if (rc != 0) {
         close(pfd[0]);
         fprintf(stderr, "nbar: cannot run %s: %s\n", cfg.locker.c_str(), strerror(rc));
+        restore_after_unlock_prompt();
         app_lock_show(false, txt.app_lock_no_auth, "");
         if (app_lock.active && !find_pinned_win(app_lock, win_app)) lock_shield_show();
         return;
@@ -1627,6 +1681,7 @@ void app_lock_prompt_unlock() {
                 unlock_io = nullptr;
                 unlock_fd = -1;
                 unlock_pid = 0;
+                restore_after_unlock_prompt();
                 if (ok && app_lock.active) app_lock_unlock();
                 else if (app_lock.active) {
                     if (uint64_t snap = find_pinned_win(app_lock, win_app)) niri_focus_window(snap);
@@ -1663,7 +1718,7 @@ void handle_focus(bool any, uint64_t id, const std::string& app_id, uint64_t ws_
     } else if (app_label(app_id) != st_app) {
         st_focus(app_id, true);
     }
-    if (unlock_pid > 0) return;  // pause snap/shield while nlock --unlock owns keyboard focus
+    if (unlock_pid > 0 || dev_prompt_pid > 0) return;  // pause snap/shield while nlock --unlock owns keyboard focus
     uint64_t snap = 0;
     LockStep step = app_lock_on_focus(app_lock, any, id, ws_id, win_app, snap);
     if (step == LOCK_ALLOW) {
@@ -1700,7 +1755,7 @@ void niri_event(const std::string& line) {
                 if (w.output == out) w.active = w.id == id;
                 if (focused) w.focused = w.id == id;
             }
-            if (app_lock.active && unlock_pid == 0 && focused && app_lock.ws_id && id != app_lock.ws_id) {
+            if (app_lock.active && unlock_pid == 0 && dev_prompt_pid == 0 && focused && app_lock.ws_id && id != app_lock.ws_id) {
                 if (uint64_t snap = find_pinned_win(app_lock, win_app)) {
                     niri_focus_window(snap);
                     app_lock_remind();
@@ -1752,7 +1807,7 @@ void niri_event(const std::string& line) {
             win_ws.erase(id);
             win_pid.erase(id);
             if (id == focused_win) { focused_win = 0; focused_ws = 0; focused_app_id.clear(); }
-            if (app_lock_on_close(app_lock, id)) lock_shield_show();
+            if (app_lock_on_close(app_lock, id) && unlock_pid == 0 && dev_prompt_pid == 0) lock_shield_show();
             if (theme.saver > 0) saver_apps();  // its app may be a background one now
         } else if (j.contains("WindowFocusChanged")) {
             auto& idj = j["WindowFocusChanged"]["id"];
@@ -3009,6 +3064,264 @@ void bat_suspend_now() {  // nidle locks the screen before the sleep goes throug
     } catch (const sdbus::Error& e) { fprintf(stderr, "nbar: battery suspend: %s\n", e.what()); }
 }
 
+struct PendingDev {
+    bool is_mmc = false;
+    uint32_t usb_id = 0;
+    std::string name, detail, cat, mmc_dev;
+};
+std::list<PendingDev> dev_queue;
+std::set<uint32_t> dev_pending_usb;
+std::set<std::string> dev_pending_mmc, notified_usb_sys, known_ext_displays, known_tb_sys;
+PendingDev dev_prompt_cur;
+
+bool nlock_screen_active() {
+    std::error_code ec;
+    for (auto& e : fs::directory_iterator("/proc", ec)) {
+        std::string pid = e.path().filename();
+        if (pid.empty() || !std::isdigit(static_cast<unsigned char>(pid[0]))) continue;
+        if (read_line(e.path() / "comm") != "nlock") continue;
+        std::ifstream cf(e.path() / "cmdline", std::ios::binary);
+        std::string cmd((std::istreambuf_iterator<char>(cf)), {});
+        if (cmd.find("--unlock") == std::string::npos) return true;
+    }
+    return false;
+}
+
+void dev_finish_one(char res) {
+    restore_after_unlock_prompt();
+    if (dev_prompt_cur.is_mmc) dev_pending_mmc.erase(dev_prompt_cur.mmc_dev);
+    else dev_pending_usb.erase(dev_prompt_cur.usb_id);
+    std::string err;
+    if (res == 'A' || res == 'T') {
+        bool perm = res == 'T';
+        bool ok = dev_prompt_cur.is_mmc ? true : usbguard_apply_device(dev_prompt_cur.usb_id, 0, perm, &err, ybus.get());
+        if (ok) {
+            log_gate_event({0, dev_prompt_cur.name, dev_prompt_cur.detail, perm ? "trust" : "allow"});
+            notify("drive-removable-media", txt.dev_allow_title, dev_prompt_cur.name);
+        } else {
+            notify("dialog-warning", txt.dev_err_title, err.empty() ? txt.dev_reject_title : err);
+        }
+    } else {
+        bool ok = true;
+        if (!dev_prompt_cur.is_mmc) ok = usbguard_apply_device(dev_prompt_cur.usb_id, 2, false, &err, ybus.get());
+        else {
+            auto drives = read_external_drives();
+            enrich_drives_udisks(drives, ybus.get());
+            for (auto& dr : drives) if (dr.dev_name == dev_prompt_cur.mmc_dev) ok = udisks_eject_drive(dr, &err, ybus.get());
+        }
+        if (ok) {
+            log_gate_event({0, dev_prompt_cur.name, dev_prompt_cur.detail, "reject"});
+            char body[192];
+            snprintf(body, sizeof body, txt.dev_reject_body.c_str(), dev_prompt_cur.name.c_str());
+            notify("dialog-warning", txt.dev_reject_title, body);
+        } else {
+            notify("dialog-warning", txt.dev_err_title, err.empty() ? txt.dev_reject_title : err);
+        }
+    }
+    if (app_lock.active) {
+        if (uint64_t snap = find_pinned_win(app_lock, win_app)) niri_focus_window(snap);
+        else { app_lock.win_id = 0; lock_shield_show(); }
+    }
+    dev_prompt_cur = {};
+    dev_gate_pump();
+}
+
+extern wl_surface* bsurf;
+
+void dev_gate_pump() {
+    if (dev_prompt_pid > 0 || unlock_pid > 0 || dev_queue.empty() || nlock_screen_active() || bsurf) return;
+    dev_prompt_cur = dev_queue.front();
+    dev_queue.pop_front();
+    prepare_for_unlock_prompt();
+    int pfd[2];
+    if (pipe2(pfd, O_NONBLOCK) != 0) { dev_finish_one('R'); return; }
+    fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
+    std::string fds = std::to_string(pfd[1]), tout = std::to_string(theme.device_gate_timeout);
+    posix_spawnattr_t a;
+    posix_spawnattr_init(&a);
+    sigset_t none, def;
+    sigemptyset(&none);
+    sigemptyset(&def);
+    sigaddset(&def, SIGCHLD);
+    posix_spawnattr_setsigmask(&a, &none);
+    posix_spawnattr_setsigdefault(&a, &def);
+    posix_spawnattr_setflags(&a, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSID);
+    char* argv[] = {const_cast<char*>(cfg.locker.c_str()), const_cast<char*>("--unlock-device"), const_cast<char*>(dev_prompt_cur.name.c_str()),
+                    const_cast<char*>("--detail"), const_cast<char*>(dev_prompt_cur.detail.c_str()),
+                    const_cast<char*>("--timeout"), const_cast<char*>(tout.c_str()),
+                    const_cast<char*>("--fd"), const_cast<char*>(fds.c_str()), nullptr};
+    pid_t pid = 0;
+    int rc = posix_spawnp(&pid, cfg.locker.c_str(), nullptr, &a, argv, environ);
+    posix_spawnattr_destroy(&a);
+    close(pfd[1]);
+    if (rc != 0) {
+        close(pfd[0]);
+        fprintf(stderr, "nbar: cannot run %s: %s\n", cfg.locker.c_str(), strerror(rc));
+        notify("dialog-warning", txt.dev_reject_title, txt.dev_no_auth);
+        dev_finish_one('R');
+        return;
+    }
+    dev_prompt_pid = pid;
+    dev_prompt_fd = pfd[0];
+    dev_prompt_io = api->io_new(api, dev_prompt_fd, pa_io_event_flags_t(PA_IO_EVENT_INPUT | PA_IO_EVENT_HANGUP),
+        [](pa_mainloop_api* m, pa_io_event* e, int fd, pa_io_event_flags_t, void*) {
+            char buf[16];
+            ssize_t n = read(fd, buf, sizeof buf);
+            char res = 'R';
+            bool done = n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR);
+            if (n > 0) {
+                for (ssize_t i = 0; i < n; i++)
+                    if (buf[i] == 'A' || buf[i] == 'T' || buf[i] == 'R') { res = buf[i]; done = true; break; }
+            }
+            if (done) {
+                m->io_free(e);
+                close(fd);
+                dev_prompt_io = nullptr;
+                dev_prompt_fd = -1;
+                dev_prompt_pid = 0;
+                dev_finish_one(res);
+            }
+        }, nullptr);
+}
+
+std::string fmt_dev_msg(const std::string& fmt, const std::string& a, const std::string& b) {
+    char buf[224];
+    snprintf(buf, sizeof buf, fmt.c_str(), a.c_str(), b.c_str());
+    return buf;
+}
+
+void usbguard_handle_spec(uint32_t id, uint32_t ev, const std::string& target, const UsbRuleSpec& sp) {
+    if (ev == 3) {  // Remove
+        dev_pending_usb.erase(id);
+        dev_queue.remove_if([&](const PendingDev& d) { return !d.is_mmc && d.usb_id == id; });
+        if (dev_prompt_pid > 0 && !dev_prompt_cur.is_mmc && dev_prompt_cur.usb_id == id) kill(dev_prompt_pid, SIGTERM);
+        return;
+    }
+    if ((ev != 0 && ev != 1) || !sp.valid) return;
+    std::string cat;
+    bool has_st = false;
+    UsbClass cls = classify_usb("", sp.ifaces, &cat, &has_st);
+    bool internal_fixed = false;
+    std::string full_name = sp.name;
+    for (auto& u : read_usb_devices("/sys/bus/usb/devices", true)) {
+        if ((u.vid + ":" + u.pid) == sp.vid_pid && (sp.via_port.empty() || u.sysname == sp.via_port)) {
+            internal_fixed = u.removable == "fixed";
+            if (full_name.empty()) full_name = dev_trim(u.vendor + " " + u.product);
+            break;
+        }
+    }
+    if (internal_fixed || cls == USB_HUB) return;
+    if (full_name.empty()) full_name = sp.vid_pid.empty() ? "USB Device" : sp.vid_pid;
+    if (target == "block") {
+        if (!theme.device_gate || !should_gate_usb(theme.device_gate_mode, theme.device_gate_strict_hid, internal_fixed, cls, has_st)) {
+            std::string err;
+            if (usbguard_apply_device(id, 0, false, &err, ybus.get())) {
+                log_gate_event({0, full_name, cat, "auto"});
+                notify("drive-removable-media", txt.dev_connected_title, fmt_dev_msg(txt.dev_auto_fmt, full_name, cat));
+            } else {
+                notify("dialog-warning", txt.dev_err_title, err.empty() ? full_name : err);
+            }
+            return;
+        }
+        if (dev_pending_usb.count(id)) return;
+        std::string detail = cat + (sp.vid_pid.empty() ? "" : " · " + sp.vid_pid) + (sp.via_port.empty() ? "" : " · " + sp.via_port);
+        dev_pending_usb.insert(id);
+        dev_queue.push_back({false, id, full_name, detail, cat, ""});
+        if (nlock_screen_active() || bsurf || dev_prompt_pid > 0 || unlock_pid > 0) {
+            char b[192];
+            snprintf(b, sizeof b, txt.dev_waiting_fmt.c_str(), full_name.c_str());
+            notify("drive-removable-media", txt.dev_connected_title, b);
+        }
+        dev_gate_pump();
+    } else if (ev == 1 && target == "allow") {
+        log_gate_event({0, full_name, cat, "allow"});
+        notify("drive-removable-media", txt.dev_connected_title, fmt_dev_msg(txt.dev_trusted_fmt, full_name, cat));
+    } else if (ev == 1 && target == "reject") {
+        log_gate_event({0, full_name, cat, "blocked"});
+        notify("dialog-warning", txt.dev_connected_title, fmt_dev_msg(txt.dev_blocked_fmt, full_name, cat));
+    }
+}
+
+void usbguard_sync_blocked() {
+    if (!ybus) return;
+    for (auto& sp : usbguard_list_devices("match", ybus.get()))
+        if (sp.target == "block") usbguard_handle_spec(sp.id, 0, "block", sp);
+}
+
+void usbguard_on_signal(sdbus::Message msg) {
+    try {
+        uint32_t id = 0, ev = 0;
+        std::string target, rule;
+        msg >> id >> ev;
+        if (msg.peekType().first == 'u') {
+            uint32_t t = 1;
+            msg >> t;
+            target = t == 0 ? "allow" : t == 2 ? "reject" : "block";
+        } else {
+            msg >> target;
+        }
+        msg >> rule;
+        usbguard_handle_spec(id, ev, target, parse_usbguard_rule(rule));
+    } catch (const sdbus::Error&) {}
+}
+
+void udev_gate_cb(pa_mainloop_api*, pa_io_event*, int fd, pa_io_event_flags_t, void*) {
+    for (auto& msg : drain_udev_monitor_all(fd)) {
+        std::string act = uevent_field(msg, "ACTION");
+        std::string sub = uevent_field(msg, "SUBSYSTEM");
+        if (sub == "usb" && uevent_field(msg, "DEVTYPE") == "usb_device") {
+            std::string dp = uevent_field(msg, "DEVPATH");
+            size_t slash = dp.rfind('/');
+            std::string sys = slash == std::string::npos ? dp : dp.substr(slash + 1);
+            if (act == "remove") { notified_usb_sys.erase(sys); continue; }
+            if (act == "add" && !sys.empty() && !notified_usb_sys.count(sys) && !usbguard_available(ybus.get())) {
+                for (auto& u : read_usb_devices("/sys/bus/usb/devices", false)) {
+                    if (u.sysname != sys || u.cls == USB_HUB) continue;
+                    notified_usb_sys.insert(sys);
+                    std::string nm = dev_trim(u.product.empty() ? (u.vendor + " " + u.vid + ":" + u.pid) : u.product);
+                    log_gate_event({0, nm, u.category, "auto"});
+                    notify("drive-removable-media", txt.dev_connected_title, fmt_dev_msg(txt.dev_hint_fmt, nm, u.category));
+                    break;
+                }
+            }
+        } else if (sub == "block" && act == "add") {
+            for (auto& d : read_external_drives()) {
+                if (!d.mmc || dev_pending_mmc.count(d.dev_name)) continue;
+                std::string name = d.model.empty() ? "SD / MMC Card" : d.model;
+                std::string detail = "SD/MMC · " + format_dev_bytes(d.size_bytes) + " · " + d.dev_path;
+                if (theme.device_gate && theme.device_gate_mmc) {
+                    dev_pending_mmc.insert(d.dev_name);
+                    dev_queue.push_back({true, 0, name, detail, "SD/MMC", d.dev_name});
+                    dev_gate_pump();
+                } else {
+                    log_gate_event({0, name, detail, "auto"});
+                    notify("drive-removable-media", txt.dev_connected_title, name);
+                }
+            }
+        } else if (sub == "thunderbolt") {
+            auto cur = read_thunderbolt_devices();
+            std::set<std::string> now_tb;
+            for (auto& t : cur) {
+                now_tb.insert(t.sysname);
+                if (act == "add" && !known_tb_sys.count(t.sysname)) {
+                    std::string nm = t.name.empty() ? t.sysname : t.name;
+                    notify("drive-removable-media", txt.dev_tb_title, nm + (t.authorized ? "" : " (authorization required)"));
+                }
+            }
+            known_tb_sys = std::move(now_tb);
+        } else if (sub == "drm" && act == "change") {
+            auto cur = read_external_displays();
+            std::set<std::string> now_disp;
+            for (auto& d : cur) {
+                now_disp.insert(d.name);
+                if (!known_ext_displays.count(d.name))
+                    notify("video-display", txt.dev_display_title, d.model.empty() ? d.name : (d.name + " · " + d.model));
+            }
+            known_ext_displays = std::move(now_disp);
+        }
+    }
+}
+
 void dbus_init() {
     try {
         sbus = sdbus::createSessionBusConnection();
@@ -3067,6 +3380,19 @@ void dbus_init() {
         read_bt();
         if (!bt_adapter.empty()) bt_register_agent();
     } catch (const sdbus::Error& e) { fprintf(stderr, "nbar: bluetooth: %s\n", e.what()); }
+    for (auto& d : read_external_displays()) known_ext_displays.insert(d.name);
+    for (auto& t : read_thunderbolt_devices()) known_tb_sys.insert(t.sysname);
+    try {
+        if (ybus) {
+            ybus->addMatch("type='signal',interface='org.usbguard.Devices1',member='DevicePresenceChanged'", usbguard_on_signal);
+            ybus->addMatch("type='signal',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.usbguard1'",
+                [](sdbus::Message m) {
+                    std::string n, o, nw;
+                    try { m >> n >> o >> nw; if (!nw.empty()) usbguard_sync_blocked(); } catch (const sdbus::Error&) {}
+                });
+            usbguard_sync_blocked();
+        }
+    } catch (const sdbus::Error& e) { fprintf(stderr, "nbar: usbguard: %s\n", e.what()); }
 }
 
 // ── drawing ──────────────────────────────────────────────────────────────────
@@ -7449,6 +7775,10 @@ void selftest() {
         assert(lk.find("Mod+Space hotkey-overlay-title=null") != std::string::npos && lk.find("Mod+Tab ") != std::string::npos);
         assert(lk.find("Mod+K ") == std::string::npos && lk.find("XF86AudioMute") == std::string::npos);
         assert(lk.find("Mod+Shift+E") == std::string::npos && lk.find("Mod+Escape") == std::string::npos);
+        assert(should_gate_usb("suspicious", false, false, USB_STORAGE, true));
+        assert(should_gate_usb("suspicious", false, false, USB_SUSPICIOUS, false));
+        assert(!should_gate_usb("suspicious", false, false, USB_HID, false));
+        assert(!should_gate_usb("all", true, true, USB_STORAGE, true));
     }
     {  // battery saver: medium, max, a switched-off action, and off giving the snapshot back
         SaverSnap s{true, "balanced", 80, 2, true, true, true};
@@ -7715,6 +8045,7 @@ int main(int argc, char** argv) {
         }, nullptr);
     api->io_new(api, sfd, PA_IO_EVENT_INPUT, signal_cb, nullptr);
     if (int tfd = watch_theme(); tfd >= 0) api->io_new(api, tfd, PA_IO_EVENT_INPUT, theme_cb, nullptr);
+    if (int ufd = open_udev_monitor_fd(); ufd >= 0) api->io_new(api, ufd, PA_IO_EVENT_INPUT, udev_gate_cb, nullptr);
 
     if (int nfd = niri_connect(); nfd >= 0) {
         niri_send(nfd, "\"EventStream\"");
@@ -7769,6 +8100,7 @@ int main(int argc, char** argv) {
     int ret = 0;
     pa_mainloop_run(ml, &ret);
     if (unlock_pid > 0) kill(unlock_pid, SIGTERM);
+    if (dev_prompt_pid > 0) kill(dev_prompt_pid, SIGTERM);
     if (app_lock.active) sync_niri_lock(false);
     save_usage();
     break_save();

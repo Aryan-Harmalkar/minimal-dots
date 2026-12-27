@@ -1,0 +1,12 @@
+// niri-dots: allow active local wheel users to inspect USBGuard and toggle device policy from Settings / nbar.
+// Install: sudo make -C system install-usbguard
+polkit.addRule(function(action, subject) {
+    if ((action.id === "org.usbguard.Policy1.listRules" ||
+         action.id === "org.usbguard.Policy1.appendRule" ||
+         action.id === "org.usbguard.Policy1.removeRule" ||
+         action.id === "org.usbguard.Devices1.listDevices" ||
+         action.id === "org.usbguard.Devices1.applyDevicePolicy") &&
+        subject.active && subject.local && subject.isInGroup("wheel")) {
+        return polkit.Result.YES;
+    }
+});

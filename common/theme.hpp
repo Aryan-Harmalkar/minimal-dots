@@ -98,6 +98,12 @@ struct Theme {
     std::string game_profile = "performance";  // game mode (nbar)
     bool game_dnd = true, game_hide_bar = true, game_pause_idle = true;
     bool app_lock_password = false;        // require login password (PAM) to unlock an app (Mod+K)
+    // external device security gate (usbguard + nlock PAM unlock prompt)
+    bool device_gate = true;
+    std::string device_gate_mode = "all";  // storage | suspicious | all
+    bool device_gate_strict_hid = false;
+    int device_gate_timeout = 45;          // seconds before prompt auto-rejects
+    bool device_gate_mmc = true;           // also gate PCIe SD/MMC card readers when enabled
     bool bat_warnings = true;              // low-battery notifications and on-screen warning (nbar)
     int bat_suspend = 3;                   // suspend at this % while discharging, 0 = never
     // game overlay (Mod+O, drawn by nbar): where, how see-through, column or row, which items
@@ -307,6 +313,11 @@ inline void load_theme() {
         else if (k == "game.hide_bar") theme.game_hide_bar = yes(v);
         else if (k == "game.pause_idle") theme.game_pause_idle = yes(v);
         else if (k == "app_lock.password") theme.app_lock_password = yes(v);
+        else if (k == "device_gate.enabled") theme.device_gate = yes(v);
+        else if (k == "device_gate.mode") theme.device_gate_mode = (v == "storage" || v == "all") ? v : "suspicious";
+        else if (k == "device_gate.strict_hid") theme.device_gate_strict_hid = yes(v);
+        else if (k == "device_gate.timeout") theme.device_gate_timeout = std::clamp(atoi(v.c_str()), 15, 120);
+        else if (k == "device_gate.sd_cards") theme.device_gate_mmc = yes(v);
         else if (k == "battery.warnings") theme.bat_warnings = yes(v);
         else if (k == "panel.hot_corner") theme.panel_corner = yes(v);
         else if (k == "tools.left_edge") theme.tools_edge = yes(v);
@@ -461,7 +472,12 @@ inline bool save_theme() {
       << "game.dnd = " << (theme.game_dnd ? "true" : "false") << "\n"
       << "game.hide_bar = " << (theme.game_hide_bar ? "true" : "false") << "\n"
       << "game.pause_idle = " << (theme.game_pause_idle ? "true" : "false") << "\n\n"
-      << "app_lock.password = " << (theme.app_lock_password ? "true" : "false") << "   # require your password to unlock an app (Mod+K)\n\n"
+      << "app_lock.password = " << (theme.app_lock_password ? "true" : "false") << "   # require your password to unlock an app (Mod+K)\n"
+      << "device_gate.enabled = " << (theme.device_gate ? "true" : "false") << "   # ask password before allowing external devices\n"
+      << "device_gate.mode = " << theme.device_gate_mode << "   # storage | suspicious | all\n"
+      << "device_gate.strict_hid = " << (theme.device_gate_strict_hid ? "true" : "false") << "\n"
+      << "device_gate.timeout = " << theme.device_gate_timeout << "   # seconds before prompt rejects\n"
+      << "device_gate.sd_cards = " << (theme.device_gate_mmc ? "true" : "false") << "\n\n"
       << "battery.warnings = " << (theme.bat_warnings ? "true" : "false") << "\n"
       << "battery.suspend_percent = " << theme.bat_suspend << "   # 0 = never\n\n"
       << "overlay.position = " << theme.ov_pos << "   # top-left | top-right | bottom-left | bottom-right | top | custom\n"

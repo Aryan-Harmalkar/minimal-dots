@@ -19,6 +19,8 @@
 #include "battery.hpp"
 #include "kbd.hpp"
 #include "wellbeing.hpp"
+#define NIRI_DOTS_DEVICES_DBUS
+#include "devices.hpp"
 #define namespace namespace_  // the generated header uses a C++ keyword as a parameter name
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
 #undef namespace
@@ -40,11 +42,15 @@
 #include <linux/input-event-codes.h>
 #include <poll.h>
 #include <signal.h>
+#include <spawn.h>
 #include <sys/file.h>
 #include <sys/mman.h>
+#include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
+
+extern char** environ;
 
 #ifndef NIRI_DOTS_VERSION
 #define NIRI_DOTS_VERSION "unknown"
@@ -60,7 +66,7 @@ enum Page { APPEARANCE, FONTS, SIZES,
             WALLPAPER, LIVE, LOCKSCREEN,
             SCREENTIME, BREAKS, LIMITS, TIMER, GAME, APPLOCK,
             BATTERY, SAVER, IDLE,
-            KEYBOARD, CLIPBOARD, SCREENSHOTS, STORAGE, MEMORY, ABOUT, PAGE_COUNT };
+            KEYBOARD, CLIPBOARD, SCREENSHOTS, STORAGE, DEVICES, MEMORY, ABOUT, PAGE_COUNT };
 constexpr int GROUP_COUNT = 6;
 constexpr Page GROUP_FIRST[GROUP_COUNT] = {APPEARANCE, BAR, WALLPAPER, SCREENTIME, BATTERY, KEYBOARD};
 constexpr int PROGRAM_COUNT = sizeof(theme_programs) / sizeof(*theme_programs);
@@ -73,13 +79,13 @@ struct Strings {
                                      "Wallpaper", "Live wallpaper", "Lock screen",
                                      "Screen time", "Breaks", "App limits", "Timer", "Game mode", "App lock",
                                      "Battery", "Battery saver", "Idle & sleep",
-                                     "Keyboard", "Clipboard", "Screenshots", "Storage", "Memory", "About"};
+                                     "Keyboard", "Clipboard", "Screenshots", "Storage", "External devices", "Memory", "About"};
     std::string icons[PAGE_COUNT] = {"󰏘", "󰛖", "󰁌",
                                      "󰕮", "󰝚", "󰍜", "󰙅", "󰂚", "󰍹",
                                      "󰸉", "󰕧", "󰌾",
                                      "󱎫", "󰾪", "󰔟", "󰔛", "󰊴", "󰌾",
                                      "󰁹", "󰌪", "󰒲",
-                                     "󰌌", "󰅍", "󰹑", "󰋊", "󰍛", "󰋽"};
+                                     "󰌌", "󰅍", "󰹑", "󰋊", "󰕓", "󰍛", "󰋽"};
     std::string groups[GROUP_COUNT] = {"Look", "Desktop", "Wallpaper", "Focus", "Power", "System"};
     // search
     std::string search_hint = "Search settings", search_none = "Nothing matches", search_title = "Search", search_sep = "  ›  ";
@@ -270,6 +276,26 @@ struct Strings {
     std::string oom_cmds[2] = {"sudo systemctl enable --now systemd-oomd", "sudo pacman -S earlyoom && sudo systemctl enable --now earlyoom"};
     std::string mem_keys_card = "Keys", mem_kill = "Close the app using the most memory", mem_kill_desc = "Press twice: the first press names it",
                 mem_kill_key = "Ctrl+Alt+Esc";
+    // external devices & USB security gate
+    std::string dev_gate_card = "Security gate", dev_gate_status = "Protection backend",
+                dev_gate_active = "Active (usbguard)", dev_gate_inactive = "Off", dev_gate_missing = "Setup required",
+                dev_gate_pw = "Password lock on new devices",
+                dev_gate_pw_desc = "Prompt on plug; reject hides until replug",
+                dev_gate_scope = "Protect",
+                dev_gate_scope_desc = "Storage, BadUSB, RNDIS network, vendor",
+                dev_gate_hid = "Strict USB keyboards & mice",
+                dev_gate_hid_desc = "Also prompt for new USB HID input",
+                dev_gate_sd = "Gate SD card slots",
+                dev_gate_sd_desc = "Prompt for non-USB SD/MMC cards",
+                dev_gate_timeout = "Auto-reject timeout",
+                dev_gate_timeout_desc = "Rejects if unanswered",
+                dev_gate_setup_card = "Turn protection on (in a terminal)",
+                dev_gate_setup_cmd = "sudo pacman -S usbguard && sudo make -C system install-usbguard",
+                dev_list_card = "Connected external devices", dev_none = "No external devices connected",
+                dev_trusted_card = "Trusted USB rules", dev_history_card = "Recent gate activity",
+                dev_open = "Open", dev_eject = "Eject", dev_block = "Block", dev_allow = "Allow",
+                dev_forget = "Forget", dev_disconnect = "Disconnect", dev_displays_btn = "Displays";
+    std::string dev_scopes[3] = {"Storage", "Suspicious", "All USB"}, dev_scope_keys[3] = {"storage", "suspicious", "all"};
     // about
     std::string about_card = "niri-dots", version = "Version", niri = "niri", theme_file = "Theme file";
     std::string programs_card = "Programs", running = "running", stopped = "not running";
@@ -308,6 +334,7 @@ struct Config {
     std::vector<int> timer_steps = {1, 5, 10, 15, 30};
     int clip_min = 10, clip_max = 500, clip_step = 10;          // clipboard history slider
     int popup_min = 2, popup_max = 30;                          // notification popup seconds
+    int dev_timeout_min = 15, dev_timeout_max = 120, dev_timeout_step = 5;
     int corner_max = 1000, edge_min = 400, edge_max = 3000, zone_step = 50;  // hot zone sliders, ms
     int confirm_ms = 3000;                                      // a Clear button waits this long for its second click
     int search_h = 36, search_max = 40, group_h = 30;           // sidebar search field, results shown, group header
@@ -1900,12 +1927,15 @@ void row_value(double right, double y, const std::string& v, uint32_t c = 0) {  
 // A Clear button that asks once: the first click makes it "Click again" for cfg.confirm_ms.
 std::string confirm_key;
 int64_t confirm_at;
-void confirm_button(double right, double y, const std::string& key, std::function<void()> act) {
+void confirm_act_button(double right, double y, const std::string& key, const std::string& lbl, std::function<void()> act) {
     bool armed = confirm_key == key && mono_now() - confirm_at < cfg.confirm_ms;
-    button(right, y, armed ? txt.confirm : txt.clear, [key, act, armed] {
+    button(right, y, armed ? txt.confirm : lbl, [key, act, armed] {
         if (armed) { confirm_key.clear(); act(); } else { confirm_key = key; confirm_at = mono_now(); }
         dirty = true;
     });
+}
+void confirm_button(double right, double y, const std::string& key, std::function<void()> act) {
+    confirm_act_button(right, y, key, txt.clear, std::move(act));
 }
 
 void page_clipboard() {
@@ -1988,6 +2018,233 @@ void page_storage() {
     }
 }
 
+struct DevState {
+    bool usbguard_ok = false;
+    std::vector<ExtDrive> drives;
+    std::vector<ExtUsb> usbs;
+    std::vector<ExtDisplay> displays;
+    std::vector<ExtBt> bts;
+    std::vector<ExtTb> tbs;
+    std::vector<UsbRuleSpec> rules;
+    std::vector<GateEvent> events;
+} ext_devs;
+
+int dev_pw_fd = -1;
+pid_t dev_pw_pid = 0;
+uint32_t dev_pw_usb_id = 0;
+std::string dev_pw_name, dev_pw_detail;
+
+void read_devices() {
+    ext_devs = {};
+    system_bus();
+    ext_devs.usbguard_ok = usbguard_available(ybus_settings.get());
+    ext_devs.usbs = read_usb_devices();
+    ext_devs.drives = read_external_drives();
+    enrich_drives_udisks(ext_devs.drives, ybus_settings.get());
+    ext_devs.displays = read_external_displays();
+    ext_devs.bts = read_bt_external(ybus_settings.get());
+    ext_devs.tbs = read_thunderbolt_devices();
+    ext_devs.events = read_gate_events();
+    if (!ext_devs.usbguard_ok) return;
+    auto ug_devs = usbguard_list_devices("match", ybus_settings.get());
+    for (auto& u : ext_devs.usbs) {
+        std::string vp = u.vid + ":" + u.pid;
+        for (auto& g : ug_devs) {
+            if (g.vid_pid == vp && (g.via_port.empty() || g.via_port == u.sysname)) {
+                u.usbguard_id = g.id;
+                u.usbguard_target = g.target;
+                break;
+            }
+        }
+    }
+    for (auto& r : usbguard_list_rules(ybus_settings.get())) {
+        if (r.target != "allow") continue;
+        if (r.vid_pid.rfind("1d6b:", 0) == 0) continue;  // skip internal root hubs
+        bool hub_only = r.ifaces.size() == 1 && usb_base_class(r.ifaces[0]) == "09";
+        if (!hub_only) ext_devs.rules.push_back(r);
+    }
+}
+
+bool ext_yielded = false;
+void set_keyboard_exclusive(bool on);
+
+void start_dev_allow_prompt(uint32_t ug_id, const std::string& name, const std::string& detail) {
+    if (dev_pw_fd >= 0) return;
+    if (!theme.device_gate) {
+        usbguard_apply_device(ug_id, 0, false, nullptr, ybus_settings.get());
+        read_devices();
+        return;
+    }
+    int pfd[2];
+    if (pipe2(pfd, O_NONBLOCK) != 0) return;
+    fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
+    set_keyboard_exclusive(false);  // yield overlay focus before mapping nlock
+    std::string fds = std::to_string(pfd[1]), tout = std::to_string(theme.device_gate_timeout);
+    const char* argv[] = {"nlock", "--unlock-device", name.c_str(), "--detail", detail.c_str(),
+                          "--timeout", tout.c_str(), "--fd", fds.c_str(), nullptr};
+    posix_spawnattr_t a;
+    posix_spawnattr_init(&a);
+    sigset_t none, def;
+    sigemptyset(&none);
+    sigemptyset(&def);
+    sigaddset(&def, SIGCHLD);  // reset SIG_IGN so PAM unix_chkpwd waitpid() succeeds
+    posix_spawnattr_setsigmask(&a, &none);
+    posix_spawnattr_setsigdefault(&a, &def);
+    posix_spawnattr_setflags(&a, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSID);
+    pid_t pid = 0;
+    int rc = posix_spawnp(&pid, "nlock", nullptr, &a, const_cast<char* const*>(argv), environ);
+    posix_spawnattr_destroy(&a);
+    close(pfd[1]);
+    if (rc != 0) {
+        close(pfd[0]);
+        if (!ext_yielded) set_keyboard_exclusive(true);
+        return;
+    }
+    dev_pw_pid = pid;
+    dev_pw_fd = pfd[0];
+    dev_pw_usb_id = ug_id;
+    dev_pw_name = name;
+    dev_pw_detail = detail;
+}
+
+void open_page(Page p);
+void page_devices() {
+    double t = card(txt.dev_gate_card, 6), r, y = t;
+    std::string st_txt = ext_devs.usbguard_ok ? (theme.device_gate ? txt.dev_gate_active : txt.dev_gate_inactive) : txt.dev_gate_missing;
+    r = label(y, txt.dev_gate_status);
+    row_value(r, y, live(st_txt), ext_devs.usbguard_ok ? (theme.device_gate ? pal.accent : 0) : pal.warn);
+    y += cfg.row_h;
+    r = label(y, txt.dev_gate_pw, txt.dev_gate_pw_desc);
+    toggle(r, y, theme.device_gate, [](bool on) { theme.device_gate = on; commit(); });
+    y += cfg.row_h;
+    bool off = !theme.device_gate;
+    int si = 1;
+    for (int i = 0; i < 3; i++) if (theme.device_gate_mode == txt.dev_scope_keys[i]) si = i;
+    r = label(y, txt.dev_gate_scope, txt.dev_gate_scope_desc, off);
+    segmented(r, y, {txt.dev_scopes[0], txt.dev_scopes[1], txt.dev_scopes[2]}, si,
+              [](int i) { theme.device_gate_mode = txt.dev_scope_keys[i]; commit(); }, {off, off, off});
+    y += cfg.row_h;
+    bool hid_off = off || theme.device_gate_mode != "suspicious";
+    r = label(y, txt.dev_gate_hid, txt.dev_gate_hid_desc, hid_off);
+    toggle(r, y, theme.device_gate_strict_hid, [](bool on) { theme.device_gate_strict_hid = on; commit(); }, hid_off);
+    y += cfg.row_h;
+    r = label(y, txt.dev_gate_sd, txt.dev_gate_sd_desc, off);
+    toggle(r, y, theme.device_gate_mmc, [](bool on) { theme.device_gate_mmc = on; commit(); }, off);
+    y += cfg.row_h;
+    char tb[24];
+    snprintf(tb, sizeof tb, "%d s", theme.device_gate_timeout);
+    r = label(y, txt.dev_gate_timeout, txt.dev_gate_timeout_desc, off);
+    slider(r, y, theme.device_gate_timeout, cfg.dev_timeout_min, cfg.dev_timeout_max, cfg.dev_timeout_step, tb,
+           [](double v) { theme.device_gate_timeout = int(v); dirty = true; }, off);
+
+    if (!indexing && !ext_devs.usbguard_ok) {
+        double st = card(txt.dev_gate_setup_card, 1);
+        label(st, txt.dev_gate_setup_card, txt.dev_gate_setup_cmd);
+    }
+
+    // Connected external devices (omits fixed internal laptop hardware).
+    int n_devs = int(ext_devs.drives.size() + ext_devs.usbs.size() + ext_devs.displays.size() + ext_devs.bts.size() + ext_devs.tbs.size());
+    double dt = card(txt.dev_list_card, std::max(1, n_devs));
+    if (n_devs == 0) {
+        label(dt, txt.dev_none, "", true);
+    } else {
+        double dy = dt;
+        for (auto& d : ext_devs.drives) {
+            std::string title = dev_trim(d.label.empty() ? (d.vendor + " " + d.model) : d.label);
+            if (title.empty()) title = d.dev_name;
+            std::string desc = d.bus + " · " + format_dev_bytes(d.size_bytes);
+            if (!d.fs_type.empty()) desc += " · " + d.fs_type;
+            if (!d.mount_point.empty()) desc += " · " + d.mount_point;
+            double dr = label(dy, live(title), live(desc));
+            ExtDrive copy = d;
+            confirm_act_button(dr, dy, "eject_" + d.dev_name, txt.dev_eject, [copy] {
+                udisks_eject_drive(copy, nullptr, ybus_settings.get());
+                read_devices();
+            });
+            if (!d.mount_point.empty()) {
+                set_font(L, cfg.value_pt, true);
+                double w1 = text_size(confirm_key == "eject_" + d.dev_name ? txt.confirm : txt.dev_eject).first + 2 * cfg.btn_pad;
+                std::string mp = d.mount_point;
+                button(dr - w1 - cfg.row_pad / 2.0, dy, txt.dev_open, [mp] { niri_spawn({"xdg-open", mp}); });
+            }
+            dy += cfg.row_h;
+        }
+        for (auto& u : ext_devs.usbs) {
+            if (u.cls == USB_HUB) continue;
+            std::string title = dev_trim(u.product.empty() ? (u.vendor + " " + u.vid + ":" + u.pid) : u.product);
+            std::string desc = u.category + " · " + u.vid + ":" + u.pid;
+            if (!u.speed.empty()) desc += " · " + u.speed;
+            if (!u.power.empty()) desc += " · " + u.power;
+            desc += u.authorized ? " · Active" : " · Blocked";
+            double ur = label(dy, live(title), live(desc));
+            if (u.usbguard_id > 0) {
+                uint32_t gid = u.usbguard_id;
+                std::string nm = title, ds = u.category + " · " + u.vid + ":" + u.pid;
+                if (u.authorized) {
+                    confirm_act_button(ur, dy, "usb_" + u.sysname, txt.dev_block, [gid] {
+                        usbguard_apply_device(gid, 1, false, nullptr, ybus_settings.get());
+                        read_devices();
+                    });
+                } else {
+                    button(ur, dy, txt.dev_allow, [gid, nm, ds] { start_dev_allow_prompt(gid, nm, ds); });
+                }
+            } else {
+                row_value(ur, dy, u.authorized ? "On" : "Blocked", u.authorized ? pal.accent : pal.warn);
+            }
+            dy += cfg.row_h;
+        }
+        for (auto& dp : ext_devs.displays) {
+            std::string title = dp.name + (dp.model.empty() ? "" : " · " + dp.model);
+            double dr = label(dy, live(title), live("Display · " + dp.mode));
+            button(dr, dy, txt.dev_displays_btn, [] { open_page(DISPLAY); });
+            dy += cfg.row_h;
+        }
+        for (auto& bt : ext_devs.bts) {
+            std::string title = bt.name.empty() ? bt.addr : bt.name;
+            std::string desc = "Bluetooth · " + bt.addr + (bt.battery >= 0 ? " · " + std::to_string(bt.battery) + "%" : "");
+            double br = label(dy, live(title), live(desc));
+            std::string p = bt.path;
+            button(br, dy, txt.dev_disconnect, [p] { bt_disconnect_external(p, ybus_settings.get()); read_devices(); });
+            dy += cfg.row_h;
+        }
+        for (auto& tb : ext_devs.tbs) {
+            std::string title = tb.name.empty() ? tb.sysname : tb.name;
+            std::string desc = "Thunderbolt" + (tb.vendor.empty() ? "" : " · " + tb.vendor);
+            double tr = label(dy, live(title), live(desc));
+            row_value(tr, dy, tb.authorized ? "Allowed" : "Blocked", tb.authorized ? pal.accent : pal.warn);
+            dy += cfg.row_h;
+        }
+    }
+
+    if (!indexing && !ext_devs.rules.empty()) {
+        double rt = card(txt.dev_trusted_card, int(ext_devs.rules.size()));
+        for (size_t i = 0; i < ext_devs.rules.size(); i++) {
+            auto& rl = ext_devs.rules[i];
+            double ry = rt + i * cfg.row_h;
+            std::string title = rl.name.empty() ? (rl.vid_pid.empty() ? "USB Rule #" + std::to_string(rl.id) : rl.vid_pid) : rl.name;
+            std::string desc = rl.vid_pid + (rl.serial.empty() ? "" : " · S/N " + rl.serial);
+            double rr = label(ry, live(title), live(desc));
+            uint32_t rid = rl.id;
+            confirm_act_button(rr, ry, "rule_" + std::to_string(rid), txt.dev_forget, [rid] {
+                usbguard_remove_rule(rid, ybus_settings.get());
+                read_devices();
+            });
+        }
+    }
+
+    if (!indexing && !ext_devs.events.empty()) {
+        size_t n = std::min<size_t>(ext_devs.events.size(), 6);
+        double et = card(txt.dev_history_card, int(n));
+        for (size_t i = 0; i < n; i++) {
+            auto& ev = ext_devs.events[i];
+            double ey = et + i * cfg.row_h;
+            double er = label(ey, live(ev.name), live(ev.detail));
+            std::string act = ev.action == "reject" ? "Rejected" : ev.action == "trust" ? "Trusted" : ev.action == "auto" ? "Auto" : "Allowed";
+            row_value(er, ey, act, ev.action == "reject" ? pal.warn : ev.action == "trust" ? pal.accent : 0);
+        }
+    }
+}
+
 struct MemInfo { double total = 0, avail = 0, swap_total = 0, swap_free = 0; bool zram = false; } mem;
 
 void read_memory() {  // GB
@@ -2066,13 +2323,14 @@ void (*pages[PAGE_COUNT])() = {page_appearance, page_fonts, page_sizes,
                                page_wallpaper, page_live, page_lockscreen,
                                page_screentime, page_breaks, page_limits, page_timer, page_game, page_applock,
                                page_battery, page_saver, page_idle,
-                               page_keyboard, page_clipboard, page_screenshots, page_storage, page_memory, page_about};
+                               page_keyboard, page_clipboard, page_screenshots, page_storage, page_devices, page_memory, page_about};
 
 void page_entered() {  // what a page shows that is read once, not every frame
     if (page == DISPLAY) read_outputs();
     if (page == NOTIFICATIONS) read_notifications();
     if (page == SAVER || page == BAR) read_tray_apps();
     if (page == STORAGE) read_storage();
+    if (page == DEVICES) read_devices();
     if (page == MEMORY) read_memory();
 }
 
@@ -2085,6 +2343,14 @@ zwlr_layer_shell_v1* lsh;
 wl_surface* surf;
 zwlr_layer_surface_v1* lsurf;
 bool configured;
+
+void set_keyboard_exclusive(bool on) {
+    if (!lsurf || !surf || !dpy) return;
+    zwlr_layer_surface_v1_set_keyboard_interactivity(lsurf, on ? ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE
+                                                               : ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
+    wl_surface_commit(surf);
+    wl_display_roundtrip(dpy);
+}
 
 Buf bufs[2];
 Scale sc;    // surf's screen scale (hidpi.hpp)
@@ -2693,6 +2959,7 @@ void selftest() {
         assert(on("weeks start", BAR) && on("oom", MEMORY) && on("clipboard history", CLIPBOARD) && on("preset", TIMER));
         assert(on("popup time", NOTIFICATIONS) && on("corner delay", PANEL) && on("record sound", SCREENSHOTS) && on("depth maps", STORAGE));
         assert(on("require password", APPLOCK) && on("app lock", APPLOCK));
+        assert(on("external devices", DEVICES) && on("password lock on new devices", DEVICES));
     }
     std::error_code ec;
     std::filesystem::remove_all(d, ec);
@@ -2730,6 +2997,15 @@ void preview(const std::string& dir) {
         std::replace(n.begin(), n.end(), ' ', '_');
         std::replace(n.begin(), n.end(), '&', '+');
         page_entered();
+        if (p == DEVICES) {  // sample devices only for offscreen preview
+            ext_devs = {};
+            ext_devs.usbguard_ok = true;
+            ext_devs.drives = {{"sdb", "/dev/sdb", "SanDisk", "Extreme", "exfat", "BACKUP", "/run/media/BACKUP", "USB", "", "", {}, 64ULL << 30, true, false, false, false}};
+            ext_devs.usbs = {{"1-2", "", "2a7a", "9005", "", "CASUE", "USB KB", "12 Mbps", "100mA", "removable", true, false, "00", {"03:01:01"}, USB_HID, "Input (HID)", 12, "allow"}};
+            ext_devs.bts = {{"/org/bluez/hci0/dev_AA", "WH-1000XM5", "AA:BB:CC:DD:EE:FF", "audio-headphones", 85, true}};
+            ext_devs.rules = {{14, "allow", "0781:5580", "AA01", "SanDisk Extreme", "", "2-1", {}, true}};
+            ext_devs.events = {{0, "Flipper Zero", "Composite HID (BadUSB) · 0483:5740", "reject"}};
+        }
         shot(n);
     }
     search_on = true;  // a search typed into the sidebar
@@ -2750,6 +3026,7 @@ void preview(const std::string& dir) {
 }
 
 int main(int argc, char** argv) {
+    signal(SIGCHLD, SIG_IGN);  // auto-reap spawned unlock prompts / apps
     std::string cmd = argc > 1 ? argv[1] : "";
     if (cmd == "--selftest") { selftest(); return 0; }
     if (cmd == "--index") { print_index(); return 0; }
@@ -2784,14 +3061,22 @@ int main(int argc, char** argv) {
     S = 0;  // force the first resize
     resize();
     int theme_fd = watch_theme();
+    int udev_fd = open_udev_monitor_fd();
+    sigset_t ss;
+    sigemptyset(&ss);
+    sigaddset(&ss, SIGUSR1);
+    sigaddset(&ss, SIGUSR2);
+    sigprocmask(SIG_BLOCK, &ss, nullptr);
+    int sig_fd = signalfd(-1, &ss, SFD_CLOEXEC | SFD_NONBLOCK);
 
     while (running) {
         wl_display_dispatch_pending(dpy);
         if (dirty) draw();
         while (wl_display_prepare_read(dpy) != 0) wl_display_dispatch_pending(dpy);
         wl_display_flush(dpy);
-        pollfd fds[2] = {{wl_display_get_fd(dpy), POLLIN, 0}, {theme_fd, POLLIN, 0}};
-        if (poll(fds, 2, -1) < 0) {
+        pollfd fds[5] = {{wl_display_get_fd(dpy), POLLIN, 0}, {theme_fd, POLLIN, 0}, {udev_fd, POLLIN, 0},
+                         {dev_pw_fd, POLLIN, 0}, {sig_fd, POLLIN, 0}};
+        if (poll(fds, 5, -1) < 0) {
             wl_display_cancel_read(dpy);
             if (errno == EINTR) continue;
             break;
@@ -2804,6 +3089,37 @@ int main(int argc, char** argv) {
             resize();
             dirty = true;
         }
+        if (udev_fd >= 0 && (fds[2].revents & POLLIN)) {
+            if (!drain_udev_monitor(udev_fd).empty() && page == DEVICES) { read_devices(); dirty = true; }
+        }
+        if (dev_pw_fd >= 0 && (fds[3].revents & (POLLIN | POLLHUP))) {
+            char b[16];
+            ssize_t n = read(dev_pw_fd, b, sizeof b);
+            char res = 'R';
+            bool done = n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR);
+            if (n > 0) for (ssize_t i = 0; i < n; i++) if (b[i] == 'A' || b[i] == 'T' || b[i] == 'R') { res = b[i]; done = true; break; }
+            if (done) {
+                close(dev_pw_fd);
+                dev_pw_fd = -1;
+                dev_pw_pid = 0;
+                if (!ext_yielded) set_keyboard_exclusive(true);
+                if (res == 'A' || res == 'T') {
+                    usbguard_apply_device(dev_pw_usb_id, 0, res == 'T', nullptr, ybus_settings.get());
+                    log_gate_event({0, dev_pw_name, dev_pw_detail, res == 'T' ? "trust" : "allow"});
+                }
+                if (page == DEVICES) { read_devices(); dirty = true; }
+            }
+        }
+        if (sig_fd >= 0 && (fds[4].revents & POLLIN)) {
+            signalfd_siginfo si{};
+            while (read(sig_fd, &si, sizeof si) == sizeof si) {
+                if (si.ssi_signo == SIGUSR1) { ext_yielded = true; set_keyboard_exclusive(false); }
+                else if (si.ssi_signo == SIGUSR2) { ext_yielded = false; if (dev_pw_fd < 0) set_keyboard_exclusive(true); }
+            }
+        }
     }
+    if (dev_pw_pid > 0) kill(dev_pw_pid, SIGTERM);
+    if (sig_fd >= 0) close(sig_fd);
+    if (udev_fd >= 0) close(udev_fd);
     return 0;
 }
