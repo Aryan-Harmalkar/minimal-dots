@@ -554,7 +554,7 @@ def main():
              ("memory", "Close the app using the most memory")]
     chapters.append(("flowcharts", "Flowcharts", "".join(f'<div class="flow"><h3>{t}</h3>{svg(n)}</div>' for n, t in flows)))
 
-    keys = "<p>Mod is the Super (Windows) key. Read from niri/config.kdl; nkeys (Mod+Slash) shows the same list.</p>"
+    keys = "<p>Mod is the Super (Windows) key. Read from niri/config.kdl; nkeys (Mod+Slash) lists keybinds and nkeys --scripts (Mod+S) lists local custom scripts.</p>"
     for sec, rows in keybinds():
         keys += f"<h3>{esc(sec)}</h3>" + table(["Keys", "Does", "Note"], rows, "keys")
     keys += "<h3>Signals nbar answers</h3><p>Keys reach nbar as signals (<code>pkill --signal … -x nbar</code>).</p>" \

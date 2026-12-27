@@ -19,8 +19,10 @@
 #include <cassert>
 #include <cerrno>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <map>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -28,14 +30,22 @@
 #include <linux/input-event-codes.h>
 #include <poll.h>
 #include <signal.h>
+#include <spawn.h>
 #include <sys/file.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
+
+extern char** environ;
+namespace fs = std::filesystem;
 
 // ── config: every text, text size and pixel size lives here (colours: common/theme.hpp) ──
 struct Strings {
     std::string title = "Keyboard shortcuts", placeholder = "Type to filter…", search = "󰍉", none = "No matching shortcuts";
     std::string hint = "Esc to close", alt_sep = "/", range_sep = "–", other = "Other", tools = "Tools";
+    std::string s_title = "Custom scripts", s_placeholder = "Filter scripts…", s_none = "No custom scripts found",
+                s_hint = "Enter run · Shift+Enter term · Esc close", s_term = "Term", s_run = "Run",
+                s_no_desc = "No description (add # comment or ~/.config/niri-dots/scripts.conf)";
     std::string run = "Run %s";
     // keys the kernel and the console handle, not niri: listed after config.kdl's binds.
     // SysRq (Alt+PrtSc) needs kernel.sysrq to allow it, e.g. 244 in /etc/sysctl.d.
@@ -75,6 +85,12 @@ struct Config {
     int key_h = 22, key_pad = 7, key_gap = 4, key_radius = 6, alt_gap = 6;
     int radius = 18, line_w = 1;
     int search_w = 260, search_h = 34;
+    int script_max_w = 820, script_row_h = 48, script_pad_x = 12, script_pill_h = 22, script_pill_pad = 9;
+    double script_name_pt = 10.5, script_desc_pt = 9, script_pill_pt = 8, script_sel_alpha = 0.14;
+    std::string term_cmd = "kitty", scripts_conf = "niri-dots/scripts.conf";
+    std::vector<std::string> niri_bins = {"nbar", "nlaunch", "nkeys", "nnotify", "nwall", "nlive",
+                                          "nlock", "nidle", "nclip", "nshot", "npower", "nsettings",
+                                          "nfps", "ncopy", "ndepth"};
     double dim = 0.55;                      // backdrop darkness
     int scroll_step = 60;
 } cfg;
@@ -82,7 +98,8 @@ struct Config {
 // Sizes that hold text grow with font.scale above 100 % (common/font.hpp).
 void fit_sizes() {
     static const Config d = cfg;
-    grow_sizes({{&cfg.pad, d.pad}, {&cfg.header_h, d.header_h}, {&cfg.col_gap, d.col_gap}, {&cfg.col_min_w, d.col_min_w}, {&cfg.section_h, d.section_h}, {&cfg.section_gap, d.section_gap}, {&cfg.row_h, d.row_h}, {&cfg.key_h, d.key_h}, {&cfg.key_pad, d.key_pad}, {&cfg.key_gap, d.key_gap}, {&cfg.alt_gap, d.alt_gap}, {&cfg.search_w, d.search_w}, {&cfg.search_h, d.search_h}});
+    grow_sizes({{&cfg.pad, d.pad}, {&cfg.header_h, d.header_h}, {&cfg.col_gap, d.col_gap}, {&cfg.col_min_w, d.col_min_w}, {&cfg.section_h, d.section_h}, {&cfg.section_gap, d.section_gap}, {&cfg.row_h, d.row_h}, {&cfg.key_h, d.key_h}, {&cfg.key_pad, d.key_pad}, {&cfg.key_gap, d.key_gap}, {&cfg.alt_gap, d.alt_gap}, {&cfg.search_w, d.search_w}, {&cfg.search_h, d.search_h},
+                {&cfg.script_max_w, d.script_max_w}, {&cfg.script_row_h, d.script_row_h}, {&cfg.script_pad_x, d.script_pad_x}, {&cfg.script_pill_h, d.script_pill_h}, {&cfg.script_pill_pad, d.script_pill_pad}});
 }
 
 // ── binds from config.kdl ────────────────────────────────────────────────────
@@ -222,6 +239,190 @@ std::vector<std::string> keycaps(const std::string& key) {  // "Mod+Shift+S" -> 
 
 // ── state ────────────────────────────────────────────────────────────────────
 std::vector<Section> sections;
+struct ScriptItem {
+    std::string name, desc, path;
+    bool term = false, custom_cmd = false, from_conf = false;
+    int term_mode = -1;  // -1 auto, 0 gui, 1 term
+};
+bool scripts_mode = false;
+std::vector<ScriptItem> scripts;
+std::vector<const ScriptItem*> sfiltered;
+int script_sel = 0;
+double srows_x0 = 0, srows_x1 = 0;
+ScriptItem pending_run;
+bool has_pending_run = false, pending_force_term = false;
+
+std::string expand_home(const std::string& p) {
+    const char* h = getenv("HOME");
+    std::string home = h && *h ? h : "";
+    if (p == "~") return home;
+    if (p.rfind("~/", 0) == 0 && !home.empty()) return home + p.substr(1);
+    if (p.rfind("$HOME/", 0) == 0 && !home.empty()) return home + p.substr(5);
+    return p;
+}
+
+bool is_sep_comment(const std::string& s) {
+    if (s.empty()) return true;
+    for (char c : s) if (c != '=' && c != '-' && c != '*' && c != '#' && c != '_') return false;
+    return true;
+}
+
+void summarize_script(const std::string& text, std::string* desc_out, bool* term_out) {
+    std::istringstream in(text);
+    std::string desc, fallback;
+    bool started = false;
+    bool gui = false, cli = false, tagged = false;
+    std::string low_all = lower(text);
+    for (const char* kw : {"qt_scale_factor", "sdl_video_driver", "gdk_backend", "wayland-client", "xdg-open",
+                           "firefox", "kate", "nemo", "spotify", "legacy-launcher", "notify-send", "wp-ipc", "exec /usr/"})
+        if (low_all.find(kw) != std::string::npos) { gui = true; break; }
+    for (const char* kw : {"python", "argparse", "fzf", "gum", "tput", "\\033[", "read ", "sys.argv", "claude"})
+        if (low_all.find(kw) != std::string::npos) { cli = true; break; }
+
+    for (std::string raw; std::getline(in, raw);) {
+        std::string t = trim(raw);
+        if (t.empty()) { if (started) break; continue; }
+        if (t.rfind("#!", 0) == 0) continue;
+        if (t[0] == '#') {
+            std::string c = trim(t.substr(1));
+            std::string lc = lower(c);
+            if (lc == "term" || lc == "terminal" || lc.find("[term]") != std::string::npos) { tagged = true; continue; }
+            if (is_sep_comment(c) || lc.rfind("shellcheck", 0) == 0 || lc.rfind("shortcut:", 0) == 0 ||
+                lc.rfind("set ", 0) == 0 || lc.rfind("-*-", 0) == 0) continue;
+            if (started && desc.size() >= 110) continue;
+            desc += (desc.empty() ? "" : " ") + c;
+            started = true;
+            continue;
+        }
+        if (started) break;
+        if (fallback.empty() && t.rfind("set ", 0) != 0 && t.rfind("export ", 0) != 0 &&
+            t.rfind("import ", 0) != 0 && t.rfind("from ", 0) != 0 && t.rfind("if ", 0) != 0)
+            fallback = t;
+    }
+    if (desc.empty()) desc = !fallback.empty() ? fallback : txt.s_no_desc;
+    if (desc.size() > 140) desc = desc.substr(0, 137) + "…";
+    if (desc_out) *desc_out = desc;
+    if (term_out) *term_out = tagged || (!gui && cli);
+}
+
+struct ScriptsConfig {
+    std::vector<std::string> dirs;
+    std::set<std::string> hide;
+    std::vector<ScriptItem> entries;
+};
+
+ScriptsConfig parse_scripts_conf(std::istream& in) {
+    ScriptsConfig sc;
+    for (std::string raw; std::getline(in, raw);) {
+        std::string s = trim(raw);
+        if (s.empty() || s[0] == '#') continue;
+        if (s.find('|') != std::string::npos) {
+            std::vector<std::string> parts;
+            std::stringstream ss(s);
+            for (std::string f; std::getline(ss, f, '|');) parts.push_back(trim(f));
+            if (parts.empty() || parts[0].empty()) continue;
+            ScriptItem it{parts[0], parts.size() > 1 ? parts[1] : "", "", false, false, true};
+            if (parts.size() > 2 && !parts[2].empty()) {
+                std::string p2 = lower(parts[2]);
+                if (p2 == "term" || p2 == "terminal") { it.term = true; it.term_mode = 1; }
+                else if (p2 == "gui" || p2 == "bg") { it.term = false; it.term_mode = 0; }
+                else { it.path = expand_home(parts[2]); it.custom_cmd = true; }
+            }
+            if (parts.size() > 3) {
+                std::string p3 = lower(parts[3]);
+                if (p3 == "term" || p3 == "terminal") { it.term = true; it.term_mode = 1; }
+                else if (p3 == "gui" || p3 == "bg") { it.term = false; it.term_mode = 0; }
+            }
+            sc.entries.push_back(std::move(it));
+            continue;
+        }
+        size_t eq = s.find('=');
+        if (eq == std::string::npos) continue;
+        std::string k = trim(s.substr(0, eq)), v = unquote(trim(s.substr(eq + 1)));
+        if (k == "dir" && !v.empty()) sc.dirs.push_back(expand_home(v));
+        else if (k == "hide" && !v.empty()) sc.hide.insert(v);
+        else if (!k.empty()) sc.entries.push_back({k, v, "", false, false, true});
+    }
+    return sc;
+}
+
+bool skip_symlink_target(const fs::path& p) {
+    std::error_code ec;
+    if (!fs::is_symlink(p, ec)) return false;
+    std::string tgt = fs::read_symlink(p, ec).string();
+    for (const char* sub : {"/.local/share/", "/node_modules/", "/.codegraph/", "/.cargo/", "/.pub-cache/", "/.rustup/"})
+        if (tgt.find(sub) != std::string::npos) return true;
+    return tgt.rfind("../lib/node_modules/", 0) == 0;
+}
+
+std::vector<ScriptItem> load_scripts(const std::string& bin_dir = "", const std::string& conf_path = "") {
+    std::string cp = conf_path.empty() ? (config_home() + "/" + cfg.scripts_conf) : conf_path;
+    ScriptsConfig sc;
+    if (std::ifstream f(cp); f) sc = parse_scripts_conf(f);
+
+    std::vector<std::string> dirs;
+    std::string def_bin = bin_dir.empty() ? expand_home("~/.local/bin") : bin_dir;
+    if (!def_bin.empty()) dirs.push_back(def_bin);
+    for (auto& d : sc.dirs) if (std::find(dirs.begin(), dirs.end(), d) == dirs.end()) dirs.push_back(d);
+
+    std::map<std::string, ScriptItem> conf_map;
+    for (auto& e : sc.entries) conf_map[e.name] = e;
+
+    std::vector<ScriptItem> out;
+    std::set<std::string> seen;
+    std::error_code ec;
+    for (auto& dir : dirs) {
+        for (auto& ent : fs::directory_iterator(dir, ec)) {
+            std::string name = ent.path().filename();
+            if (name.empty() || name[0] == '.' || name.back() == '~' || seen.count(name) || sc.hide.count(name)) continue;
+            if (std::find(cfg.niri_bins.begin(), cfg.niri_bins.end(), name) != cfg.niri_bins.end()) continue;
+            if (!fs::is_regular_file(ent.path(), ec)) continue;
+            bool in_conf = conf_map.count(name) > 0;
+            if (!in_conf && skip_symlink_target(ent.path())) continue;
+            bool ext_script = name.ends_with(".sh") || name.ends_with(".py");
+            if (!in_conf && !ext_script && access(ent.path().c_str(), X_OK) != 0) continue;
+
+            std::ifstream sf(ent.path(), std::ios::binary);
+            std::string head(2048, '\0');
+            sf.read(head.data(), head.size());
+            head.resize(size_t(sf.gcount()));
+            if (!in_conf && head.size() >= 4 && head.compare(0, 4, "\x7f" "ELF") == 0) continue;
+
+            std::string auto_desc;
+            bool auto_term = false;
+            summarize_script(head, &auto_desc, &auto_term);
+            ScriptItem it{name, auto_desc, ent.path().string(), auto_term, false, false};
+            if (in_conf) {
+                auto& ov = conf_map[name];
+                if (!ov.desc.empty()) it.desc = ov.desc;
+                if (!ov.path.empty()) { it.path = ov.path; it.custom_cmd = ov.custom_cmd; }
+                it.term = ov.term_mode >= 0 ? (ov.term_mode == 1) : auto_term;
+                it.from_conf = true;
+            }
+            seen.insert(name);
+            out.push_back(std::move(it));
+        }
+    }
+    for (auto& e : sc.entries) {
+        if (seen.count(e.name) || sc.hide.count(e.name) || e.path.empty()) continue;
+        if (e.desc.empty()) e.desc = e.path;
+        seen.insert(e.name);
+        out.push_back(e);
+    }
+    std::sort(out.begin(), out.end(), [](const ScriptItem& a, const ScriptItem& b) {
+        return lower(a.name) < lower(b.name);
+    });
+    return out;
+}
+
+bool script_matches(const ScriptItem& it, const std::string& q) {
+    if (q.empty()) return true;
+    std::string hay = lower(it.name) + " " + lower(it.desc) + " " + lower(it.path) + (it.term ? " term terminal" : " gui run");
+    std::istringstream ss(q);
+    for (std::string tok; ss >> tok;)
+        if (hay.find(tok) == std::string::npos) return false;
+    return true;
+}
 
 Section system_section() {
     Section s{txt.system, {}};
@@ -230,7 +431,7 @@ Section system_section() {
 }
 std::string query;
 double scroll, content_h;
-bool running = true, dirty = true;
+bool running = true, dirty = true, need_redraw = false, kb_focused = false;
 
 // ── wayland ──────────────────────────────────────────────────────────────────
 wl_display* dpy;
@@ -337,6 +538,118 @@ bool row_matches(const Section& s, const Row& r, const std::string& q) {
     return true;
 }
 
+void paint_card_header(double cw_total, double ch, const std::string& t_title, const std::string& t_ph, const std::string& t_hint) {
+    card_x0 = (W - cw_total) / 2;
+    card_y0 = (H - ch) / 2;
+    card_x1 = card_x0 + cw_total;
+    card_y1 = card_y0 + ch;
+
+    round_rect(cr, card_x0, card_y0, cw_total, ch, cfg.radius);
+    rgb(cr, pal.surface);
+    cairo_fill_preserve(cr);
+    rgb(cr, pal.border);
+    cairo_set_line_width(cr, cfg.line_w);
+    cairo_stroke(cr);
+
+    double hx = card_x0 + cfg.pad, hy = card_y0 + cfg.pad + cfg.header_h / 2 - 8;
+    double title_end = hx + text(t_title, cfg.title_pt, true, hx, hy, pal.text);
+    double sx1 = card_x1 - cfg.pad, sx0 = sx1 - cfg.search_w;
+    round_rect(cr, sx0, hy - cfg.search_h / 2.0, cfg.search_w, cfg.search_h, cfg.search_h / 2.0);
+    rgb(cr, pal.background);
+    cairo_fill(cr);
+    double ix = sx0 + 14 + text(txt.search, cfg.row_pt, false, sx0 + 14, hy, pal.muted) + 10;
+    double cx = ix;
+    if (query.empty()) text(t_ph, cfg.row_pt, false, ix, hy, pal.muted);
+    else cx += text(esc(query), cfg.row_pt, false, ix, hy, pal.text, int(sx1 - ix - 14));
+    cairo_rectangle(cr, cx + 1, hy - 8, 2, 16);  // caret
+    rgb(cr, pal.accent);
+    cairo_fill(cr);
+    double hint_x = sx0 - 18 - measure(t_hint, cfg.small_pt, false).first;
+    if (hint_x > title_end + 18) text(t_hint, cfg.small_pt, false, hint_x, hy, pal.muted);  // only where it fits
+    double line_y = card_y0 + cfg.pad + cfg.header_h - 4;
+    cairo_rectangle(cr, card_x0 + cfg.pad, line_y, cw_total - 2 * cfg.pad, cfg.line_w);
+    rgb(cr, pal.border);
+    cairo_fill(cr);
+    body_y0 = card_y0 + cfg.pad + cfg.header_h + cfg.pad / 2.0;
+}
+
+void keep_script_visible() {
+    if (sfiltered.empty()) { script_sel = 0; scroll = 0; return; }
+    script_sel = std::clamp(script_sel, 0, int(sfiltered.size()) - 1);
+    double y0 = script_sel * cfg.script_row_h, y1 = y0 + cfg.script_row_h;
+    if (y0 < scroll) scroll = y0;
+    else if (body_h > 0 && y1 > scroll + body_h) scroll = y1 - body_h;
+}
+
+void paint_scripts() {
+    cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+    cairo_set_source_rgba(cr, 0, 0, 0, cfg.dim);
+    cairo_paint(cr);
+    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+    cairo_scale(cr, S, S);
+    L = pango_cairo_create_layout(cr);
+
+    double cw_total = std::min<double>(W - 2 * cfg.margin, cfg.script_max_w);
+    std::string q = lower(query);
+    sfiltered.clear();
+    for (auto& s : scripts) if (script_matches(s, q)) sfiltered.push_back(&s);
+    if (sfiltered.empty()) script_sel = 0;
+    else script_sel = std::clamp(script_sel, 0, int(sfiltered.size()) - 1);
+
+    content_h = sfiltered.empty() ? cfg.script_row_h : double(sfiltered.size()) * cfg.script_row_h;
+    double max_body = H - 2 * cfg.margin - cfg.header_h - 2 * cfg.pad;
+    body_h = std::min(content_h, max_body);
+    scroll = std::clamp(scroll, 0.0, std::max(0.0, content_h - body_h));
+    double ch = cfg.header_h + body_h + 2 * cfg.pad;
+    paint_card_header(cw_total, ch, txt.s_title, txt.s_placeholder, txt.s_hint);
+
+    srows_x0 = card_x0 + cfg.pad;
+    srows_x1 = card_x1 - cfg.pad;
+    double rw = srows_x1 - srows_x0;
+    cairo_save(cr);
+    cairo_rectangle(cr, card_x0, body_y0, cw_total, body_h + cfg.pad / 2.0);
+    cairo_clip(cr);
+    if (sfiltered.empty()) {
+        text(txt.s_none, cfg.row_pt, false, srows_x0, body_y0 + cfg.script_row_h / 2.0, pal.muted);
+    } else {
+        for (int i = 0; i < int(sfiltered.size()); i++) {
+            double y = body_y0 + i * cfg.script_row_h - scroll;
+            if (y + cfg.script_row_h < body_y0 || y > body_y0 + body_h) continue;
+            const ScriptItem& it = *sfiltered[i];
+            bool sel = i == script_sel;
+            if (sel) {
+                round_rect(cr, srows_x0, y + 2, rw, cfg.script_row_h - 4, cfg.radius / 2.0);
+                uint32_t ac = pal.accent;
+                cairo_set_source_rgba(cr, (ac >> 16 & 255) / 255.0, (ac >> 8 & 255) / 255.0, (ac & 255) / 255.0, cfg.script_sel_alpha);
+                cairo_fill(cr);
+            }
+            if (i > 0) {
+                cairo_rectangle(cr, srows_x0 + cfg.script_pad_x, y, rw - 2 * cfg.script_pad_x, cfg.line_w);
+                rgb(cr, pal.border);
+                cairo_fill(cr);
+            }
+            const std::string& badge = it.term ? txt.s_term : txt.s_run;
+            double bw = measure(esc(badge), cfg.script_pill_pt, sel).first + 2 * cfg.script_pill_pad;
+            double bx = srows_x1 - cfg.script_pad_x - bw, by = y + (cfg.script_row_h - cfg.script_pill_h) / 2.0;
+            if (sel || it.term) {
+                round_rect(cr, bx, by, bw, cfg.script_pill_h, cfg.script_pill_h / 2.0);
+                if (sel) rgb(cr, pal.accent); else rgb(cr, pal.background);
+                cairo_fill(cr);
+                text(esc(badge), cfg.script_pill_pt, sel, bx + cfg.script_pill_pad, y + cfg.script_row_h / 2.0,
+                     sel ? pal.surface : pal.muted);
+            }
+            double tx = srows_x0 + cfg.script_pad_x, maxw = std::max(80.0, bx - tx - cfg.script_pad_x);
+            int nh = measure(esc(it.name), cfg.script_name_pt, true, int(maxw)).second;
+            int dh = measure(esc(it.desc), cfg.script_desc_pt, false, int(maxw)).second;
+            double ty = y + (cfg.script_row_h - nh - dh) / 2.0;
+            text(esc(it.name), cfg.script_name_pt, true, tx, ty + nh / 2.0, sel ? pal.accent : pal.text, int(maxw));
+            text(esc(it.desc), cfg.script_desc_pt, false, tx, ty + nh + dh / 2.0, pal.muted, int(maxw));
+        }
+    }
+    cairo_restore(cr);
+    g_object_unref(L);
+}
+
 // Everything on the surface into cr: the screen buffer, or a --preview PNG.
 void paint() {
     cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
@@ -367,41 +680,9 @@ void paint() {
     body_h = std::min(content_h, max_body);
     scroll = std::clamp(scroll, 0.0, std::max(0.0, content_h - body_h));
     double ch = cfg.header_h + body_h + 2 * cfg.pad;
-    card_x0 = (W - cw_total) / 2;
-    card_y0 = (H - ch) / 2;
-    card_x1 = card_x0 + cw_total;
-    card_y1 = card_y0 + ch;
-
-    round_rect(cr, card_x0, card_y0, cw_total, ch, cfg.radius);
-    rgb(cr, pal.surface);
-    cairo_fill_preserve(cr);
-    rgb(cr, pal.border);
-    cairo_set_line_width(cr, cfg.line_w);
-    cairo_stroke(cr);
-
-    // header: title, search field, hint
-    double hx = card_x0 + cfg.pad, hy = card_y0 + cfg.pad + cfg.header_h / 2 - 8;
-    double title_end = hx + text(txt.title, cfg.title_pt, true, hx, hy, pal.text);
-    double sx1 = card_x1 - cfg.pad, sx0 = sx1 - cfg.search_w;
-    round_rect(cr, sx0, hy - cfg.search_h / 2.0, cfg.search_w, cfg.search_h, cfg.search_h / 2.0);
-    rgb(cr, pal.background);
-    cairo_fill(cr);
-    double ix = sx0 + 14 + text(txt.search, cfg.row_pt, false, sx0 + 14, hy, pal.muted) + 8;
-    double cx = ix;
-    if (query.empty()) text(txt.placeholder, cfg.row_pt, false, ix, hy, pal.muted);
-    else cx += text(esc(query), cfg.row_pt, false, ix, hy, pal.text, int(sx1 - ix - 14));
-    cairo_rectangle(cr, cx + 1, hy - 8, 2, 16);  // caret
-    rgb(cr, pal.accent);
-    cairo_fill(cr);
-    double hint_x = sx0 - 18 - measure(txt.hint, cfg.small_pt, false).first;
-    if (hint_x > title_end + 18) text(txt.hint, cfg.small_pt, false, hint_x, hy, pal.muted);  // only where it fits
-    double line_y = card_y0 + cfg.pad + cfg.header_h - 4;
-    cairo_rectangle(cr, card_x0 + cfg.pad, line_y, cw_total - 2 * cfg.pad, cfg.line_w);
-    rgb(cr, pal.border);
-    cairo_fill(cr);
+    paint_card_header(cw_total, ch, txt.title, txt.placeholder, txt.hint);
 
     // body, clipped and scrolled
-    body_y0 = card_y0 + cfg.pad + cfg.header_h + cfg.pad / 2.0;
     cairo_save(cr);
     cairo_rectangle(cr, card_x0, body_y0, cw_total, body_h + cfg.pad / 2.0);
     cairo_clip(cr);
@@ -429,11 +710,12 @@ void draw() {
     dirty = false;
     if (!configured) return;
     Buf* b = get_buf(shm, bufs, BW, BH);
-    if (!b) { dirty = true; return; }
+    if (!b) { need_redraw = true; return; }
     cairo_surface_t* cs = cairo_image_surface_create_for_data((unsigned char*)b->data, CAIRO_FORMAT_ARGB32, BW, BH, BW * 4);
     cr = cairo_create(cs);
     cairo_scale(cr, double(BW) / SW, double(BH) / SH);  // the screen's scale; paint adds the ui scale
-    paint();
+    if (scripts_mode) paint_scripts();
+    else paint();
     cairo_destroy(cr);
     cairo_surface_destroy(cs);
     wl_surface_attach(surf, b->b, 0, 0);
@@ -450,46 +732,109 @@ xkb_context* xkb = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
 xkb_keymap* keymap;
 xkb_state* kstate;
 
+void ensure_keymap() {
+    if (kstate || !xkb) return;
+    if (!keymap) keymap = xkb_keymap_new_from_names(xkb, nullptr, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    if (keymap) kstate = xkb_state_new(keymap);
+}
+
+void launch_script_selected(bool force_term) {
+    if (!scripts_mode || sfiltered.empty()) return;
+    int i = std::clamp(script_sel, 0, int(sfiltered.size()) - 1);
+    pending_run = *sfiltered[i];
+    pending_force_term = force_term;
+    has_pending_run = true;
+    running = false;
+}
+
+void spawn_script(const ScriptItem& s, bool force_term) {
+    posix_spawnattr_t a;
+    posix_spawnattr_init(&a);
+    sigset_t none, def;
+    sigemptyset(&none);
+    sigemptyset(&def);
+    sigaddset(&def, SIGCHLD);
+    posix_spawnattr_setsigmask(&a, &none);
+    posix_spawnattr_setsigdefault(&a, &def);
+    posix_spawnattr_setflags(&a, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSID);
+    pid_t pid = 0;
+    bool use_term = force_term || s.term;
+    int rc = 0;
+    if (use_term) {
+        std::string tail = "; st=$?; printf '\\n[exit %d] Press Enter to close...' \"$st\"; IFS= read -r _";
+        std::string cmd = s.custom_cmd ? (s.path + tail) : ("\"$1\"" + tail);
+        const char* sh_arg = s.custom_cmd ? "nkeys-scripts" : s.path.c_str();
+        char* argv[] = {const_cast<char*>(cfg.term_cmd.c_str()), const_cast<char*>("-e"), const_cast<char*>("/bin/sh"),
+                        const_cast<char*>("-c"), const_cast<char*>(cmd.c_str()), const_cast<char*>("sh"),
+                        const_cast<char*>(sh_arg), nullptr};
+        rc = posix_spawnp(&pid, cfg.term_cmd.c_str(), nullptr, &a, argv, environ);
+    } else if (s.custom_cmd) {
+        char* argv[] = {const_cast<char*>("/bin/sh"), const_cast<char*>("-c"), const_cast<char*>(s.path.c_str()), nullptr};
+        rc = posix_spawnp(&pid, "/bin/sh", nullptr, &a, argv, environ);
+    } else {
+        char* argv[] = {const_cast<char*>("/bin/sh"), const_cast<char*>("-c"), const_cast<char*>("\"$1\""),
+                        const_cast<char*>("sh"), const_cast<char*>(s.path.c_str()), nullptr};
+        rc = posix_spawnp(&pid, "/bin/sh", nullptr, &a, argv, environ);
+    }
+    posix_spawnattr_destroy(&a);
+    if (rc != 0) fprintf(stderr, "nkeys: cannot run %s: %s\n", s.name.c_str(), strerror(rc));
+}
+
 void handle_key(uint32_t code) {
     xkb_keysym_t sym = xkb_state_key_get_one_sym(kstate, code);
     bool ctrl = xkb_state_mod_name_is_active(kstate, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE) > 0;
-    if (ctrl && (sym == XKB_KEY_u || sym == XKB_KEY_U)) { query.clear(); scroll = 0; dirty = true; return; }
+    bool shift = xkb_state_mod_name_is_active(kstate, XKB_MOD_NAME_SHIFT, XKB_STATE_MODS_EFFECTIVE) > 0;
+    if (ctrl && (sym == XKB_KEY_u || sym == XKB_KEY_U)) { query.clear(); scroll = 0; script_sel = 0; dirty = true; return; }
     switch (sym) {
     case XKB_KEY_Escape: running = false; return;
-    case XKB_KEY_Up: scroll_by(-cfg.row_h); return;
-    case XKB_KEY_Down: scroll_by(cfg.row_h); return;
+    case XKB_KEY_Return: case XKB_KEY_KP_Enter:
+        if (scripts_mode) launch_script_selected(shift);
+        return;
+    case XKB_KEY_Up:
+        if (scripts_mode) { script_sel--; keep_script_visible(); dirty = true; }
+        else scroll_by(-cfg.row_h);
+        return;
+    case XKB_KEY_Down:
+        if (scripts_mode) { script_sel++; keep_script_visible(); dirty = true; }
+        else scroll_by(cfg.row_h);
+        return;
     case XKB_KEY_Page_Up: scroll_by(-body_h * 0.8); return;
     case XKB_KEY_Page_Down: scroll_by(body_h * 0.8); return;
     case XKB_KEY_BackSpace:
         while (!query.empty() && (query.back() & 0xC0) == 0x80) query.pop_back();
         if (!query.empty()) query.pop_back();
         scroll = 0;
+        script_sel = 0;
         dirty = true;
         return;
     default: break;
     }
     char buf[64];
     int n = xkb_state_key_get_utf8(kstate, code, buf, sizeof buf);
-    if (n > 0 && (unsigned char)buf[0] >= 0x20 && buf[0] != 0x7f) { query.append(buf, n); scroll = 0; dirty = true; }
+    if (n > 0 && (unsigned char)buf[0] >= 0x20 && buf[0] != 0x7f) { query.append(buf, n); scroll = 0; script_sel = 0; dirty = true; }
 }
 
 const wl_keyboard_listener kb_lis = {
     .keymap = [](void*, wl_keyboard*, uint32_t fmt, int32_t fd, uint32_t size) {
-        if (fmt == WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1) {
+        if (fmt == WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1 && size > 0) {
             void* m = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
             if (m != MAP_FAILED) {
-                if (kstate) xkb_state_unref(kstate);
-                if (keymap) xkb_keymap_unref(keymap);
-                keymap = xkb_keymap_new_from_string(xkb, (const char*)m, XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
+                if (kstate) { xkb_state_unref(kstate); kstate = nullptr; }
+                if (keymap) { xkb_keymap_unref(keymap); keymap = nullptr; }
+                size_t len = strnlen(static_cast<const char*>(m), size);
+                keymap = xkb_keymap_new_from_buffer(xkb, static_cast<const char*>(m), len,
+                                                    XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
                 kstate = keymap ? xkb_state_new(keymap) : nullptr;
                 munmap(m, size);
             }
         }
         close(fd);
+        ensure_keymap();
     },
-    .enter = [](void*, wl_keyboard*, uint32_t, wl_surface*, wl_array*) {},
-    .leave = [](void*, wl_keyboard*, uint32_t, wl_surface*) {},
+    .enter = [](void*, wl_keyboard*, uint32_t, wl_surface*, wl_array*) { kb_focused = true; dirty = true; },
+    .leave = [](void*, wl_keyboard*, uint32_t, wl_surface*) { kb_focused = false; },
     .key = [](void*, wl_keyboard*, uint32_t, uint32_t, uint32_t key, uint32_t st) {
+        ensure_keymap();
         if (kstate && st == WL_KEYBOARD_KEY_STATE_PRESSED) handle_key(key + 8);  // evdev to xkb keycode
     },
     .modifiers = [](void*, wl_keyboard*, uint32_t, uint32_t dep, uint32_t lat, uint32_t lock, uint32_t group) {
@@ -500,14 +845,30 @@ const wl_keyboard_listener kb_lis = {
 
 double ptr_x, ptr_y;
 
+int script_row_at(double x, double y) {
+    if (!scripts_mode || x < srows_x0 || x > srows_x1 || y < body_y0 || y > body_y0 + body_h) return -1;
+    int idx = int((y - body_y0 + scroll) / cfg.script_row_h);
+    return idx >= 0 && idx < int(sfiltered.size()) ? idx : -1;
+}
+
 Wheel wheel;
 const wl_pointer_listener ptr_lis = {
     .enter = [](void*, wl_pointer*, uint32_t, wl_surface*, wl_fixed_t x, wl_fixed_t y) { ptr_x = wl_fixed_to_double(x) / S; ptr_y = wl_fixed_to_double(y) / S; },
     .leave = [](void*, wl_pointer*, uint32_t, wl_surface*) {},
-    .motion = [](void*, wl_pointer*, uint32_t, wl_fixed_t x, wl_fixed_t y) { ptr_x = wl_fixed_to_double(x) / S; ptr_y = wl_fixed_to_double(y) / S; },
+    .motion = [](void*, wl_pointer*, uint32_t, wl_fixed_t x, wl_fixed_t y) {
+        ptr_x = wl_fixed_to_double(x) / S; ptr_y = wl_fixed_to_double(y) / S;
+        if (int idx = script_row_at(ptr_x, ptr_y); idx >= 0 && idx != script_sel) { script_sel = idx; dirty = true; }
+    },
     .button = [](void*, wl_pointer*, uint32_t, uint32_t, uint32_t button, uint32_t st) {
         bool outside = ptr_x < card_x0 || ptr_x > card_x1 || ptr_y < card_y0 || ptr_y > card_y1;
-        if (st == WL_POINTER_BUTTON_STATE_PRESSED && button == BTN_LEFT && outside) running = false;
+        if (st != WL_POINTER_BUTTON_STATE_PRESSED) return;
+        if (button == BTN_LEFT && outside) { running = false; return; }
+        if (scripts_mode && (button == BTN_LEFT || button == BTN_MIDDLE)) {
+            if (int idx = script_row_at(ptr_x, ptr_y); idx >= 0) {
+                script_sel = idx;
+                launch_script_selected(button == BTN_MIDDLE);
+            }
+        }
     },
     .axis = [](void*, wl_pointer*, uint32_t, uint32_t axis, wl_fixed_t v) {
         if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL) scroll_by(wheel.pixels(wl_fixed_to_double(v), cfg.scroll_step));
@@ -527,7 +888,9 @@ wl_pointer* ptr;
 const wl_seat_listener seat_lis = {
     .capabilities = [](void*, wl_seat* s, uint32_t caps) {
         if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && !kb) { kb = wl_seat_get_keyboard(s); wl_keyboard_add_listener(kb, &kb_lis, nullptr); }
+        else if (!(caps & WL_SEAT_CAPABILITY_KEYBOARD) && kb) { wl_keyboard_destroy(kb); kb = nullptr; kb_focused = false; }
         if ((caps & WL_SEAT_CAPABILITY_POINTER) && !ptr) { ptr = wl_seat_get_pointer(s); wl_pointer_add_listener(ptr, &ptr_lis, nullptr); }
+        else if (!(caps & WL_SEAT_CAPABILITY_POINTER) && ptr) { wl_pointer_destroy(ptr); ptr = nullptr; }
     },
     .name = [](void*, wl_seat*, const char*) {},
 };
@@ -555,9 +918,9 @@ const wl_registry_listener reg_lis = {
     .global_remove = [](void*, wl_registry*, uint32_t) {},
 };
 
-// ── single instance: a second Mod+Slash closes the open overlay ──────────────
+// ── single instance: a second Mod+Slash / Mod+S closes the open overlay ──────
 bool take_lock() {
-    std::string path = runtime_dir() + "/nkeys.lock";
+    std::string path = runtime_dir() + (scripts_mode ? "/nkeys-scripts.lock" : "/nkeys.lock");
     int fd = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     if (fd < 0) return true;
     if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
@@ -612,6 +975,36 @@ window-rule { }
     Section ts{"Tools", {{"Lock / unlock current app (pin)", {"Mod+K"}}}};
     assert(row_matches(ts, ts.rows[0], "app lock") && row_matches(ts, ts.rows[0], "super k") && row_matches(ts, ts.rows[0], "mod k"));
     assert(!row_matches(ts, ts.rows[0], "firefox"));
+    ensure_keymap();
+    assert(kstate != nullptr);
+    {
+        std::string sd, sc_desc;
+        bool st = false;
+        summarize_script("#!/bin/sh\n# Run app on dGPU\nexport SDL_VIDEO_DRIVER=wayland\nexec app\n", &sd, &st);
+        assert(sd == "Run app on dGPU" && !st);
+        summarize_script("#!/usr/bin/env bash\n# ======\n# Folder compressor\n# ======\necho \"\\033[31mhi\"\n", &sc_desc, &st);
+        assert(sc_desc == "Folder compressor" && st);
+
+        std::string td = runtime_dir() + "/nkeys_test";
+        fs::remove_all(td);
+        fs::create_directories(td + "/bin");
+        { std::ofstream o(td + "/bin/mc.sh"); o << "#!/bin/sh\n# Launch Fabric 26.3\nexport SDL_VIDEO_DRIVER=wayland\n"; }
+        { std::ofstream o(td + "/bin/kat.sh"); o << "kate ~/notes/\n"; }
+        { std::ofstream o(td + "/bin/nbar"); o << "#!/bin/sh\n"; }
+        { std::ofstream o(td + "/bin/elfbin", std::ios::binary); o << "\x7f" "ELFbin"; }
+        chmod((td + "/bin/mc.sh").c_str(), 0755);
+        chmod((td + "/bin/kat.sh").c_str(), 0755);
+        chmod((td + "/bin/nbar").c_str(), 0755);
+        chmod((td + "/bin/elfbin").c_str(), 0755);
+        { std::ofstream o(td + "/scripts.conf"); o << "# comment\nhide = dummy\nkat.sh | Open project notes | gui\ncustom-cli | Show info | echo hi | term\n"; }
+        auto items = load_scripts(td + "/bin", td + "/scripts.conf");
+        assert(items.size() == 3);  // nbar and ELF binaries excluded
+        assert(items[0].name == "custom-cli" && items[0].term && items[0].custom_cmd);
+        assert(items[1].name == "kat.sh" && items[1].desc == "Open project notes" && !items[1].term);
+        assert(items[2].name == "mc.sh" && items[2].desc == "Launch Fabric 26.3" && !items[2].term);
+        assert(script_matches(items[2], "fabric") && !script_matches(items[2], "notes"));
+        fs::remove_all(td);
+    }
     puts("selftest ok");
 }
 
@@ -627,27 +1020,45 @@ void preview(const std::string& dir) {
     W = int(sw / S);
     H = int(sh / S);
     preview_png(dir + "/keys.png", W, H, S, [](cairo_t* c) { cr = c; paint(); });
+    scripts = load_scripts();
+    if (scripts.empty()) {
+        scripts = {{"mc.sh", "Run Minecraft Fabric on NVIDIA dGPU", "~/.local/bin/mc.sh", false},
+                   {"smart-compress", "Parallel folder compression script", "~/.local/bin/smart-compress", true},
+                   {"mute-spotify-ads.sh", "Mute Spotify playback during ads", "~/.local/bin/mute-spotify-ads.sh", false}};
+    }
+    preview_png(dir + "/scripts.png", W, H, S, [](cairo_t* c) { cr = c; paint_scripts(); });
 }
 
 int main(int argc, char** argv) {
-    if (argc > 1 && std::string(argv[1]) == "--selftest") { selftest(); return 0; }
-    if (argc > 2 && std::string(argv[1]) == "--preview") { preview(argv[2]); return 0; }
+    buf_released = [] { if (need_redraw) { need_redraw = false; dirty = true; } };
+    for (int i = 1; i < argc; i++) {
+        std::string a = argv[i];
+        if (a == "--selftest") { selftest(); return 0; }
+        if (a == "--preview" && i + 1 < argc) { preview(argv[i + 1]); return 0; }
+        if (a == "--scripts") scripts_mode = true;
+    }
     if (!take_lock()) return 0;
     load_theme();
     fit_sizes();
     S = ui_scale("keys");
-    std::ifstream cf(config_home() + "/niri/config.kdl");
-    sections = parse_binds(cf);
-    sections.push_back(system_section());
+    if (scripts_mode) {
+        scripts = load_scripts();
+    } else {
+        std::ifstream cf(config_home() + "/niri/config.kdl");
+        sections = parse_binds(cf);
+        sections.push_back(system_section());
+    }
 
     dpy = wl_display_connect(nullptr);
     if (!dpy) { fprintf(stderr, "nkeys: cannot connect to wayland\n"); return 1; }
     wl_registry_add_listener(wl_display_get_registry(dpy), &reg_lis, nullptr);
     wl_display_roundtrip(dpy);
+    wl_display_roundtrip(dpy);  // bind wl_seat keyboard before mapping the overlay
     if (!comp || !shm || !lsh) { fprintf(stderr, "nkeys: compositor lacks wl_shm or layer-shell\n"); return 1; }
+    ensure_keymap();
 
     surf = wl_compositor_create_surface(comp);
-    lsurf = zwlr_layer_shell_v1_get_layer_surface(lsh, surf, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "nkeys");
+    lsurf = zwlr_layer_shell_v1_get_layer_surface(lsh, surf, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, scripts_mode ? "nkeys-scripts" : "nkeys");
     zwlr_layer_surface_v1_set_anchor(lsurf, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
         ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
     zwlr_layer_surface_v1_set_exclusive_zone(lsurf, -1);
@@ -660,7 +1071,11 @@ int main(int argc, char** argv) {
     while (running) {
         wl_display_dispatch_pending(dpy);
         if (dirty) draw();
-        while (wl_display_prepare_read(dpy) != 0) wl_display_dispatch_pending(dpy);
+        while (wl_display_prepare_read(dpy) != 0) {
+            wl_display_dispatch_pending(dpy);
+            if (dirty) draw();
+        }
+        if (!running) { wl_display_cancel_read(dpy); break; }
         wl_display_flush(dpy);
         pollfd fd{wl_display_get_fd(dpy), POLLIN, 0};
         if (poll(&fd, 1, -1) < 0) {
@@ -672,5 +1087,11 @@ int main(int argc, char** argv) {
         else wl_display_cancel_read(dpy);
         if (fd.revents & (POLLERR | POLLHUP)) break;
     }
+    zwlr_layer_surface_v1_destroy(lsurf);
+    scale_detach(sc);
+    wl_surface_destroy(surf);
+    for (auto& b : bufs) buf_free(b);
+    wl_display_roundtrip(dpy);
+    if (has_pending_run) spawn_script(pending_run, pending_force_term);
     return 0;
 }
