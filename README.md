@@ -8,7 +8,9 @@ Minimal niri setup. Long-running programs in C++ (raw Wayland + cairo/pango).
 | bar (`nbar`) | `bar/` | done |
 | launcher (`nlaunch`) | `launcher/` | done |
 | notifications (`nnotify`) | `notify/` | done |
-| wallpaper (`nwall`) | `wallpaper/` | done |
+| wallpaper (`nwall`, `nlive`) | `wallpaper/` | done |
+| depth maps (`ndepth`) | `depth/` | done (optional) |
+| system rules (udev, polkit) | `system/` | done (optional) |
 | lock screen (`nlock`) | `lock/` | done |
 | idle / sleep lock (`nidle`) | `idle/` | done |
 | keyboard shortcuts (`nkeys`) | `keys/` | done |
@@ -84,31 +86,34 @@ Then, from the repo root:
 
 Optional, with sudo: `sudo make -C system install` lets the side panel's Camera tile switch webcams off (a udev rule
 that gives the `video` group that switch; your user must be in it: `sudo usermod -aG video $USER`, then log in again).
-The login screen has its own steps (SDDM login screen, below).
+For kernel-level USB password gating (`Settings > External devices`), install `usbguard` and run
+`sudo make -C system install-usbguard`. The login screen has its own steps (SDDM login screen, below).
 
 `$(PREFIX)/bin` must be on niri's `$PATH`, because niri starts the programs by name; log out and in to start them.
 Each program also builds on its own: `make -C <dir>`, `make -C <dir> test`, `make -C <dir> install`.
 
 To remove it: `make uninstall` (the programs, libnfps and the notification service; your settings and history in the
-XDG dirs stay), `sudo make -C sddm uninstall` (login theme) and `sudo make -C system uninstall` (camera rule).
+XDG dirs stay), `sudo make -C sddm uninstall` (login theme), `sudo make -C system uninstall` (camera rule) and
+`sudo make -C system uninstall-usbguard` (USBGuard rules and services).
 niri's config.kdl stays where `make config` put it; the one it replaced is next to it as config.kdl.<date>.
 Data lives in the XDG dirs (`$XDG_STATE_HOME`, `$XDG_CACHE_HOME`, `$XDG_DATA_HOME`); screenshots and recordings go
 to your Pictures/Videos folders from `user-dirs.dirs`. Machine-specific bits: displays in theme.conf (Settings >
-Display), everything else in each program's `cfg` defaults.
+Displays), everything else in each program's `cfg` defaults.
 
 ## Theme and nsettings
 
-Build: `cd settings && make && make test && make install`. Needs gio, sdbus-c++, nlohmann-json too.
+Build: `cd settings && make && make test && make install`. Needs gio, sdbus-c++, nlohmann-json, libturbojpeg too.
 
 - One theme for everything: `$XDG_CONFIG_HOME/niri-dots/theme.conf` — mode (dark/light), font family / size /
   weight, global and per-program size, bar style and items, lock timing, displays, colours. Missing file =
   built-in defaults; hand edits are fine.
-- `Mod+Comma` opens the settings window: 27 pages in six groups (Look, Desktop, Wallpaper, Focus, Power, System).
+- `Mod+Comma` opens the settings window: 28 pages in six groups (Look, Desktop, Wallpaper, Focus, Power, System).
   Search with the field at the top, `/` or Ctrl+F: Enter opens the page at that row. Mouse or keyboard (↑↓ in the
   sidebar, → into a page, ↑↓ between controls, ←→ change, Esc back).
   Every change is saved at once. Light/dark also switches GTK apps (color-scheme and the -dark GTK theme).
-- Display: resolution, scale, adaptive sync per output; with an external display: extend (left/right/above/
-  below), external only, laptop only. Mirroring is shown but disabled: niri can't duplicate outputs.
+- Displays: resolution, scale, adaptive sync per output; with an external display: extend (left/right/above/
+  below), external only, laptop only. Mirroring is shown but disabled: niri can't duplicate outputs. Option to
+  open new windows maximized (`Mod+D` restores column width).
 - nbar, nnotify and nidle reload the file live; the other programs read it when they open. nbar writes niri's
   colours and displays to `~/.config/niri/niri-dots-theme.kdl` (included by `config.kdl`) and reloads niri;
   `nsettings apply` does the same by hand.
@@ -127,6 +132,10 @@ also effect, any colour (hue + saturation; Breathe has two), speed, "use the acc
 - A last System (kernel) section lists keys niri doesn't own: Alt+PrtSc+F (kill the biggest app when memory runs
   out), +S (sync), +R E I S U B (safe reboot), Ctrl+Alt+F1–F6 (consoles). SysRq needs `kernel.sysrq` to allow it,
   e.g. `kernel.sysrq = 244` in `/etc/sysctl.d/90-sysrq.conf`.
+- Mod+S (`nkeys --scripts`): searchable overlay of your local custom scripts (auto-scans `~/.local/bin` skipping
+  compiled binaries, niri-dots tools, and tool symlinks; optional `~/.config/niri-dots/scripts.conf` for custom
+  descriptions, `dir = ...`, `hide = ...`, and `term`/`gui` flags — kept strictly local, not committed to git).
+  Enter or left click runs a script (`Term` scripts open in `kitty`; `Shift+Enter` or middle click forces terminal).
 
 ## nlaunch
 
@@ -144,9 +153,9 @@ Build: `cd power && make && make test && make install`.
 
 - Restart dotfiles (D): niri reloads its config, then nbar, nwall, nidle, nclip and nnotify are stopped (SIGTERM, SIGKILL
   after 2 s) and started again through niri. For when something got stuck; the notification history is cleared.
-- `Ctrl+Alt+Delete`: dimmed overlay with Lock, Suspend, Log out, Restart, Shut down. Arrows/Tab/h, Enter or click;
-  hotkeys L S E R P. Log out, restart and shut down need a second press within `cfg.confirm_s`. Esc, a background
-  click or `Ctrl+Alt+Delete` again closes. Runs only while open.
+- `Ctrl+Alt+Delete`: dimmed overlay with Lock, Suspend, Restart dotfiles, Log out, Restart, Shut down. Arrows/Tab/h,
+  Enter or click; hotkeys L S D E R P. Log out, restart and shut down need a second press within `cfg.confirm_s`. Esc, a
+  background click or `Ctrl+Alt+Delete` again closes. Runs only while open.
 
 ## nshot
 
@@ -184,6 +193,8 @@ Build: `cd lock && make && make test && make install`. Needs pam.
   work while locked. Art comes from the bar's cache; the locker never goes online.
 - Battery top right. After a wrong password: attempts left before faillock locks the account; during a lockout a
   countdown and no PAM call. Bottom right: suspend, restart, shut down (restart/shut down need a second click).
+- Also runs as a password prompt for pinned app lock (`nlock --unlock`, `Mod+K`) and USBGuard / SD-card device gating
+  (`nlock --unlock-device`).
 
 ## SDDM login screen
 
@@ -244,9 +255,11 @@ Build: `cd wallpaper && make && make test && make install`.
   video starts after the reveal.
 - `nwall` (started by niri) draws `~/.local/state/nwall/current` on the background layer, then idles; also shown
   behind the overview. First run picks a random image.
-- `Mod+T` opens the picker (thumbnail grid of `cfg.dirs`: ~/Pictures/Wallpapers, ~/Wallpapers). Arrows/hjkl,
-  Enter or click sets it, Esc / Mod+T closes. Thumbnails cached in `~/.cache/nwall/thumbs`; missing ones are made by a
-  background `nwall thumbs` process (empty tiles fill in as they are ready), so new wallpapers never freeze the picker.
+- `Mod+T` opens the picker (Grid, Strip or Fan in Settings > Wallpaper) over `cfg.dirs`: ~/Pictures/Wallpapers,
+  ~/Wallpapers. Colour dots filter by dominant hue; Static tab includes a Slideshow footer (`Off, 5m, 15m, 30m, 1h`,
+  `wallpaper.slideshow`). Arrows/hjkl, Enter or click sets it, Esc / Mod+T closes. Thumbnails cached in
+  `~/.cache/nwall/thumbs`; missing ones are made by a background `nwall thumbs` process (empty tiles fill in as they
+  are ready), so new wallpapers never freeze the picker.
 - `nwall set FILE` switches from scripts.
 - Live wallpapers: the picker's Live tab (Tab or click switches) lists videos (mp4, webm, mkv, mov, gif) in
   `cfg.live_dirs` (~/Videos/Wallpapers, ~/Pictures/Wallpapers/Live). Choosing one makes a still frame (poster, cached in
@@ -264,8 +277,8 @@ Build: `cd wallpaper && make && make test && make install`.
   1080p version (made in ~10 s) plays at ~9 % of a core and ~115 MB.
 - Interactive wallpapers: none ship right now (six earlier ones were removed in commit `2dd0b99` and stay in git
   history). The support remains: a scene added to `wallpaper/scenes.hpp` (a name in `scene_names`, a title in nwall's
-  `txt.scene_titles`, its drawing in `Scene`) shows up in a third picker tab, is chosen as `scene:NAME` and is played
-  by nlive with the same pause rules as videos.
+  `txt.scene_titles`, its drawing in `Scene`) unhides the third `Interactive` picker tab, is chosen as `scene:NAME`
+  and is played by nlive with the same pause rules as videos.
 
 Accent from wallpaper (Settings > Appearance, `accent.auto`): on every wallpaper change nwall picks the image's most
 present vivid colour (hue histogram weighted by saturation x brightness), brightens it for dark mode or darkens it for
@@ -305,14 +318,25 @@ Album art is cached in `~/.cache/nbar/art`. New secured networks ask for the pas
   from niri's events; stops after `cfg.st_idle_s` without input and never counts suspend. One small file per day in
   `$XDG_STATE_HOME/niri-dots/screentime/`.
 - Side panel: move the pointer into the top-right corner (or Mod+Shift+C). Clock, quick tiles (Wi-Fi and Bluetooth
-  with › for their lists, Do Not Disturb, Stay awake = idle inhibitor, game mode, power profile; Sound, Calendar, System,
-  Digital wellbeing open the bar's popups beside it), network speed and data, a Disk tile (its popup: read / write speed, totals since boot, each
-  real partition with used / total; read only while that popup is open), sliders for screen brightness, keyboard backlight (when
-  the laptop has one) and volume, now playing, recent notifications, battery / CPU / RAM / screen time. Closes when the pointer leaves, on
-  Esc or the key again. Settings > Side panel: hot corner and its delay (`panel.corner_delay`), width, notifications shown,
-  and a switch for every tile and section (`panel.*` in theme.conf).
-- Tools panel: push the pointer into the left edge twice within `tools.edge_window` (1.2 s). Screenshot (region / screen / window) and
-  recording (full screen / select area; while recording shows the time, click to stop); it closes before the tool starts so it isn't in the shot.
+  with › for their lists, Do Not Disturb, Camera & mic switch, Stay awake = idle inhibitor, Break reminders, Timer,
+  Battery saver, Game mode, Power profile; Sound, Calendar, System, Digital wellbeing open the bar's popups beside it),
+  network speed and data, a Disk tile (its popup: read / write speed, totals since boot, each real partition with
+  used / total, plus NVMe SMART health; read only while open, with alerts for drive problems or heavy write bursts in
+  Settings > Storage), sliders for screen brightness, keyboard backlight (when the laptop has one) and volume, now
+  playing, recent notifications, battery / CPU / RAM / screen time. Closes when the pointer leaves, on Esc or the key
+  again. Settings > Side panel: hot corner and its delay (`panel.corner_delay`), width, notifications shown, and a
+  switch for every tile and section (`panel.*` in theme.conf).
+- Background apps (Tray): bar icon and popup for StatusNotifierItem apps with menus, Open and Quit (hidden apps list
+  in Settings > Bar).
+- Breaks & App limits (Settings > Breaks, Settings > App limits): break reminders count active screen time (paused
+  while idle or locked) and show a prompt + full-screen countdown with eye/body tips, sound or screen flash, and
+  configurable waits; daily app limits warn on screen (`15 more min` or `Ignore today`).
+- Battery saver (Settings > Battery saver): Off, Medium or Max — applies power-saver profile, 60 Hz screen, dim/cap
+  brightness, keyboard light off, still or no wallpaper, slow/freeze background tray apps, calmer/minimal bar, game
+  overlay off, shorter screen-off, and Wi-Fi/Bluetooth off if unused; restores your state on Off or after a crash.
+- Tools panel: push the pointer into the left edge twice within `tools.edge_window` (1.2 s). Screenshot (region / screen / window),
+  recording (full screen / select area; while recording shows the time, click to stop), Transfer files and Compress;
+  it closes before the tool starts so it isn't in the shot.
   Settings > Tools panel: the edge switch (`tools.left_edge`) and push speed, which tools are shown (`tools.show.*`)
   and the quality Compress starts on (`compress.quality`).
 - Timer (side panel tile): a stopwatch with laps, and a countdown with six one-click lengths (`timer.presets`, 5 min
@@ -363,6 +387,13 @@ Album art is cached in `~/.cache/nbar/art`. New secured networks ask for the pas
 - Bluetooth: icon / connected device; click for a popup: power switch, devices (paired first, nearby ones while
   it is open and scanning), click to connect / disconnect / pair. nbar's pairing agent only accepts a pairing you
   started from the popup in the last `cfg.bt_pair_window_s` seconds. "Bluetooth settings" opens blueman-manager.
+- External devices (Settings > System > External devices + `nbar` / `nlock`): lists connected external USB peripherals,
+  drives/SD cards (`Open` / `Eject` via UDisks2), monitors, Bluetooth (`Disconnect`) and Thunderbolt devices live.
+  When `usbguard` + `usbguard-dbus` are installed (`sudo make -C system install-usbguard`) and **Password lock on new
+  devices** (`device_gate.enabled`) is on, newly plugged USB devices (all by default, or `storage` / `suspicious` for
+  BadUSB, RNDIS network and vendor devices, plus optional `device_gate.strict_hid` and `device_gate.sd_cards` via
+  UDisks2) are held blocked until unlocked with your login password via `nlock --unlock-device` (`Allow`, `Always trust`,
+  or `Reject` / auto-reject after `device_gate.timeout` seconds).
 - Too little room: the clock slides into free space first, then items switch to short forms (`↓164K ↑4K`,
   `211M·632M`, icons only), and only then are the least important hidden.
 - Volume/brightness OSD: pill near the bottom (overlay layer) on any volume/mute change and on the brightness
